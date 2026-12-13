@@ -225,6 +225,7 @@
     X(builtin_set_imask)                      \
     X(sceCdRI)                                \
     X(sceCdRM)                                \
+    X(sceDbcInit)                             \
     X(sceDevVif0Reset)                        \
     X(sceDevVu0Reset)                         \
     X(sceFsDbChk)                             \
@@ -465,6 +466,14 @@
     X(sceMpegSetDefaultPtsGap)                \
     X(sceMpegSetImageBuff)                    \
     X(sceOpen)                                \
+    X(scePad2CreateSocket)                    \
+    X(scePad2DeleteSocket)                    \
+    X(scePad2End)                             \
+    X(scePad2GetButtonInfo)                   \
+    X(scePad2GetButtonProfile)                \
+    X(scePad2GetState)                        \
+    X(scePad2Init)                            \
+    X(scePad2Read)                            \
     X(scePadEnd)                              \
     X(scePadEnterPressMode)                   \
     X(scePadExitPressMode)                    \

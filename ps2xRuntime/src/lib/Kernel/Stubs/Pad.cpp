@@ -266,6 +266,75 @@ namespace ps2_stubs
             data[19] = pressureValue(state, portState, kPadBtnR2);
         }
 
+        // libpad2 (scePad2*): socket-based DualShock 2 API used by some PAL
+        // titles in place of libpad. The guest library talks to dbcman.irx over
+        // SIF; with no IOP it would wait forever, so the public entry points are
+        // answered here from the same input sources as libpad.
+        constexpr int kPad2SocketCount = 16;
+        constexpr int32_t kPad2StateNoDevice = 0;
+        constexpr int32_t kPad2StateStable = 1;
+        // Read data: 2 button bytes (active low, libpad bit order) then
+        // RX, RY, LX, LY, the DualShock 2 report a profile of 0xFFFF/0x0F describes.
+        constexpr int32_t kPad2ReadSize = 6;
+        constexpr int32_t kPad2ProfileSize = 4;
+
+        struct Pad2Socket
+        {
+            bool used = false;
+            int port = 0;
+            int slot = 0;
+            uint32_t bufferAddr = 0u;
+        };
+
+        std::mutex g_pad2Mutex;
+        Pad2Socket g_pad2Sockets[kPad2SocketCount]{};
+
+        bool lookupPad2Socket(int32_t socket, Pad2Socket &out)
+        {
+            if (socket < 0 || socket >= kPad2SocketCount)
+            {
+                return false;
+            }
+            std::lock_guard<std::mutex> lock(g_pad2Mutex);
+            if (!g_pad2Sockets[socket].used)
+            {
+                return false;
+            }
+            out = g_pad2Sockets[socket];
+            return true;
+        }
+
+        // Port 0 always answers (keyboard and first gamepad fall back to it);
+        // other ports only when the pad backend reports a device.
+        bool samplePad2Input(int port, int slot, PS2Runtime *runtime, PadInputState &state)
+        {
+            {
+                std::lock_guard<std::mutex> lock(g_padOverrideMutex);
+                if (g_padOverrideEnabled)
+                {
+                    state = g_padOverrideState;
+                    return port == 0;
+                }
+            }
+            uint8_t backendData[32]{};
+            if (runtime && runtime->padBackend().readState(port, slot, backendData, sizeof(backendData)))
+            {
+                state.buttons = static_cast<uint16_t>(backendData[2] | (backendData[3] << 8));
+                state.rx = backendData[4];
+                state.ry = backendData[5];
+                state.lx = backendData[6];
+                state.ly = backendData[7];
+                return true;
+            }
+            if (port != 0)
+            {
+                return false;
+            }
+            applyGamepadState(state);
+            applyKeyboardState(state, true);
+            return true;
+        }
+
         bool readPadPortData(int port, int slot, PS2Runtime *runtime, uint8_t *outData, uint32_t dataAddr)
         {
             if (!outData)
@@ -796,6 +865,173 @@ namespace ps2_stubs
         std::strncpy(buf, text, 31);
         buf[31] = '\0';
         setReturnS32(ctx, 0);
+    }
+
+    void scePad2Init(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
+    {
+        (void)rdram;
+        (void)runtime;
+        {
+            std::lock_guard<std::mutex> lock(g_pad2Mutex);
+            for (Pad2Socket &socket : g_pad2Sockets)
+            {
+                socket = Pad2Socket{};
+            }
+        }
+        setReturnS32(ctx, 1);
+    }
+
+    void scePad2End(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
+    {
+        scePad2Init(rdram, ctx, runtime);
+    }
+
+    // int scePad2CreateSocket(scePad2SocketParam *param, void *dmaBuffer)
+    // param: u32 option, u32 port, u32 slot, u32 number (NULL = port 0 slot 0).
+    void scePad2CreateSocket(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
+    {
+        (void)runtime;
+        const uint32_t paramAddr = getRegU32(ctx, 4);
+        const uint32_t bufferAddr = getRegU32(ctx, 5);
+        if ((bufferAddr & 0x3Fu) != 0u)
+        {
+            setReturnS32(ctx, -1);
+            return;
+        }
+        int port = 0;
+        int slot = 0;
+        if (paramAddr != 0u)
+        {
+            const uint8_t *param = getConstMemPtr(rdram, paramAddr);
+            if (!param)
+            {
+                setReturnS32(ctx, -1);
+                return;
+            }
+            uint32_t words[3]{};
+            std::memcpy(words, param, sizeof(words));
+            port = static_cast<int>(words[1]);
+            slot = static_cast<int>(words[2]);
+        }
+        if (port < 0 || port >= static_cast<int>(kPadPortCount) || slot != 0)
+        {
+            setReturnS32(ctx, -1);
+            return;
+        }
+        std::lock_guard<std::mutex> lock(g_pad2Mutex);
+        for (int i = 0; i < kPad2SocketCount; ++i)
+        {
+            if (!g_pad2Sockets[i].used)
+            {
+                g_pad2Sockets[i] = Pad2Socket{true, port, slot, bufferAddr};
+                setReturnS32(ctx, i);
+                return;
+            }
+        }
+        setReturnS32(ctx, -1);
+    }
+
+    void scePad2DeleteSocket(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
+    {
+        (void)rdram;
+        (void)runtime;
+        const int32_t socket = static_cast<int32_t>(getRegU32(ctx, 4));
+        if (socket < 0 || socket >= kPad2SocketCount)
+        {
+            setReturnS32(ctx, -1);
+            return;
+        }
+        std::lock_guard<std::mutex> lock(g_pad2Mutex);
+        g_pad2Sockets[socket] = Pad2Socket{};
+        setReturnS32(ctx, 1);
+    }
+
+    void scePad2GetState(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
+    {
+        (void)rdram;
+        Pad2Socket socket;
+        PadInputState state;
+        const bool connected = lookupPad2Socket(static_cast<int32_t>(getRegU32(ctx, 4)), socket) &&
+                               samplePad2Input(socket.port, socket.slot, runtime, state);
+        setReturnS32(ctx, connected ? kPad2StateStable : kPad2StateNoDevice);
+    }
+
+    // int scePad2GetButtonProfile(int socket, scePad2ButtonProfile profile)
+    // Bytes: digital buttons present (16 bits), analog axes present, pressure.
+    void scePad2GetButtonProfile(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
+    {
+        Pad2Socket socket;
+        PadInputState state;
+        if (!lookupPad2Socket(static_cast<int32_t>(getRegU32(ctx, 4)), socket) ||
+            !samplePad2Input(socket.port, socket.slot, runtime, state))
+        {
+            setReturnS32(ctx, -1);
+            return;
+        }
+        if (uint8_t *profile = getMemPtr(rdram, getRegU32(ctx, 5)))
+        {
+            profile[0] = 0xFFu;
+            profile[1] = 0xFFu;
+            profile[2] = 0x0Fu;
+            profile[3] = 0x00u;
+        }
+        setReturnS32(ctx, kPad2ProfileSize);
+    }
+
+    // int scePad2Read(int socket, scePad2ButtonState *data): bytes written, -1 if unavailable.
+    void scePad2Read(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
+    {
+        Pad2Socket socket;
+        PadInputState state;
+        uint8_t *data = getMemPtr(rdram, getRegU32(ctx, 5));
+        if (!data || !lookupPad2Socket(static_cast<int32_t>(getRegU32(ctx, 4)), socket) ||
+            !samplePad2Input(socket.port, socket.slot, runtime, state))
+        {
+            setReturnS32(ctx, -1);
+            return;
+        }
+        data[0] = static_cast<uint8_t>(state.buttons & 0xFFu);
+        data[1] = static_cast<uint8_t>((state.buttons >> 8) & 0xFFu);
+        data[2] = state.rx;
+        data[3] = state.ry;
+        data[4] = state.lx;
+        data[5] = state.ly;
+        setReturnS32(ctx, kPad2ReadSize);
+    }
+
+    // int scePad2GetButtonInfo(int socket, scePad2ButtonState *data, int index)
+    // 0..15: 1 when that digital button is down (libpad bit order); 16..19: RX, RY, LX, LY.
+    void scePad2GetButtonInfo(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
+    {
+        (void)runtime;
+        Pad2Socket socket;
+        const uint8_t *data = getConstMemPtr(rdram, getRegU32(ctx, 5));
+        const int32_t index = static_cast<int32_t>(getRegU32(ctx, 6));
+        if (!data || !lookupPad2Socket(static_cast<int32_t>(getRegU32(ctx, 4)), socket))
+        {
+            setReturnS32(ctx, -1);
+            return;
+        }
+        if (index >= 0 && index < 16)
+        {
+            setReturnS32(ctx, ((data[index >> 3] >> (index & 7)) & 1u) == 0u ? 1 : 0);
+        }
+        else if (index >= 16 && index < 20)
+        {
+            setReturnS32(ctx, data[2 + (index - 16)]);
+        }
+        else
+        {
+            setReturnS32(ctx, -1);
+        }
+    }
+
+    // libdbc: the guest version binds a SIF RPC server on dbcman.irx.
+    void sceDbcInit(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
+    {
+        (void)rdram;
+        (void)runtime;
+        setReturnS32(ctx, 1);
     }
 
     PadDebugSnapshot getPadDebugSnapshot()

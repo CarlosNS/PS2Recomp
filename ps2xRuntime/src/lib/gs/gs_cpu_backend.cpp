@@ -2442,7 +2442,7 @@ namespace
     struct ThreadStats
     {
         std::atomic<uint64_t> busyNs[4]{}, waitNs{0}, waits{0}, chunked{0}, selfAlone{0}, nonQueueable{0}, queued{0}, drains{0};
-        std::atomic<uint64_t> lockWaitNs{0}, presentWaits{0}, presentWaitNs{0};
+        std::atomic<uint64_t> lockWaitNs{0}, presentWaits{0}, presentWaitNs{0}, sourceWaits{0};
         const bool enabled = std::getenv("DQ8_GS_THREAD_STATS") != nullptr;
         std::chrono::steady_clock::time_point since = std::chrono::steady_clock::now();
 
@@ -2456,16 +2456,16 @@ namespace
             if (now - since < std::chrono::seconds(10))
                 return;
             std::fprintf(stderr, "[gs:threads] last %.1f s: game waited %.0f ms for raster (%llu waits, %llu drains), %.0f ms for the GS lock;"
-                                 " presentation waited %.0f ms (%llu); busy ms %.0f %.0f %.0f; queued %llu, chunked %llu, alone %llu, not queued %llu\n",
+                                 " CLUT waits %llu; presentation waited %.0f ms (%llu); busy ms %.0f %.0f %.0f; queued %llu, chunked %llu, alone %llu, not queued %llu\n",
                          std::chrono::duration<double>(now - since).count(), waitNs / 1e6, (unsigned long long)waits,
-                         (unsigned long long)drains, lockWaitNs / 1e6, presentWaitNs / 1e6, (unsigned long long)presentWaits,
+                         (unsigned long long)drains, lockWaitNs / 1e6, (unsigned long long)sourceWaits, presentWaitNs / 1e6, (unsigned long long)presentWaits,
                          busyNs[0] / 1e6, busyNs[1] / 1e6, busyNs[2] / 1e6, (unsigned long long)queued,
                          (unsigned long long)chunked, (unsigned long long)selfAlone, (unsigned long long)nonQueueable);
             since = now;
             for (auto &b : busyNs)
                 b = 0u;
             waitNs = waits = chunked = selfAlone = nonQueueable = queued = drains = 0u;
-            lockWaitNs = presentWaits = presentWaitNs = 0u;
+            lockWaitNs = presentWaits = presentWaitNs = sourceWaits = 0u;
         }
 
         ~ThreadStats()
@@ -2540,8 +2540,8 @@ struct GSCpuBackend::RasterThreads
         PixelPipe pipe;
         TexSampler sampler;
         int yMin = INT_MIN, yMax = INT_MAX;
-        // Starts only once every thread has finished the jobs before it.
-        bool barrier = false;
+        // Starts only once every thread has finished jobs [0, after).
+        uint64_t after = 0u;
     };
 
     explicit RasterThreads(unsigned count) : ring(kRingSize), done(count, 0u)
@@ -2587,17 +2587,26 @@ struct GSCpuBackend::RasterThreads
             for (; next < end; ++next)
             {
                 const Job &job = ring[next % kRingSize];
-                if (job.barrier)
+                if (job.after != 0u)
                 {
                     std::unique_lock<std::mutex> lock(mutex);
-                    done[static_cast<size_t>(band)] = next;
-                    doneCv.notify_all();
-                    doneCv.wait(lock, [&] { return slowestLocked() >= next; });
+                    if (slowestLocked() < job.after)
+                    {
+                        done[static_cast<size_t>(band)] = next;
+                        doneCv.notify_all();
+                        doneCv.wait(lock, [&] { return slowestLocked() >= job.after; });
+                    }
                 }
                 drawQueued(job.batch, job.pipe, job.sampler, band, bands, job.yMin, job.yMax);
             }
             s_threadStats.busyNs[band & 3] += elapsedNs(t0);
         }
+    }
+
+    uint64_t completed()
+    {
+        std::lock_guard<std::mutex> lock(mutex);
+        return slowestLocked();
     }
 
     uint64_t slowestLocked() const
@@ -2726,10 +2735,25 @@ void GSCpuBackend::EnqueuePrimitive(const GSPrimitiveBatch &batch)
     PageSet source;
     if (state.prim.tme)
         source = sourcePages(state);
-    // The CLUT is read now and the texels by the threads: both after the jobs
-    // writing them. What this writes, after the jobs still reading it (jobs
-    // writing it draw each row before this one does anyway).
-    m_threads->waitFor(std::max(m_threads->writersOf(source), m_threads->readersOf(target)));
+    // The CLUT is read now, so this thread waits for the jobs writing it. The
+    // texels are read by the raster threads, and what this draws may still be
+    // read by queued jobs (typically the next frame clearing the buffer the
+    // last one is still being copied from): the raster threads wait for those
+    // jobs themselves, so the game can go on with the next frame. Jobs writing
+    // the same pixels draw each row before this one anyway.
+    uint64_t after = m_threads->readersOf(target);
+    if (state.prim.tme)
+    {
+        PageSet clut;
+        addClutPages(clut, state);
+        const uint64_t clutNeed = m_threads->writersOf(clut);
+        if (s_threadStats.enabled && clutNeed > m_threads->completed())
+            ++s_threadStats.sourceWaits;
+        m_threads->waitFor(clutNeed);
+        after = std::max(after, m_threads->writersOf(source));
+    }
+    if (after <= m_threads->completed())
+        after = 0u;
 
     if ((source & target).any())
     {
@@ -2748,7 +2772,7 @@ void GSCpuBackend::EnqueuePrimitive(const GSPrimitiveBatch &batch)
     job.batch = batch;
     job.yMin = INT_MIN;
     job.yMax = INT_MAX;
-    job.barrier = false;
+    job.after = after;
     setupPixelPipe(job.pipe, state, m_vram, m_readVramFuncs.data(), m_writeVramFuncs.data());
     if (state.prim.tme)
         setupTexSampler(job.sampler, state, m_vram, m_readVramFuncs.data());
@@ -2788,7 +2812,7 @@ bool GSCpuBackend::EnqueueSpriteChunks(const GSPrimitiveBatch &batch)
         job.sampler = sampler;
         job.yMin = c0;
         job.yMax = c0 + chunkRows - 1;
-        job.barrier = true;
+        job.after = m_threads->published;
         m_threads->publish(source, target);
     }
     ++s_threadStats.chunked;

@@ -1,6 +1,7 @@
 #include "Common.h"
 #include "MPEG.h"
 #include "runtime/ee_scheduler.h"
+#include "runtime/video_mode.h"
 
 #if !defined(PS2X_HAS_FFMPEG)
 #define PS2X_HAS_FFMPEG 1
@@ -548,7 +549,7 @@ namespace ps2_stubs
         };
 
         constexpr uint64_t kPictureClockOne = 1ull << 32u;
-        // NTSC-style fields at ~59.94 Hz to keep MPEG timing yet (29.97 fps).
+        // Two vblank fields per picture until the stream says otherwise.
         constexpr uint64_t kDefaultPictureIntervalQ32 = 2ull * kPictureClockOne;
         constexpr size_t kMpegTimingScanLimit = 4096u;
         constexpr size_t kMaxDecodedPicturesAhead = 8u;
@@ -744,8 +745,10 @@ namespace ps2_stubs
 
             const uint64_t extensionNumerator = static_cast<uint64_t>(frameRateExtensionN) + 1u;
             const uint64_t extensionDenominator = static_cast<uint64_t>(frameRateExtensionD) + 1u;
-            const uint64_t denominator = 1001u * frameRateNumerator * extensionNumerator;
-            const uint64_t numerator = (60000u * frameRateDenominator * extensionDenominator) << 32u;
+            // Picture interval in vblank fields of the current video mode.
+            const ps2x::VideoFieldRate &fields = ps2x::videoFieldRate();
+            const uint64_t denominator = fields.denominator * frameRateNumerator * extensionNumerator;
+            const uint64_t numerator = (fields.numerator * frameRateDenominator * extensionDenominator) << 32u;
             return std::max(kPictureClockOne, (numerator + denominator / 2u) / denominator);
         }
 
@@ -875,13 +878,16 @@ namespace ps2_stubs
 
         uint64_t mpegPtsDeltaToVSyncQ32(uint64_t delta90k)
         {
-            // 90 kHz MPEG clock -> NTSC field clock (60000/1001 Hz):
-            // fields = pts * 60000 / (90000 * 1001) = pts * 2 / 3003.
-            constexpr uint64_t kPtsDivisor = 3003u;
-            const uint64_t whole = delta90k / kPtsDivisor;
-            const uint64_t remainder = delta90k % kPtsDivisor;
-            const uint64_t wholeQ32 = whole * 2u * kPictureClockOne;
-            const uint64_t remainderQ32 = ((remainder * 2u * kPictureClockOne) + kPtsDivisor / 2u) / kPtsDivisor;
+            // 90 kHz MPEG clock -> vblank field clock of the video mode
+            // (60000/1001 Hz NTSC, 50 Hz PAL):
+            // fields = pts * numerator / (90000 * denominator).
+            const ps2x::VideoFieldRate &fields = ps2x::videoFieldRate();
+            const uint64_t divisor = 90000u * fields.denominator;
+            const uint64_t whole = delta90k / divisor;
+            const uint64_t remainder = delta90k % divisor;
+            const uint64_t wholeQ32 = whole * fields.numerator * kPictureClockOne;
+            const uint64_t remainderQ32 =
+                static_cast<uint64_t>((static_cast<unsigned __int128>(remainder) * fields.numerator * kPictureClockOne + divisor / 2u) / divisor);
             return wholeQ32 + remainderQ32;
         }
 

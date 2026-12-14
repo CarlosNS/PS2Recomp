@@ -1,4 +1,5 @@
 #include "runtime/ee_scheduler.h"
+#include "runtime/video_mode.h"
 #include "EeHostPacing.h"
 
 #include "ps2_log.h"
@@ -134,7 +135,6 @@ namespace
     constexpr uint32_t WEF_OR = 0x01u;
     constexpr uint32_t WEF_CLEAR = 0x10u;
     constexpr uint32_t WEF_CLEAR_ALL = 0x20u;
-    constexpr auto kVBlankPeriod = std::chrono::microseconds(16667);
     constexpr auto kVBlankDuration = std::chrono::microseconds(500);
     constexpr uint64_t kAlarmTickMicroseconds = 64u;
     constexpr uint32_t kDebugPublishDispatchInterval = 4096u;
@@ -153,7 +153,16 @@ namespace
         return std::chrono::seconds(wholeSeconds) + std::chrono::nanoseconds(remainingNanoseconds);
     }
 
-    constexpr uint64_t kVBlankPeriodCycles = microsecondsToEeCycles(16667u);
+    // 60 Hz, or 50 Hz in PAL mode (see runtime/video_mode.h).
+    // Read on first use, so a game's main() can still choose the mode.
+    std::chrono::microseconds vblankPeriod()
+    {
+        return std::chrono::microseconds(ps2x::videoFieldRate().periodMicroseconds);
+    }
+    uint64_t vblankPeriodCycles()
+    {
+        return microsecondsToEeCycles(ps2x::videoFieldRate().periodMicroseconds);
+    }
     constexpr uint64_t kVBlankDurationCycles = microsecondsToEeCycles(500u);
     constexpr uint64_t kAlarmTickCycles = microsecondsToEeCycles(kAlarmTickMicroseconds);
 
@@ -180,7 +189,7 @@ namespace
             return;
         const auto hostUs = std::chrono::duration_cast<std::chrono::microseconds>(now.time_since_epoch()).count();
         const auto nextHostUs = std::chrono::duration_cast<std::chrono::microseconds>(
-            (boundary.host + kVBlankPeriod).time_since_epoch()).count();
+            (boundary.host + vblankPeriod()).time_since_epoch()).count();
         std::fprintf(stderr, "[VBlank pacing] tick=%llu cycle=%llu host_us=%lld starts=%llu rebases=%llu max_late_us=%llu next_host_us=%lld\n",
                      static_cast<unsigned long long>(tick), static_cast<unsigned long long>(cycle),
                      static_cast<long long>(hostUs), static_cast<unsigned long long>(trace.starts),
@@ -300,8 +309,8 @@ void EeScheduler::reset(uint8_t *rdram, const R5900Context &mainContext)
     m_threadIndex[kMainThreadId] = &m_threads.emplace(main.id, std::move(main)).first->second;
     m_readyQueues[0].push_back(kMainThreadId);
     refreshReadyMask(0);
-    scheduleEvent(m_eeCycle + kVBlankPeriodCycles,
-                  pacingNow() + kVBlankPeriod,
+    scheduleEvent(m_eeCycle + vblankPeriodCycles(),
+                  pacingNow() + vblankPeriod(),
                   EeEvent{EeEventType::VBlankStart, 0, 0});
     publishSnapshotNow();
 }
@@ -2601,13 +2610,13 @@ void EeScheduler::processDueDeadlines()
                 // Preserve the guest event stream while bounding old host debt.
                 // Both children belong to this same host VBlank boundary.
                 const auto now = pacingNow();
-                const auto boundary = ee_host_pacing::vblankBoundary(scheduled.hostDeadline, now, kVBlankPeriod);
+                const auto boundary = ee_host_pacing::vblankBoundary(scheduled.hostDeadline, now, vblankPeriod());
                 traceVBlankPacing(m_vsyncTick + 1u, scheduled.deadlineCycle, now, boundary);
                 scheduleEvent(scheduled.deadlineCycle + kVBlankDurationCycles,
                               boundary.host + kVBlankDuration,
                               EeEvent{EeEventType::VBlankEnd, 0, m_vsyncTick + 1u});
-                scheduleEvent(scheduled.deadlineCycle + kVBlankPeriodCycles,
-                              boundary.host + kVBlankPeriod,
+                scheduleEvent(scheduled.deadlineCycle + vblankPeriodCycles(),
+                              boundary.host + vblankPeriod(),
                               EeEvent{EeEventType::VBlankStart, 0, 0});
             }
             processEvent(scheduled.event);

@@ -1,4 +1,5 @@
 #include "ps2_runtime.h"
+#include "runtime/video_mode.h"
 #include "ps2_log.h"
 #include "ps2_stubs.h"
 #include "ps2_syscalls.h"
@@ -2742,7 +2743,7 @@ void PS2Runtime::run()
                 const uint64_t vsyncs = eeScheduler().currentVSyncTick();
                 std::snprintf(s_fpsText, sizeof(s_fpsText), "%.1f fps  %.0f%%",
                               static_cast<double>(frames - s_fpsFrames) / seconds,
-                              100.0 * static_cast<double>(vsyncs - s_fpsVsyncs) / seconds / 60.0);
+                              100.0 * static_cast<double>(vsyncs - s_fpsVsyncs) / seconds / ps2x::videoFieldsPerSecond());
                 s_fpsSince = now;
                 s_fpsFrames = frames;
                 s_fpsVsyncs = vsyncs;

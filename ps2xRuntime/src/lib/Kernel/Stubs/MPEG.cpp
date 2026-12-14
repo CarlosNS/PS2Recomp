@@ -13,6 +13,7 @@ extern "C"
 #include <libavcodec/avcodec.h>
 #include <libavutil/error.h>
 #include <libavutil/log.h>
+#include <libavutil/pixdesc.h>
 #include <libswscale/swscale.h>
 }
 #endif
@@ -73,31 +74,21 @@ namespace ps2_stubs
             int repeatPict = 0;
             int64_t pts90k = -1;
             std::vector<uint8_t> rgba;
+#if PS2X_HAS_FFMPEG
+            // The decoder's YUV picture (a reference, not a copy): converted
+            // straight into guest memory when the game takes the picture.
+            std::shared_ptr<AVFrame> yuv;
+#endif
         };
 
-        // Decoded frames are ~1 MB each and one is served per movie frame:
-        // reusing their buffers saves an mmap, its page faults and munmap.
-        std::mutex g_spareRgbaMutex;
-        std::vector<std::vector<uint8_t>> g_spareRgba;
-
-        std::vector<uint8_t> takeSpareRgbaBuffer()
+        // DQ8_MPEG_VERIFY=1 also converts each picture the old way and
+        // checks the guest bytes match (development only).
+        bool mpegVerifyGuestWrite()
         {
-            std::lock_guard<std::mutex> lock(g_spareRgbaMutex);
-            if (g_spareRgba.empty())
-                return {};
-            std::vector<uint8_t> buffer = std::move(g_spareRgba.back());
-            g_spareRgba.pop_back();
-            return buffer;
+            static const bool verify = std::getenv("DQ8_MPEG_VERIFY") != nullptr;
+            return verify;
         }
 
-        void recycleRgbaBuffer(std::vector<uint8_t> &&buffer)
-        {
-            if (buffer.capacity() == 0)
-                return;
-            std::lock_guard<std::mutex> lock(g_spareRgbaMutex);
-            if (g_spareRgba.size() < 2)
-                g_spareRgba.push_back(std::move(buffer));
-        }
 
 #if PS2X_HAS_FFMPEG
         std::string ffmpegErrorString(int err)
@@ -477,23 +468,21 @@ namespace ps2_stubs
                 decoded.pts90k = m_frame->best_effort_timestamp != AV_NOPTS_VALUE
                                      ? m_frame->best_effort_timestamp
                                      : -1;
-                decoded.rgba = takeSpareRgbaBuffer();
-                decoded.rgba.resize(static_cast<size_t>(width) * static_cast<size_t>(height) * 4u);
-
-                uint8_t *dstData[4] = {decoded.rgba.data(), nullptr, nullptr, nullptr};
-                int dstLinesize[4] = {width * 4, 0, 0, 0};
-                const int scaledRows = sws_scale(
-                    m_swsCtx,
-                    m_frame->data,
-                    m_frame->linesize,
-                    0,
-                    height,
-                    dstData,
-                    dstLinesize);
-                if (scaledRows <= 0)
+                // Converting here wrote a ~1 MB RGBA frame that was read back,
+                // cold, when served; the YUV planes are a third of that and
+                // are converted band by band into guest memory instead.
+                decoded.yuv = std::shared_ptr<AVFrame>(av_frame_clone(m_frame), [](AVFrame *f) { av_frame_free(&f); });
+                if (!decoded.yuv)
                 {
-                    std::cerr << "[MPEG] FFmpeg scaler produced no rows." << std::endl;
+                    std::cerr << "[MPEG] could not keep the decoded picture." << std::endl;
                     return false;
+                }
+                if (mpegVerifyGuestWrite())
+                {
+                    decoded.rgba.resize(static_cast<size_t>(width) * static_cast<size_t>(height) * 4u);
+                    uint8_t *dstData[4] = {decoded.rgba.data(), nullptr, nullptr, nullptr};
+                    int dstLinesize[4] = {width * 4, 0, 0, 0};
+                    sws_scale(m_swsCtx, m_frame->data, m_frame->linesize, 0, height, dstData, dstLinesize);
                 }
 
                 frames.push_back(std::move(decoded));
@@ -1948,13 +1937,12 @@ namespace ps2_stubs
             }
         }
 
-        void writeDecodedFrameToGuest(uint8_t *rdram, uint32_t destAddr, const MpegDecodedFrame &frame)
+        void writeRgbaFrameToGuest(uint8_t *rdram, uint32_t destAddr, const MpegDecodedFrame &frame)
         {
             if (!rdram || destAddr == 0u || frame.rgba.empty() || frame.width <= 0 || frame.height <= 0)
             {
                 return;
             }
-            MpegScopedTimer timer(g_mpegWriteFrameNanos, g_mpegWriteFrameCount);
 
             const uint32_t width = static_cast<uint32_t>(frame.width);
             const uint32_t height = static_cast<uint32_t>(frame.height);
@@ -2002,6 +1990,148 @@ namespace ps2_stubs
                     }
                 }
             }
+        }
+
+#if PS2X_HAS_FFMPEG
+        // YUV -> RGBA a few rows at a time into a small buffer that stays in
+        // cache, then into the guest's 16-pixel column strips with alpha
+        // 0x80. Same bytes as converting the whole frame first.
+        bool writeYuvFrameToGuest(uint8_t *rdram, uint32_t destAddr, const MpegDecodedFrame &frame)
+        {
+            const AVFrame *src = frame.yuv.get();
+            const int width = frame.width;
+            const int height = frame.height;
+            const AVPixelFormat format = static_cast<AVPixelFormat>(src->format);
+
+            const uint32_t outWidth = align16(static_cast<uint32_t>(width));
+            const uint32_t outHeight = align16(static_cast<uint32_t>(height));
+            const uint32_t columns = outWidth / 16u;
+            const int stride = width * 4;
+            // Each band is converted as a small picture of its own with a few
+            // rows above and below: sws's chroma filter only looks at the
+            // neighbouring rows, so the band's rows come out exactly as in a
+            // whole-frame conversion (feeding sws slices does not: it pads
+            // the chroma at every slice edge). Bands start on even rows to
+            // keep the 4:2:0 chroma phase.
+            constexpr int kBand = 16;
+            constexpr int kMargin = 4;
+            static thread_local std::vector<uint8_t> band;
+            band.resize(static_cast<size_t>(stride) * (kBand + 2 * kMargin));
+            struct Ctx { SwsContext *ctx = nullptr; int w = 0, h = 0; AVPixelFormat f = AV_PIX_FMT_NONE; };
+            static thread_local Ctx s_ctx[4];
+            auto converter = [&](int h) -> SwsContext *
+            {
+                for (Ctx &c : s_ctx)
+                    if (c.ctx && c.w == width && c.h == h && c.f == format)
+                        return c.ctx;
+                static thread_local unsigned s_next = 0;
+                Ctx &c = s_ctx[s_next++ % 4u];
+                if (c.ctx)
+                    sws_freeContext(c.ctx);
+                c.ctx = sws_getContext(width, h, format, width, h, AV_PIX_FMT_RGBA, SWS_BILINEAR, nullptr, nullptr, nullptr);
+                c.w = width;
+                c.h = h;
+                c.f = format;
+                return c.ctx;
+            };
+            const AVPixFmtDescriptor *desc = av_pix_fmt_desc_get(format);
+            if (!desc || (desc->flags & AV_PIX_FMT_FLAG_PLANAR) == 0 || desc->log2_chroma_h > 1)
+                return false;
+
+            auto writeRow = [&](uint32_t y, const uint8_t *rgbaRow)
+            {
+                for (uint32_t mbx = 0u; mbx < columns; ++mbx)
+                {
+                    uint8_t *dst = getMemPtr(rdram, destAddr + static_cast<uint32_t>(
+                        (static_cast<size_t>(mbx) * outHeight + y) * 64u));
+                    if (!dst)
+                        continue;
+                    const uint32_t firstX = mbx * 16u;
+                    const uint32_t count = rgbaRow && firstX < static_cast<uint32_t>(width)
+                                               ? std::min(16u, static_cast<uint32_t>(width) - firstX)
+                                               : 0u;
+                    uint32_t words[16];
+                    for (uint32_t x = 0u; x < count; ++x)
+                    {
+                        uint32_t v;
+                        std::memcpy(&v, rgbaRow + (firstX + x) * 4u, 4u);
+                        words[x] = (v & 0x00FFFFFFu) | 0x80000000u;
+                    }
+                    for (uint32_t x = count; x < 16u; ++x)
+                        words[x] = 0x80000000u;
+                    std::memcpy(dst, words, sizeof(words));
+                }
+            };
+
+            for (int y0 = 0; y0 < height; y0 += kBand)
+            {
+                const int rows = std::min(kBand, height - y0);
+                const int top = std::max(0, y0 - kMargin);
+                const int bottom = std::min(height, y0 + rows + kMargin);
+                SwsContext *ctx = converter(bottom - top);
+                if (!ctx)
+                    return false;
+                const uint8_t *planes[4] = {};
+                for (int p = 0; p < 4 && src->data[p]; ++p)
+                {
+                    const int shift = (p == 1 || p == 2) ? desc->log2_chroma_h : 0;
+                    planes[p] = src->data[p] + static_cast<ptrdiff_t>(top >> shift) * src->linesize[p];
+                }
+                uint8_t *dstData[4] = {band.data(), nullptr, nullptr, nullptr};
+                int dstLinesize[4] = {stride, 0, 0, 0};
+                if (sws_scale(ctx, planes, src->linesize, 0, bottom - top, dstData, dstLinesize) != bottom - top)
+                    return false;
+                for (int r = 0; r < rows; ++r)
+                    writeRow(static_cast<uint32_t>(y0 + r), band.data() + static_cast<size_t>(y0 - top + r) * stride);
+            }
+            for (uint32_t y = static_cast<uint32_t>(height); y < outHeight; ++y)
+                writeRow(y, nullptr);
+            return true;
+        }
+#endif
+
+        void writeDecodedFrameToGuest(uint8_t *rdram, uint32_t destAddr, const MpegDecodedFrame &frame)
+        {
+            if (!rdram || destAddr == 0u || frame.width <= 0 || frame.height <= 0)
+                return;
+            MpegScopedTimer timer(g_mpegWriteFrameNanos, g_mpegWriteFrameCount);
+#if PS2X_HAS_FFMPEG
+            if (frame.yuv)
+            {
+                if (!writeYuvFrameToGuest(rdram, destAddr, frame))
+                {
+                    static bool s_warned = false;
+                    if (!s_warned)
+                        std::cerr << "[MPEG] band conversion failed" << std::endl;
+                    s_warned = true;
+                }
+                if (mpegVerifyGuestWrite() && !frame.rgba.empty())
+                {
+                    const size_t bytes = static_cast<size_t>(align16(frame.width)) * align16(frame.height) * 4u;
+                    std::vector<uint8_t> got(getMemPtr(rdram, destAddr), getMemPtr(rdram, destAddr) + bytes);
+                    writeRgbaFrameToGuest(rdram, destAddr, frame);
+                    static uint64_t s_checked = 0, s_bad = 0;
+                    ++s_checked;
+                    if (std::memcmp(got.data(), getMemPtr(rdram, destAddr), bytes) != 0)
+                    {
+                        ++s_bad;
+                        const uint8_t *ref = getMemPtr(rdram, destAddr);
+                        int maxd = 0; size_t nd = 0, first = bytes;
+                        for (size_t i = 0; i < bytes; ++i)
+                        {
+                            const int d = std::abs(int(got[i]) - int(ref[i]));
+                            if (d) { ++nd; maxd = std::max(maxd, d); if (first == bytes) first = i; }
+                        }
+                        if (s_bad < 4u)
+                            std::cerr << "[MPEG:verify] diff bytes " << nd << " max " << maxd << " first " << first << std::endl;
+                    }
+                    if (s_checked % 50u == 0u || s_bad == 1u)
+                        std::cerr << "[MPEG:verify] frames " << s_checked << " mismatched " << s_bad << std::endl;
+                }
+                return;
+            }
+#endif
+            writeRgbaFrameToGuest(rdram, destAddr, frame);
         }
 
         void resetMpegStubStateUnlocked()
@@ -2747,7 +2877,6 @@ namespace ps2_stubs
         if (haveFrame)
         {
             writeDecodedFrameToGuest(rdram, imageAddr, frame);
-            recycleRgbaBuffer(std::move(frame.rgba));
         }
         else if (frameCount == 0u)
         {

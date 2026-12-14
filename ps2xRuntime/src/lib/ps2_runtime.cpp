@@ -2634,10 +2634,17 @@ void PS2Runtime::run()
         const float srcHeight = static_cast<float>(std::max<uint32_t>(1u, presentHeight));
         const float screenWidth = static_cast<float>(GetScreenWidth());
         const float screenHeight = static_cast<float>(GetScreenHeight());
+        // PS2X_DISPLAY_ASPECT (e.g. 1.3333) shows the frame at a TV aspect instead of
+        // square pixels: PAL discs often render 512x512 that a TV stretches to 4:3.
+        static const float kDisplayAspect = [] {
+            const char *value = std::getenv("PS2X_DISPLAY_ASPECT");
+            return value ? static_cast<float>(std::atof(value)) : 0.0f;
+        }();
+        const bool tvAspect = kDisplayAspect > 0.1f;
         const float fitScale = std::min(screenWidth / srcWidth, screenHeight / srcHeight);
         // Snap upscales to an integer multiple: a fractional nearest-neighbour scale
         // duplicates some pixel columns and not others, which shreds 1px font stems.
-        const bool integerScale = fitScale >= 1.0f;
+        const bool integerScale = fitScale >= 1.0f && !tvAspect;
         const float scale = integerScale ? std::floor(fitScale) : fitScale;
         const int wantedFilter = integerScale ? TEXTURE_FILTER_POINT : TEXTURE_FILTER_BILINEAR;
         if (wantedFilter != frameTexFilter)
@@ -2645,8 +2652,9 @@ void PS2Runtime::run()
             SetTextureFilter(frameTex, wantedFilter);
             frameTexFilter = wantedFilter;
         }
-        const float dstWidth = srcWidth * scale;
-        const float dstHeight = srcHeight * scale;
+        const float tvHeight = std::min(screenHeight, screenWidth / std::max(kDisplayAspect, 0.1f));
+        const float dstWidth = tvAspect ? tvHeight * kDisplayAspect : srcWidth * scale;
+        const float dstHeight = tvAspect ? tvHeight : srcHeight * scale;
         const Rectangle srcRect{0.0f, 0.0f, srcWidth, srcHeight};
         // Whole-pixel origin, else centring can land the quad on a half pixel.
         const Rectangle dstRect{

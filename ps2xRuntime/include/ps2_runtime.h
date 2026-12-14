@@ -435,6 +435,9 @@ public:
     // Highest address any heap may reach. Unlike guestHeapLimit() this is
     // valid before the heap is configured, so a caller can split the range.
     uint32_t guestHeapHardLimit() const;
+    // Raise (or lower) that limit for every runtime; call before loadELF().
+    // The default 0x01F00000 leaves the top MiB to stacks.
+    static void setGuestHeapHardLimit(uint32_t limit);
     uint32_t reserveAsyncCallbackStack(uint32_t size, uint32_t alignment = 16u);
     // Where the next invocation stack would be carved down from.
     uint32_t asyncCallbackStackTop() const;

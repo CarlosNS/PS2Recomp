@@ -3256,6 +3256,16 @@ struct GSCpuBackend::RasterThreads
     }
 
     // The slot for the next job, once every thread is past its last use.
+    // Producer side only, like reserve().
+    std::vector<uint8_t> takeSpareUpload()
+    {
+        if (spareUploads.empty())
+            return {};
+        std::vector<uint8_t> buffer = std::move(spareUploads.back());
+        spareUploads.pop_back();
+        return buffer;
+    }
+
     Job &reserve()
     {
         std::unique_lock<std::mutex> lock(mutex);
@@ -3270,7 +3280,14 @@ struct GSCpuBackend::RasterThreads
         {
             // Every thread is past this slot: free its pixels, uploads can
             // be megabytes and the ring would otherwise keep 512 of them.
+            // Two are kept for the next uploads (DQ8 queues one CLUT atlas
+            // a frame), so their storage is not allocated afresh each time.
             job.upload = false;
+            if (spareUploads.size() < 2)
+            {
+                job.uploadData.clear();
+                spareUploads.push_back(std::move(job.uploadData));
+            }
             std::vector<uint8_t>().swap(job.uploadData);
             std::vector<GSUploadSegment>().swap(job.uploadSegments);
         }
@@ -3293,6 +3310,7 @@ struct GSCpuBackend::RasterThreads
     }
 
     static constexpr size_t kRingSize = 512u;
+    std::vector<std::vector<uint8_t>> spareUploads;
     std::vector<Job> ring;
     std::vector<uint64_t> done;
     std::vector<std::thread> threads;
@@ -3441,6 +3459,8 @@ bool GSCpuBackend::QueueUploadIfBusy(const uint8_t *data, uint32_t sizeBytes)
                 return false;
             m_pendingUpload.active = true;
             m_pendingUpload.data.clear();
+            if (m_pendingUpload.data.capacity() == 0)
+                m_pendingUpload.data = m_threads->takeSpareUpload();
             m_pendingUpload.segments.clear();
             m_pendingUpload.after = 0u;
         }

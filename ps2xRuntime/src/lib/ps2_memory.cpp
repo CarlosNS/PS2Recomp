@@ -1436,6 +1436,8 @@ bool PS2Memory::writeIORegister(uint32_t address, uint32_t value)
                     uint64_t cyclePower = 1u;
                     uint64_t cycleDistance = 0u;
                     std::vector<uint8_t> chainBuf;
+                    if (channelBase == 0x1000A000u && m_gifArbiter)
+                        chainBuf = m_gifArbiter->acquireBuffer();
 
                     auto appendData = [&](uint32_t srcAddr, uint32_t qwCount)
                     {
@@ -1692,7 +1694,7 @@ void PS2Memory::processPendingTransfers()
         {
             m_seenGifCopy = true;
             m_gifCopyCount.fetch_add(1, std::memory_order_relaxed);
-            submitGifPacket(GifPathId::Path3, p.chainData.data(), static_cast<uint32_t>(p.chainData.size()), false);
+            submitGifChain(std::move(p.chainData));
         }
         else if (p.qwc > 0)
         {
@@ -1971,6 +1973,19 @@ void PS2Memory::submitGifPacket(GifPathId pathId, const uint8_t *data, uint32_t 
 
     if (m_gifArbiter && drainImmediately)
         m_gifArbiter->drain();
+}
+
+void PS2Memory::submitGifChain(std::vector<uint8_t> &&data)
+{
+    if (!m_gifArbiter || m_path3Masked)
+    {
+        submitGifPacket(GifPathId::Path3, data.data(), static_cast<uint32_t>(data.size()), false);
+        return;
+    }
+    if (data.size() < 16)
+        return;
+    flushMaskedPath3Packets(false);
+    m_gifArbiter->submit(GifPathId::Path3, std::move(data));
 }
 
 void PS2Memory::processGIFPacket(uint32_t srcPhysAddr, uint32_t qwCount)

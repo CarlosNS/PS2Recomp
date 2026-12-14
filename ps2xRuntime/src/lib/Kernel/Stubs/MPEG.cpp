@@ -1945,31 +1945,24 @@ namespace ps2_stubs
                         continue;
                     }
 
-                    for (uint32_t x = 0u; x < 16u; ++x)
+                    // RGB from the frame, alpha 0x80; black outside it.
+                    // Whole words so the loop vectorises (it ran byte by
+                    // byte at ~12% of the game thread during movies).
+                    const uint32_t firstX = mbx * 16u;
+                    const uint32_t count = (y < height && firstX < width) ? std::min(16u, width - firstX) : 0u;
+                    const uint8_t *src = count ? frame.rgba.data() +
+                                                     (static_cast<size_t>(y) * width + firstX) * 4u
+                                               : nullptr;
+                    uint32_t words[16];
+                    for (uint32_t x = 0u; x < count; ++x)
                     {
-                        const uint32_t srcX = mbx * 16u + x;
-                        const uint8_t *src = nullptr;
-                        if (srcX < width && y < height)
-                        {
-                            src = frame.rgba.data() +
-                                  (static_cast<size_t>(y) * static_cast<size_t>(width) + srcX) * 4u;
-                        }
-
-                        if (src)
-                        {
-                            dst[x * 4u + 0u] = src[0u];
-                            dst[x * 4u + 1u] = src[1u];
-                            dst[x * 4u + 2u] = src[2u];
-                            dst[x * 4u + 3u] = 0x80u;
-                        }
-                        else
-                        {
-                            dst[x * 4u + 0u] = 0u;
-                            dst[x * 4u + 1u] = 0u;
-                            dst[x * 4u + 2u] = 0u;
-                            dst[x * 4u + 3u] = 0x80u;
-                        }
+                        uint32_t v;
+                        std::memcpy(&v, src + x * 4u, 4u);
+                        words[x] = (v & 0x00FFFFFFu) | 0x80000000u;
                     }
+                    for (uint32_t x = count; x < 16u; ++x)
+                        words[x] = 0x80000000u;
+                    std::memcpy(dst, words, sizeof(words));
                 }
             }
         }

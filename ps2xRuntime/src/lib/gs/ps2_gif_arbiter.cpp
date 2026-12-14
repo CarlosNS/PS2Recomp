@@ -27,9 +27,37 @@ void GifArbiter::submit(GifPathId pathId, const uint8_t *data, uint32_t sizeByte
     pkt.pathId = pathId;
     pkt.path2DirectHl = (pathId == GifPathId::Path2) && path2DirectHl;
     pkt.path3Image = (pathId == GifPathId::Path3) && isImagePacket(data, sizeBytes);
-    pkt.data.resize(sizeBytes);
-    std::memcpy(pkt.data.data(), data, sizeBytes);
+    pkt.data = acquireBuffer();
+    pkt.data.assign(data, data + sizeBytes);
     m_queue.push_back(std::move(pkt));
+}
+
+void GifArbiter::submit(GifPathId pathId, std::vector<uint8_t> &&data, bool path2DirectHl)
+{
+    if (data.size() < 16 || !m_processFn)
+    {
+        data.clear();
+        m_spare.push_back(std::move(data));
+        return;
+    }
+
+    GifArbiterPacket pkt;
+    pkt.pathId = pathId;
+    pkt.path2DirectHl = (pathId == GifPathId::Path2) && path2DirectHl;
+    pkt.path3Image = (pathId == GifPathId::Path3) &&
+                     isImagePacket(data.data(), static_cast<uint32_t>(data.size()));
+    pkt.data = std::move(data);
+    m_queue.push_back(std::move(pkt));
+}
+
+std::vector<uint8_t> GifArbiter::acquireBuffer()
+{
+    if (m_spare.empty())
+        return {};
+    std::vector<uint8_t> buffer = std::move(m_spare.back());
+    m_spare.pop_back();
+    buffer.clear();
+    return buffer;
 }
 
 void GifArbiter::drain()
@@ -58,6 +86,16 @@ void GifArbiter::drain()
         {
             m_processFn(pkt.data.data(), static_cast<uint32_t>(pkt.data.size()));
         }
+    }
+    // Keep a few buffers for the next packets; DQ8 queues a handful per
+    // frame, so more would only hold memory.
+    constexpr size_t kMaxSpare = 8;
+    for (GifArbiterPacket &pkt : m_queue)
+    {
+        if (m_spare.size() >= kMaxSpare)
+            break;
+        if (pkt.data.capacity() != 0)
+            m_spare.push_back(std::move(pkt.data));
     }
     m_queue.clear();
 }

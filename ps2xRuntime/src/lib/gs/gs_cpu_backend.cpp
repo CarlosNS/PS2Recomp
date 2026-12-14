@@ -495,6 +495,27 @@ namespace
         return clampU8(roundHalfAway(top + (bottom - top) * fy));
     }
 
+    // lerpTexel for all four channels when fx and fy are multiples of 1/16
+    // (fst coordinates are 1/16 texel fixed point): wx = fx * 16, wy = fy * 16.
+    // Then every float step of lerpTexel is exact (each result needs at most
+    // 16 significant bits), with or without FMA, so its value is the
+    // rational (c00 (16-wx) + c10 wx) (16-wy) + (c01 (16-wx) + c11 wx) wy,
+    // over 256, rounded half up (it is never negative). Two channels per
+    // 32-bit word, 16 bits each: nothing exceeds 65535.
+    inline uint32_t lerpTexels16(uint32_t c00, uint32_t c10, uint32_t c01, uint32_t c11, uint32_t wx, uint32_t wy)
+    {
+        const uint32_t ix = 16u - wx, iy = 16u - wy;
+        auto lanes = [&](uint32_t shift) -> uint32_t
+        {
+            const uint32_t a = (c00 >> shift) & 0x00FF00FFu, b = (c10 >> shift) & 0x00FF00FFu;
+            const uint32_t c = (c01 >> shift) & 0x00FF00FFu, d = (c11 >> shift) & 0x00FF00FFu;
+            const uint32_t top = a * ix + b * wx;
+            const uint32_t bottom = c * ix + d * wx;
+            return (((top * iy + bottom * wy) + 0x00800080u) >> 8) & 0x00FF00FFu;
+        };
+        return lanes(0u) | (lanes(8u) << 8);
+    }
+
     enum class PixelKind : uint8_t { P32, P24, P16, P8, P4, P8H, P4HL, P4HH, Other };
 
     PixelKind pixelKindOf(uint32_t psm)
@@ -641,6 +662,24 @@ namespace
         inline uint32_t pixel(uint32_t x) const
         {
             return ((pageBase + (x >> wShift)) << pageShift) + table[x & wMask];
+        }
+
+        // pixel(x) from x's column part, the same for every row.
+        struct Column
+        {
+            uint32_t pageOffset;
+            uint32_t index;
+        };
+
+        static Column column(const Surface &surface, uint32_t x)
+        {
+            return {(x >> surface.pageWShift) << (surface.pageWShift + surface.pageHShift),
+                    x & ((1u << surface.pageWShift) - 1u)};
+        }
+
+        inline uint32_t pixel(const Column &c) const
+        {
+            return (pageBase << pageShift) + c.pageOffset + table[c.index];
         }
     };
 
@@ -1067,6 +1106,15 @@ namespace
         return lo1 <= hi2 && lo2 <= hi1;
     }
 
+    // Per-sprite column tables for drawSpriteFast: everything that depends on
+    // x alone is worked out once instead of once per row.
+    struct SpriteColumns
+    {
+        std::vector<SurfaceRow::Column> frame, z, nibble, tex0, tex1;
+        std::vector<int> u0;
+        std::vector<uint32_t> wx;
+    };
+
     template <bool Tex, bool Linear, bool Indexed, bool Blend, PixelPipe::ZWrite ZW>
     void drawSpriteFast(const SpriteSpan &span, const GSTex0Reg &tex, const PixelPipe &pipe, const TexSampler &sampler,
                         int band, int bands, int yMin, int yMax)
@@ -1077,10 +1125,68 @@ namespace
         const bool frameP24 = pipe.frameSurface.kind == PixelKind::P24;
         const bool texP24 = sampler.surface.kind == PixelKind::P24;
 
-        auto texel = [&](const SurfaceRow &row, int u) -> uint32_t
+        // Rows this thread draws; nothing to set up without any.
+        int firstRow = std::max(span.drawY0, yMin);
+        while (firstRow <= std::min(span.drawY1, yMax) && !ownsRow(firstRow, band, bands))
+            ++firstRow;
+        if (firstRow > std::min(span.drawY1, yMax))
+            return;
+
+        thread_local SpriteColumns cols;
+        const size_t n = static_cast<size_t>(span.drawX1 - span.drawX0 + 1);
+        cols.frame.resize(n);
+        if constexpr (ZW != PixelPipe::ZNone)
+            cols.z.resize(n);
+        if constexpr (ZW == PixelPipe::ZWriteZ24)
+            cols.nibble.resize(n);
+        if constexpr (Tex)
         {
-            u = wrapTextureCoordinate(u, sampler.texW, sampler.wrapU, sampler.minU, sampler.maxU);
-            const uint32_t pix = row.pixel(static_cast<uint32_t>(u));
+            cols.tex0.resize(n);
+            if constexpr (Linear)
+            {
+                cols.tex1.resize(n);
+                cols.u0.resize(n);
+                cols.wx.resize(n);
+            }
+        }
+        auto wrapU = [&](int u) -> uint32_t
+        {
+            return static_cast<uint32_t>(wrapTextureCoordinate(u, sampler.texW, sampler.wrapU, sampler.minU, sampler.maxU));
+        };
+        for (size_t i = 0; i < n; ++i)
+        {
+            const int x = span.drawX0 + static_cast<int>(i);
+            cols.frame[i] = SurfaceRow::column(pipe.frameSurface, static_cast<uint32_t>(x));
+            if constexpr (ZW != PixelPipe::ZNone)
+                cols.z[i] = SurfaceRow::column(pipe.zSurface, static_cast<uint32_t>(x));
+            if constexpr (ZW == PixelPipe::ZWriteZ24)
+                cols.nibble[i] = SurfaceRow::column(pipe.zNibbleSurface, static_cast<uint32_t>(x));
+            if constexpr (Tex)
+            {
+                const float tx = (static_cast<float>(x - span.unclippedX0) + 0.5f) / span.spriteW;
+                const float texUf = span.u0f + (span.u1f - span.u0f) * tx;
+                const int fixedU = clampInt(static_cast<int>((texUf * 16.0f) + 0.5f), 0, 0xFFFF);
+                const float sampleUf = static_cast<float>(static_cast<uint16_t>(fixedU)) / 16.0f;
+                if constexpr (Linear)
+                {
+                    const float sampleU = sampleUf - 0.5f;
+                    const int u0 = floorToInt(sampleU);
+                    const float fx = sampleU - static_cast<float>(u0);
+                    cols.u0[i] = u0;
+                    cols.wx[i] = static_cast<uint32_t>(fx * 16.0f);
+                    cols.tex0[i] = SurfaceRow::column(sampler.surface, wrapU(u0));
+                    cols.tex1[i] = SurfaceRow::column(sampler.surface, wrapU(u0 + 1));
+                }
+                else
+                {
+                    cols.tex0[i] = SurfaceRow::column(sampler.surface, wrapU(static_cast<int>(sampleUf)));
+                }
+            }
+        }
+
+        auto texel = [&](const SurfaceRow &row, const SurfaceRow::Column &c) -> uint32_t
+        {
+            const uint32_t pix = row.pixel(c);
             if constexpr (Indexed)
                 return sampler.clut[static_cast<u8>(sampler.surface.read(vram, pix))];
             else
@@ -1098,7 +1204,7 @@ namespace
             return SurfaceRow(sampler.surface, static_cast<uint32_t>(v));
         };
 
-        for (int y = span.drawY0; y <= span.drawY1; ++y)
+        for (int y = firstRow; y <= span.drawY1; ++y)
         {
             if (y < yMin || y > yMax || !ownsRow(y, band, bands))
                 continue;
@@ -1110,7 +1216,7 @@ namespace
                 nibbleRow = SurfaceRow(pipe.zNibbleSurface, static_cast<uint32_t>(y));
 
             SurfaceRow row0, row1;
-            float fy = 0.0f;
+            uint32_t wy = 0u;
             bool cacheRow = false;
             if constexpr (Tex)
             {
@@ -1122,7 +1228,8 @@ namespace
                 {
                     const float sampleV = sampleVf - 0.5f;
                     const int v0 = floorToInt(sampleV);
-                    fy = sampleV - static_cast<float>(v0);
+                    const float fy = sampleV - static_cast<float>(v0);
+                    wy = static_cast<uint32_t>(fy * 16.0f);
                     row0 = texRow(v0);
                     row1 = texRow(v0 + 1);
                     if (span.cacheTexels)
@@ -1141,23 +1248,17 @@ namespace
 
             int cachedU0 = INT_MIN;
             uint32_t c00 = 0u, c10 = 0u, c01 = 0u, c11 = 0u;
-            for (int x = span.drawX0; x <= span.drawX1; ++x)
+            for (size_t i = 0; i < n; ++i)
             {
                 uint8_t r = span.r, g = span.g, b = span.b, a = span.a;
                 if constexpr (Tex)
                 {
-                    const float tx = (static_cast<float>(x - span.unclippedX0) + 0.5f) / span.spriteW;
-                    const float texUf = span.u0f + (span.u1f - span.u0f) * tx;
-                    const int fixedU = clampInt(static_cast<int>((texUf * 16.0f) + 0.5f), 0, 0xFFFF);
-                    const float sampleUf = static_cast<float>(static_cast<uint16_t>(fixedU)) / 16.0f;
                     uint32_t t;
                     if constexpr (Linear)
                     {
-                        const float sampleU = sampleUf - 0.5f;
-                        const int u0 = floorToInt(sampleU);
-                        const float fx = sampleU - static_cast<float>(u0);
                         // Upscaling reuses the same texels for neighbouring
                         // pixels; a 1:1 copy shifts them by one.
+                        const int u0 = cols.u0[i];
                         if (!cacheRow || u0 != cachedU0)
                         {
                             if (cacheRow && u0 == cachedU0 + 1)
@@ -1167,24 +1268,18 @@ namespace
                             }
                             else
                             {
-                                c00 = texel(row0, u0);
-                                c01 = texel(row1, u0);
+                                c00 = texel(row0, cols.tex0[i]);
+                                c01 = texel(row1, cols.tex0[i]);
                             }
-                            c10 = texel(row0, u0 + 1);
-                            c11 = texel(row1, u0 + 1);
+                            c10 = texel(row0, cols.tex1[i]);
+                            c11 = texel(row1, cols.tex1[i]);
                             cachedU0 = u0;
                         }
-                        t = 0u;
-                        for (uint32_t shift = 0u; shift < 32u; shift += 8u)
-                        {
-                            t |= static_cast<uint32_t>(lerpTexel((c00 >> shift) & 0xFFu, (c10 >> shift) & 0xFFu,
-                                                                 (c01 >> shift) & 0xFFu, (c11 >> shift) & 0xFFu, fx, fy))
-                                 << shift;
-                        }
+                        t = lerpTexels16(c00, c10, c01, c11, cols.wx[i], wy);
                     }
                     else
                     {
-                        t = texel(row0, static_cast<int>(sampleUf));
+                        t = texel(row0, cols.tex0[i]);
                     }
                     const TextureCombineResult color = combineTexture(tex, span.r, span.g, span.b, span.a,
                                                                       static_cast<uint8_t>(t & 0xFF),
@@ -1197,10 +1292,11 @@ namespace
                     a = color.a;
                 }
 
-                const uint32_t fpix = frameRow.pixel(static_cast<uint32_t>(x));
+                const uint32_t fpix = frameRow.pixel(cols.frame[i]);
                 uint8_t *const fptr = vram + ((fpix * 4u) & (kMem - 4u));
-                uint32_t old;
-                std::memcpy(&old, fptr, 4u);
+                uint32_t old = 0u;
+                if (Blend || frameP24)
+                    std::memcpy(&old, fptr, 4u);
                 if constexpr (Blend)
                 {
                     uint32_t fbrgba = frameP24 ? (old & 0x00FFFFFFu) : old;
@@ -1220,16 +1316,16 @@ namespace
 
                 if constexpr (ZW == PixelPipe::ZSurface)
                 {
-                    pipe.zSurface.write(vram, zRow.pixel(static_cast<uint32_t>(x)), span.z);
+                    pipe.zSurface.write(vram, zRow.pixel(cols.z[i]), span.z);
                 }
                 else if constexpr (ZW == PixelPipe::ZWriteZ24)
                 {
-                    uint8_t *const zptr = vram + ((zRow.pixel(static_cast<uint32_t>(x)) * 4u) & (kMem - 4u));
+                    uint8_t *const zptr = vram + ((zRow.pixel(cols.z[i]) * 4u) & (kMem - 4u));
                     uint32_t zold;
                     std::memcpy(&zold, zptr, 4u);
                     const uint32_t zvalue = (zold & 0xFF000000u) | (span.z & 0x00FFFFFFu);
                     std::memcpy(zptr, &zvalue, 4u);
-                    uint8_t &nibble = vram[(nibbleRow.pixel(static_cast<uint32_t>(x)) * 4u + 3u) & (kMem - 1u)];
+                    uint8_t &nibble = vram[(nibbleRow.pixel(cols.nibble[i]) * 4u + 3u) & (kMem - 1u)];
                     nibble = static_cast<uint8_t>((nibble & ~(0x0Fu << 4)) | ((span.z & 0x0Fu) << 4));
                 }
             }
@@ -2777,14 +2873,20 @@ PresentationFrame GSCpuBackend::PresentFromLocalMemory(const GSPresentationReque
         GSFrameReg selected1{}, selected2{};
         std::vector<uint8_t> crt1, crt2;
         bool preferred1 = false, preferred2 = false;
-        // The flicker filter case reads the same rows twice: convert once.
-        const bool sameRead = sameReadSource && origin1.y == origin2.y && width1 == width2 && height1 == height2;
+        // The flicker filter case reads the same rows twice (DQ8: 512 and
+        // 511 rows of one buffer): convert once, and blank the rows the
+        // shorter circuit does not show. Not for buffer 0, whose black-frame
+        // fallback looks at the rows it got.
+        const bool sameRead = sameReadSource && origin1.y == origin2.y && width1 == width2 &&
+                              (height1 == height2 || (height2 < height1 && displayFrame1.fbp != 0u));
         bool copied = copySource(displayFrame1, origin1, width1, height1, false, true, selected1, crt1, preferred1);
         if (copied && sameRead)
         {
             selected2 = selected1;
             crt2 = crt1;
             preferred2 = preferred1;
+            std::fill(crt2.begin() + static_cast<size_t>(height2) * kHostFrameWidth * 4u,
+                      crt2.begin() + static_cast<size_t>(height1) * kHostFrameWidth * 4u, uint8_t{0});
         }
         else if (copied)
             copied = copySource(displayFrame2, origin2, width2, height2, false, true, selected2, crt2, preferred2);
@@ -2813,10 +2915,15 @@ PresentationFrame GSCpuBackend::PresentFromLocalMemory(const GSPresentationReque
                 {
                     const uint8_t *src = crt1.data() + (y * kHostFrameWidth + x) * 4u;
                     uint8_t *dst = result.pixels.data() + (y * kHostFrameWidth + x) * 4u;
-                    const uint32_t factor = pmode.mmod ? pmode.alp : std::min<uint32_t>(255u, static_cast<uint32_t>(src[3]) * 2u);
-                    dst[0] = blendPresentationChannel(src[0], dst[0], factor);
-                    dst[1] = blendPresentationChannel(src[1], dst[1], factor);
-                    dst[2] = blendPresentationChannel(src[2], dst[2], factor);
+                    // Equal colours blend to themselves (the flicker
+                    // filter's two circuits mostly show the same pixels).
+                    if (src[0] != dst[0] || src[1] != dst[1] || src[2] != dst[2])
+                    {
+                        const uint32_t factor = pmode.mmod ? pmode.alp : std::min<uint32_t>(255u, static_cast<uint32_t>(src[3]) * 2u);
+                        dst[0] = blendPresentationChannel(src[0], dst[0], factor);
+                        dst[1] = blendPresentationChannel(src[1], dst[1], factor);
+                        dst[2] = blendPresentationChannel(src[2], dst[2], factor);
+                    }
                     dst[3] = pmode.amod ? dst[3] : src[3];
                 }
             normalizePresentationAlpha(result.pixels, result.width, result.height);

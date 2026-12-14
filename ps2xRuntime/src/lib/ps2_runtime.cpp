@@ -15,6 +15,7 @@
 #include "ps2_iop_host.h"
 #include "ps2x/iop/iop_subsystem.h"
 #include "runtime/ps2_native_iop.h"
+#include "runtime/gs/gs_frame_stats.h"
 
 #include <iostream>
 #include <fstream>
@@ -2703,6 +2704,36 @@ void PS2Runtime::run()
             dstWidth,
             dstHeight};
         DrawTexturePro(frameTex, srcRect, dstRect, Vector2{0.0f, 0.0f}, 0.0f, WHITE);
+        // DQ8_SHOW_FPS=1: the game's own frame rate (frames it displayed)
+        // and speed (vsyncs against 60 Hz), refreshed every second.
+        static const bool kShowFps = [] {
+            const char *value = std::getenv("DQ8_SHOW_FPS");
+            return value && *value && std::strcmp(value, "0") != 0;
+        }();
+        if (kShowFps)
+        {
+            static auto s_fpsSince = std::chrono::steady_clock::now();
+            static uint64_t s_fpsFrames = gsDisplayFrameCount();
+            static uint64_t s_fpsVsyncs = eeScheduler().currentVSyncTick();
+            static char s_fpsText[48] = "-- fps";
+            const auto now = std::chrono::steady_clock::now();
+            const double seconds = std::chrono::duration<double>(now - s_fpsSince).count();
+            if (seconds >= 1.0)
+            {
+                const uint64_t frames = gsDisplayFrameCount();
+                const uint64_t vsyncs = eeScheduler().currentVSyncTick();
+                std::snprintf(s_fpsText, sizeof(s_fpsText), "%.1f fps  %.0f%%",
+                              static_cast<double>(frames - s_fpsFrames) / seconds,
+                              100.0 * static_cast<double>(vsyncs - s_fpsVsyncs) / seconds / 60.0);
+                s_fpsSince = now;
+                s_fpsFrames = frames;
+                s_fpsVsyncs = vsyncs;
+            }
+            const int fontSize = std::max(20, GetScreenHeight() / 24);
+            const int textWidth = MeasureText(s_fpsText, fontSize);
+            DrawRectangle(4, 4, textWidth + 12, fontSize + 8, Color{0, 0, 0, 160});
+            DrawText(s_fpsText, 10, 8, fontSize, YELLOW);
+        }
         if (m_debugUiInitialized && m_debugUiDrawCallback)
         {
             m_debugUiDrawCallback(*this, m_debugUiUserData);

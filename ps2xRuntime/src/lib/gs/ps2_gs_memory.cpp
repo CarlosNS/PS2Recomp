@@ -453,6 +453,23 @@ namespace GSMem
     {
         ReadRowImpl<P8PageLookupTable, 128, 64, 1>(PageTableP8, data, bp, bw, x, y, count, dst);
     }
+    SwizzleTable GetSwizzleTable(u32 psm)
+    {
+        switch (psm)
+        {
+        case 0x00: case 0x01: case 0x1B: case 0x24: case 0x2C: // CT32, CT24, T8H, T4HL, T4HH
+            return {&PageTableC32[0][0][0], 64, 32};
+        case 0x30: case 0x31: // Z32, Z24
+            return {&PageTableZ32[0][0][0], 64, 32};
+        case 0x02: return {&PageTableC16[0][0][0], 64, 64};
+        case 0x0A: return {&PageTableC16S[0][0][0], 64, 64};
+        case 0x32: return {&PageTableZ16[0][0][0], 64, 64};
+        case 0x3A: return {&PageTableZ16S[0][0][0], 64, 64};
+        case 0x13: return {&PageTableP8[0][0][0], 128, 64};
+        case 0x14: return {&PageTableP4[0][0][0], 128, 128};
+        default: return {};
+        }
+    }
 }
 
 

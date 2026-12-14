@@ -7,6 +7,13 @@
 #include "runtime/gs/ps2_gs_memory.h"
 #include "ps2_log.h"
 #include <atomic>
+#include <bitset>
+#include <condition_variable>
+#include <cstdlib>
+#include <thread>
+#if defined(__linux__)
+#include <pthread.h>
+#endif
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
@@ -452,6 +459,1064 @@ namespace
     }
 }
 
+namespace
+{
+    using VramReadFn = uint32_t (*)(uint8_t *, uint32_t, uint32_t, uint32_t, uint32_t);
+    using VramWriteFn = void (*)(uint8_t *, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t);
+
+    // lroundf for the values the texture filter produces, without the libm
+    // call: halves round away from zero.
+    inline int roundHalfAway(float v)
+    {
+        int i = static_cast<int>(v);
+        const float f = v - static_cast<float>(i);
+        if (f >= 0.5f)
+            ++i;
+        else if (f <= -0.5f)
+            --i;
+        return i;
+    }
+
+    inline int floorToInt(float v)
+    {
+        int i = static_cast<int>(v);
+        if (static_cast<float>(i) > v)
+            --i;
+        return i;
+    }
+
+    inline uint8_t lerpTexel(uint32_t c00, uint32_t c10, uint32_t c01, uint32_t c11, float fx, float fy)
+    {
+        const float top = static_cast<float>(c00) + (static_cast<float>(c10) - static_cast<float>(c00)) * fx;
+        const float bottom = static_cast<float>(c01) + (static_cast<float>(c11) - static_cast<float>(c01)) * fx;
+        return clampU8(roundHalfAway(top + (bottom - top) * fy));
+    }
+
+    enum class PixelKind : uint8_t { P32, P24, P16, P8, P4, P8H, P4HL, P4HH, Other };
+
+    PixelKind pixelKindOf(uint32_t psm)
+    {
+        switch (psm)
+        {
+        case GS_PSM_CT32: case GS_PSM_Z32: return PixelKind::P32;
+        case GS_PSM_CT24: case GS_PSM_Z24: return PixelKind::P24;
+        case GS_PSM_CT16: case GS_PSM_CT16S: case GS_PSM_Z16: case GS_PSM_Z16S: return PixelKind::P16;
+        case GS_PSM_T8: return PixelKind::P8;
+        case GS_PSM_T4: return PixelKind::P4;
+        case GS_PSM_T8H: return PixelKind::P8H;
+        case GS_PSM_T4HL: return PixelKind::P4HL;
+        case GS_PSM_T4HH: return PixelKind::P4HH;
+        default: return PixelKind::Other;
+        }
+    }
+
+    inline uint32_t log2PowerOfTwo(uint32_t v)
+    {
+        uint32_t shift = 0u;
+        while ((1u << shift) < v)
+            ++shift;
+        return shift;
+    }
+
+    // One buffer in local memory: GSMem's Read()/Write() addressing with the
+    // per-buffer part done once. pixel() is their pixel_addr.
+    struct Surface
+    {
+        const u16 *table = nullptr;
+        uint32_t pageWShift = 0, pageHShift = 0;
+        uint32_t basePage = 0, pagesPerRow = 0;
+        PixelKind kind = PixelKind::Other;
+
+        bool setup(uint32_t psm, uint32_t bp, uint32_t bw)
+        {
+            kind = pixelKindOf(psm);
+            const GSMem::SwizzleTable swizzle = GSMem::GetSwizzleTable(psm);
+            if (kind == PixelKind::Other || !swizzle.table)
+            {
+                table = nullptr;
+                kind = PixelKind::Other;
+                return false;
+            }
+            pageWShift = log2PowerOfTwo(swizzle.pageWidth);
+            pageHShift = log2PowerOfTwo(swizzle.pageHeight);
+            table = swizzle.table + (bp % 32u) * swizzle.pageWidth * swizzle.pageHeight;
+            basePage = bp / 32u;
+            pagesPerRow = (bw * 64u) / swizzle.pageWidth;
+            return true;
+        }
+
+        inline uint32_t pixel(uint32_t x, uint32_t y) const
+        {
+            const uint32_t page = basePage + (y >> pageHShift) * pagesPerRow + (x >> pageWShift);
+            const uint32_t inPage = ((y & ((1u << pageHShift) - 1u)) << pageWShift) + (x & ((1u << pageWShift) - 1u));
+            return (page << (pageWShift + pageHShift)) + table[inPage];
+        }
+
+        inline uint32_t read(const uint8_t *vram, uint32_t pix) const
+        {
+            constexpr uint32_t kMem = static_cast<uint32_t>(GSMem::MEMORY_SIZE);
+            switch (kind)
+            {
+            case PixelKind::P32:
+            {
+                uint32_t v;
+                std::memcpy(&v, vram + ((pix * 4u) & (kMem - 4u)), 4u);
+                return v;
+            }
+            case PixelKind::P24:
+            {
+                uint32_t v;
+                std::memcpy(&v, vram + ((pix * 4u) & (kMem - 4u)), 4u);
+                return v & 0x00FFFFFFu;
+            }
+            case PixelKind::P16:
+            {
+                uint16_t v;
+                std::memcpy(&v, vram + ((pix * 2u) & (kMem - 2u)), 2u);
+                return v;
+            }
+            case PixelKind::P8:
+                return vram[pix & (kMem - 1u)];
+            case PixelKind::P4:
+                return (vram[(pix >> 1) & (kMem - 1u)] >> ((pix & 1u) * 4u)) & 0x0Fu;
+            case PixelKind::P8H:
+                return vram[(pix * 4u + 3u) & (kMem - 1u)];
+            case PixelKind::P4HL:
+                return vram[(pix * 4u + 3u) & (kMem - 1u)] & 0x0Fu;
+            case PixelKind::P4HH:
+                return (vram[(pix * 4u + 3u) & (kMem - 1u)] >> 4) & 0x0Fu;
+            default:
+                return 0u;
+            }
+        }
+
+        // Only the frame and depth kinds: P32, P24 and P16.
+        inline void write(uint8_t *vram, uint32_t pix, uint32_t value) const
+        {
+            constexpr uint32_t kMem = static_cast<uint32_t>(GSMem::MEMORY_SIZE);
+            switch (kind)
+            {
+            case PixelKind::P32:
+                std::memcpy(vram + ((pix * 4u) & (kMem - 4u)), &value, 4u);
+                break;
+            case PixelKind::P24:
+            {
+                uint8_t *ptr = vram + ((pix * 4u) & (kMem - 4u));
+                uint32_t old;
+                std::memcpy(&old, ptr, 4u);
+                value = (old & 0xFF000000u) | (value & 0x00FFFFFFu);
+                std::memcpy(ptr, &value, 4u);
+                break;
+            }
+            case PixelKind::P16:
+            {
+                const uint16_t v = static_cast<uint16_t>(value);
+                std::memcpy(vram + ((pix * 2u) & (kMem - 2u)), &v, 2u);
+                break;
+            }
+            default:
+                break;
+            }
+        }
+    };
+
+    inline bool writableKind(PixelKind kind)
+    {
+        return kind == PixelKind::P32 || kind == PixelKind::P24 || kind == PixelKind::P16;
+    }
+
+    // Everything WritePixel used to decode from the GS registers for every
+    // pixel, decoded once per primitive. Same tests, same order, same values.
+    struct PixelPipe
+    {
+        uint8_t *vram = nullptr;
+        int sx0 = 0, sx1 = 0, sy0 = 0, sy1 = 0;
+        bool fge = false;
+        uint8_t fogR = 0, fogG = 0, fogB = 0;
+        uint32_t fbp = 0, fbw = 1, fpsm = 0, zbp = 0, zpsm = 0;
+        bool fb16 = false, fbCt24 = false;
+        VramReadFn readFrame = nullptr, readZ = nullptr;
+        VramWriteFn writeFrame = nullptr, writeZ = nullptr;
+        uint64_t test = 0;
+        bool alphaTest = false;
+        uint8_t atst = 0, aref = 0;
+        PixelWriteMask failMask{};
+        bool dateRead = false;
+        uint32_t ztst = 0;
+        bool abe = false, pabe = false, fba = false, zmask = false;
+        uint8_t asel = 0, bsel = 0, csel = 0, dsel = 0, fix = 0;
+        uint32_t fbmsk = 0;
+        Surface frameSurface, zSurface;
+        bool fastFrame = false, fastZ = false;
+
+        inline uint32_t readFrameAt(int x, int y, uint32_t pix) const
+        {
+            return fastFrame ? frameSurface.read(vram, pix)
+                             : readFrame(vram, fbp, fbw, static_cast<uint32_t>(x), static_cast<uint32_t>(y));
+        }
+
+        bool alphaPasses(uint8_t alpha) const
+        {
+            if (!alphaTest)
+                return true;
+            switch (atst)
+            {
+            case 0: return false;
+            case 1: return true;
+            case 2: return alpha < aref;
+            case 3: return alpha <= aref;
+            case 4: return alpha == aref;
+            case 5: return alpha >= aref;
+            case 6: return alpha > aref;
+            case 7: return alpha != aref;
+            default: return true;
+            }
+        }
+
+        inline void write(int x, int y, int z, uint8_t r, uint8_t g, uint8_t b, uint8_t a, uint8_t fog) const
+        {
+            if (x < sx0 || x > sx1 || y < sy0 || y > sy1)
+                return;
+
+            if (fge)
+            {
+                const uint32_t inverseFog = 255u - fog;
+                r = static_cast<uint8_t>(((static_cast<uint32_t>(fog) * r) >> 8) + ((inverseFog * fogR) >> 8));
+                g = static_cast<uint8_t>(((static_cast<uint32_t>(fog) * g) >> 8) + ((inverseFog * fogG) >> 8));
+                b = static_cast<uint8_t>(((static_cast<uint32_t>(fog) * b) >> 8) + ((inverseFog * fogB) >> 8));
+            }
+
+            const PixelWriteMask writeMask = alphaPasses(a) ? PixelWriteMask{} : failMask;
+            if (!writeMask.writesAnything())
+                return;
+
+            const bool preserveDestinationAlpha = writeMask.writeRgb && !writeMask.writeAlpha && fpsm == GS_PSM_CT32;
+            const bool frmw = dateRead || (writeMask.writesFramebuffer() && (fbmsk != 0u || abe || preserveDestinationAlpha));
+
+            const uint32_t fpix = fastFrame ? frameSurface.pixel(static_cast<uint32_t>(x), static_cast<uint32_t>(y)) : 0u;
+            u32 rawFramebufferPixel = 0;
+            u32 fbrgba = 0;
+            if (frmw)
+            {
+                rawFramebufferPixel = readFrameAt(x, y, fpix);
+                fbrgba = rawFramebufferPixel;
+                if (fb16)
+                    fbrgba = Rgba5551ToRgba8888(static_cast<u16>(fbrgba));
+                else if (fbCt24)
+                    fbrgba |= 0x80000000u;
+            }
+
+            if (!passesDestinationAlphaTest(test, static_cast<uint8_t>(fpsm), rawFramebufferPixel))
+                return;
+
+            if (ztst == 0u)
+                return;
+            const uint32_t zpix = fastZ ? zSurface.pixel(static_cast<uint32_t>(x), static_cast<uint32_t>(y)) : 0u;
+            if (ztst != 1u)
+            {
+                const uint32_t storedZ = fastZ ? zSurface.read(vram, zpix)
+                                               : readZ(vram, zbp, fbw, static_cast<uint32_t>(x), static_cast<uint32_t>(y));
+                if (ztst == 2u ? !(static_cast<uint32_t>(z) >= storedZ) : !(static_cast<uint32_t>(z) > storedZ))
+                    return;
+            }
+
+            if (writeMask.writesFramebuffer())
+            {
+                if (abe && !(pabe && (a & 0x80u) == 0u))
+                {
+                    const int dr = static_cast<int>(fbrgba & 0xFFu);
+                    const int dg = static_cast<int>((fbrgba >> 8) & 0xFFu);
+                    const int db = static_cast<int>((fbrgba >> 16) & 0xFFu);
+                    const int da = static_cast<int>((fbrgba >> 24) & 0xFFu);
+                    const int cAlpha = (csel == 0) ? a : (csel == 1) ? da : fix;
+                    auto pick = [](uint8_t sel, int cs, int cd) -> int
+                    { return sel == 0 ? cs : sel == 1 ? cd : 0; };
+                    r = clampU8(((pick(asel, r, dr) - pick(bsel, r, dr)) * cAlpha >> 7) + pick(dsel, r, dr));
+                    g = clampU8(((pick(asel, g, dg) - pick(bsel, g, dg)) * cAlpha >> 7) + pick(dsel, g, dg));
+                    b = clampU8(((pick(asel, b, db) - pick(bsel, b, db)) * cAlpha >> 7) + pick(dsel, b, db));
+                }
+
+                if (writeMask.writeAlpha && fba)
+                    a = static_cast<uint8_t>(a | 0x80u);
+
+                u32 pixel = pack32(r, g, b, a);
+                if (fbmsk != 0u)
+                    pixel = (pixel & ~fbmsk) | (fbrgba & fbmsk);
+                if (preserveDestinationAlpha)
+                    pixel = (pixel & 0x00FFFFFFu) | (fbrgba & 0xFF000000u);
+                if (fb16)
+                    pixel = Rgba8888ToRgba5551(pixel);
+
+                if (fastFrame)
+                    frameSurface.write(vram, fpix, pixel);
+                else
+                    writeFrame(vram, fbp, fbw, static_cast<uint32_t>(x), static_cast<uint32_t>(y), pixel);
+            }
+
+            if (writeMask.writeDepth && !zmask)
+            {
+                if (fastZ)
+                    zSurface.write(vram, zpix, static_cast<uint32_t>(z));
+                else
+                    writeZ(vram, zbp, fbw, static_cast<uint32_t>(x), static_cast<uint32_t>(y), static_cast<uint32_t>(z));
+            }
+        }
+    };
+
+    // CLUT entry for one index, read from local memory at draw time.
+    uint32_t lookupClutEntry(const GSDrawState &state, uint8_t *vram, uint8_t index)
+    {
+        const auto &tex = state.context.tex0;
+        const uint32_t clutIndex = resolveClutIndex(index, tex.cpsm, tex.csm, tex.csa, tex.psm);
+        const uint32_t clutWidth = (state.texclut.cbw != 0u) ? static_cast<uint32_t>(state.texclut.cbw) : 1u;
+        const uint32_t clutX = static_cast<uint32_t>(state.texclut.cou) + (clutIndex & 0x0Fu);
+        const uint32_t clutY = static_cast<uint32_t>(state.texclut.cov) + (clutIndex >> 4);
+        const uint32_t cbp = tex.cbp;
+
+        switch (tex.cpsm)
+        {
+        case GS_PSM_CT32:
+            return applyTexa(state.texa, tex.cpsm, GSMem::ReadCT32(vram, cbp, clutWidth, clutX, clutY));
+        case GS_PSM_CT24:
+            return applyTexa(state.texa, tex.cpsm, GSMem::ReadCT24(vram, cbp, clutWidth, clutX, clutY));
+        case GS_PSM_CT16:
+            return applyTexa(state.texa, tex.cpsm, Rgba5551ToRgba8888(GSMem::ReadCT16(vram, cbp, clutWidth, clutX, clutY)));
+        case GS_PSM_CT16S:
+            return applyTexa(state.texa, tex.cpsm, Rgba5551ToRgba8888(GSMem::ReadCT16S(vram, cbp, clutWidth, clutX, clutY)));
+        default:
+            break;
+        }
+        return 0xFFFF00FFu;
+    }
+
+    // Texture lookup state for one primitive. The CLUT is read once per
+    // primitive instead of once per texel: a primitive's own pixels never
+    // land in the CLUT it samples from (DQ8 keeps them in separate pages).
+    struct TexSampler
+    {
+        enum Kind : uint8_t { Direct32, Direct16, Indexed, Invalid };
+
+        uint8_t *vram = nullptr;
+        int texW = 1, texH = 1;
+        uint8_t wrapU = 0, wrapV = 0;
+        uint16_t minU = 0, maxU = 0, minV = 0, maxV = 0;
+        bool fst = false, linear = false;
+        uint8_t psm = 0;
+        uint32_t tbp0 = 0, tbw = 0;
+        VramReadFn read = nullptr;
+        Kind kind = Invalid;
+        GSTexaReg texa{};
+        Surface surface;
+        bool fast = false;
+        uint32_t clut[256];
+
+        inline uint32_t point(int sampleU, int sampleV) const
+        {
+            sampleU = wrapTextureCoordinate(sampleU, texW, wrapU, minU, maxU);
+            sampleV = wrapTextureCoordinate(sampleV, texH, wrapV, minV, maxV);
+            const u32 out = fast ? surface.read(vram, surface.pixel(static_cast<uint32_t>(sampleU), static_cast<uint32_t>(sampleV)))
+                                 : read(vram, tbp0, tbw, static_cast<uint32_t>(sampleU), static_cast<uint32_t>(sampleV));
+            switch (kind)
+            {
+            case Direct32:
+                return applyTexa(texa, psm, out);
+            case Direct16:
+                return applyTexa(texa, psm, Rgba5551ToRgba8888(static_cast<u16>(out)));
+            case Indexed:
+                return clut[static_cast<u8>(out)];
+            default:
+                return 0xFFFF00FFu;
+            }
+        }
+
+        inline uint32_t sample(float s, float t, float q, uint16_t u, uint16_t v) const
+        {
+            float texUf, texVf;
+            if (fst)
+            {
+                texUf = static_cast<float>(u) / 16.0f;
+                texVf = static_cast<float>(v) / 16.0f;
+            }
+            else
+            {
+                const float invQ = 1.0f / fabsQ(q);
+                texUf = s * invQ * static_cast<float>(texW);
+                texVf = t * invQ * static_cast<float>(texH);
+            }
+
+            if (!linear)
+                return point(static_cast<int>(texUf), static_cast<int>(texVf));
+
+            const float sampleU = texUf - 0.5f;
+            const float sampleV = texVf - 0.5f;
+            const int u0 = floorToInt(sampleU);
+            const int v0 = floorToInt(sampleV);
+            const float fx = sampleU - static_cast<float>(u0);
+            const float fy = sampleV - static_cast<float>(v0);
+
+            const uint32_t c00 = point(u0, v0);
+            const uint32_t c10 = point(u0 + 1, v0);
+            const uint32_t c01 = point(u0, v0 + 1);
+            const uint32_t c11 = point(u0 + 1, v0 + 1);
+
+            uint32_t result = 0u;
+            for (uint32_t shift = 0u; shift < 32u; shift += 8u)
+            {
+                result |= static_cast<uint32_t>(lerpTexel((c00 >> shift) & 0xFFu, (c10 >> shift) & 0xFFu,
+                                                          (c01 >> shift) & 0xFFu, (c11 >> shift) & 0xFFu, fx, fy))
+                          << shift;
+            }
+            return result;
+        }
+    };
+
+    void setupPixelPipe(PixelPipe &pipe, const GSDrawState &state, uint8_t *vram,
+                        const VramReadFn *readFns, const VramWriteFn *writeFns)
+    {
+        const auto &ctx = state.context;
+        pipe.vram = vram;
+        pipe.sx0 = ctx.scissor.x0;
+        pipe.sx1 = ctx.scissor.x1;
+        pipe.sy0 = ctx.scissor.y0;
+        pipe.sy1 = ctx.scissor.y1;
+        pipe.fge = state.prim.fge;
+        pipe.fogR = state.fogR;
+        pipe.fogG = state.fogG;
+        pipe.fogB = state.fogB;
+        pipe.fbp = GSInternal::framePageBaseToBlock(ctx.frame.fbp);
+        pipe.fbw = std::max<u32>(ctx.frame.fbw, 1u);
+        pipe.fpsm = ctx.frame.psm;
+        pipe.zbp = GSInternal::framePageBaseToBlock(ctx.zbuf.zbp);
+        pipe.zpsm = ctx.zbuf.psm;
+        pipe.fb16 = bitsPerPixel(static_cast<uint8_t>(pipe.fpsm)) == 16;
+        pipe.fbCt24 = pipe.fpsm == GS_PSM_CT24;
+        pipe.readFrame = readFns[pipe.fpsm & 0x3Fu];
+        pipe.writeFrame = writeFns[pipe.fpsm & 0x3Fu];
+        pipe.readZ = readFns[pipe.zpsm & 0x3Fu];
+        pipe.writeZ = writeFns[pipe.zpsm & 0x3Fu];
+        pipe.test = ctx.test;
+        pipe.alphaTest = (ctx.test & 0x1u) != 0u;
+        pipe.atst = static_cast<uint8_t>((ctx.test >> 1) & 0x7u);
+        pipe.aref = static_cast<uint8_t>((ctx.test >> 4) & 0xFFu);
+        // classifyAlphaTest's answer for a failing pixel. atst 1 (ALWAYS)
+        // never fails, so any value that fails gives the same mask.
+        pipe.failMask = classifyAlphaTest(ctx.test | 0x1u, 0u, static_cast<uint8_t>(pipe.fpsm));
+        if (passesAlphaTest(ctx.test | 0x1u, 0u))
+        {
+            // Value 0 passes this comparison; find one that fails.
+            for (int v = 1; v < 256; ++v)
+                if (!passesAlphaTest(ctx.test | 0x1u, static_cast<uint8_t>(v)))
+                {
+                    pipe.failMask = classifyAlphaTest(ctx.test | 0x1u, static_cast<uint8_t>(v), static_cast<uint8_t>(pipe.fpsm));
+                    break;
+                }
+        }
+        pipe.dateRead = ((ctx.test >> 14) & 0x1u) != 0u &&
+                        (pipe.fpsm == GS_PSM_CT32 || pipe.fpsm == GS_PSM_CT16 || pipe.fpsm == GS_PSM_CT16S);
+        pipe.ztst = static_cast<uint32_t>((ctx.test >> 17) & 3u);
+        pipe.abe = state.prim.abe;
+        pipe.pabe = state.pabe;
+        pipe.asel = static_cast<uint8_t>(ctx.alpha & 3u);
+        pipe.bsel = static_cast<uint8_t>((ctx.alpha >> 2) & 3u);
+        pipe.csel = static_cast<uint8_t>((ctx.alpha >> 4) & 3u);
+        pipe.dsel = static_cast<uint8_t>((ctx.alpha >> 6) & 3u);
+        pipe.fix = static_cast<uint8_t>((ctx.alpha >> 32) & 0xFFu);
+        pipe.fba = (ctx.fba & 0x1ull) != 0ull && ctx.frame.psm != GS_PSM_CT24;
+        pipe.fbmsk = ctx.frame.fbmsk;
+        pipe.zmask = ctx.zbuf.zmask;
+    }
+
+    void setupTexSampler(TexSampler &sampler, const GSDrawState &state, uint8_t *vram, const VramReadFn *readFns)
+    {
+        const auto &ctx = state.context;
+        const auto &tex = ctx.tex0;
+        sampler.vram = vram;
+        sampler.texW = state.textureWidth;
+        sampler.texH = state.textureHeight;
+        const uint64_t clamp = ctx.clamp;
+        sampler.wrapU = static_cast<uint8_t>(clamp & 0x3u);
+        sampler.wrapV = static_cast<uint8_t>((clamp >> 2) & 0x3u);
+        sampler.minU = static_cast<uint16_t>((clamp >> 4) & 0x3FFu);
+        sampler.maxU = static_cast<uint16_t>((clamp >> 14) & 0x3FFu);
+        sampler.minV = static_cast<uint16_t>((clamp >> 24) & 0x3FFu);
+        sampler.maxV = static_cast<uint16_t>((clamp >> 34) & 0x3FFu);
+        sampler.fst = state.prim.fst;
+        sampler.linear = state.linearFilter;
+        sampler.psm = tex.psm;
+        sampler.tbp0 = tex.tbp0;
+        sampler.tbw = tex.tbw;
+        sampler.read = readFns[tex.psm & 0x3Fu];
+        sampler.texa = state.texa;
+        switch (tex.psm)
+        {
+        case GS_PSM_CT32:
+        case GS_PSM_Z32:
+        case GS_PSM_CT24:
+        case GS_PSM_Z24:
+            sampler.kind = TexSampler::Direct32;
+            break;
+        case GS_PSM_CT16:
+        case GS_PSM_CT16S:
+        case GS_PSM_Z16:
+        case GS_PSM_Z16S:
+            sampler.kind = TexSampler::Direct16;
+            break;
+        case GS_PSM_T8:
+        case GS_PSM_T8H:
+        case GS_PSM_T4:
+        case GS_PSM_T4HL:
+        case GS_PSM_T4HH:
+        {
+            sampler.kind = TexSampler::Indexed;
+            const bool fourBit = tex.psm == GS_PSM_T4 || tex.psm == GS_PSM_T4HL || tex.psm == GS_PSM_T4HH;
+            const uint32_t entries = fourBit ? 16u : 256u;
+            for (uint32_t i = 0; i < entries; ++i)
+                sampler.clut[i] = lookupClutEntry(state, vram, static_cast<uint8_t>(i));
+            break;
+        }
+        default:
+            sampler.kind = TexSampler::Invalid;
+            break;
+        }
+    }
+
+    // Rows are dealt to raster threads in bands of 8, which keeps each GS
+    // block (8 rows of a 32-bit page, 8 of a 16-bit one) on one thread.
+    inline bool ownsRow(int y, int band, int bands)
+    {
+        return bands <= 1 || (static_cast<uint32_t>(y) >> 3) % static_cast<uint32_t>(bands) == static_cast<uint32_t>(band);
+    }
+
+    // yMin/yMax limit the rows drawn, so a sprite can be drawn in row chunks;
+    // every row is computed from y alone, so the pixels do not change.
+    void drawSprite(const GSPrimitiveBatch &batch, const PixelPipe &pipe, const TexSampler &sampler,
+                    int band = 0, int bands = 1, int yMin = INT_MIN, int yMax = INT_MAX)
+    {
+        const GSDrawState &state = batch.state;
+        const GSVertex &v0 = batch.vertices[0];
+        const GSVertex &v1 = batch.vertices[1];
+        const auto &ctx = state.context;
+
+        int ofx = ctx.xyoffset.ofx >> 4;
+        int ofy = ctx.xyoffset.ofy >> 4;
+
+        int x0 = static_cast<int>(v0.x) - ofx;
+        int y0 = static_cast<int>(v0.y) - ofy;
+        int x1 = static_cast<int>(v1.x) - ofx;
+        int y1 = static_cast<int>(v1.y) - ofy;
+        u32 z1 = static_cast<u32>(v1.z);
+
+        if (x0 > x1)
+            std::swap(x0, x1);
+        if (y0 > y1)
+            std::swap(y0, y1);
+
+        const int unclippedX0 = x0;
+        const int unclippedY0 = y0;
+        const int spanX = std::max(1, x1 - x0);
+        const int spanY = std::max(1, y1 - y0);
+        const int unclippedX1 = unclippedX0 + spanX - 1;
+        const int unclippedY1 = unclippedY0 + spanY - 1;
+
+        if (unclippedX1 < ctx.scissor.x0 || unclippedX0 > ctx.scissor.x1 ||
+            unclippedY1 < ctx.scissor.y0 || unclippedY0 > ctx.scissor.y1)
+            return;
+
+        const int drawX0 = clampInt(unclippedX0, ctx.scissor.x0, ctx.scissor.x1);
+        const int drawY0 = clampInt(unclippedY0, ctx.scissor.y0, ctx.scissor.y1);
+        const int drawX1 = clampInt(unclippedX1, ctx.scissor.x0, ctx.scissor.x1);
+        const int drawY1 = clampInt(unclippedY1, ctx.scissor.y0, ctx.scissor.y1);
+
+        const uint8_t r = v1.r, g = v1.g, b = v1.b, a = v1.a;
+
+        if (!state.prim.tme)
+        {
+            for (int y = drawY0; y <= drawY1; ++y)
+            {
+                if (y < yMin || y > yMax || !ownsRow(y, band, bands))
+                    continue;
+                for (int x = drawX0; x <= drawX1; ++x)
+                    pipe.write(x, y, static_cast<int>(z1), r, g, b, a, v1.fog);
+            }
+            return;
+        }
+
+        const auto &tex = ctx.tex0;
+        const int texW = state.textureWidth;
+        const int texH = state.textureHeight;
+
+        float u0f, v0f, u1f, v1f;
+        if (state.prim.fst)
+        {
+            u0f = static_cast<float>(v0.u >> 4);
+            v0f = static_cast<float>(v0.v >> 4);
+            u1f = static_cast<float>(v1.u >> 4);
+            v1f = static_cast<float>(v1.v >> 4);
+        }
+        else
+        {
+            const float q0 = fabsQ(v0.q);
+            const float q1 = fabsQ(v1.q);
+            u0f = (v0.s / q0) * static_cast<float>(texW);
+            v0f = (v0.t / q0) * static_cast<float>(texH);
+            u1f = (v1.s / q1) * static_cast<float>(texW);
+            v1f = (v1.t / q1) * static_cast<float>(texH);
+        }
+
+        float spriteW = static_cast<float>(spanX);
+        float spriteH = static_cast<float>(spanY);
+        if (spriteW < 1.0f)
+            spriteW = 1.0f;
+        if (spriteH < 1.0f)
+            spriteH = 1.0f;
+
+        for (int y = drawY0; y <= drawY1; ++y)
+        {
+            if (y < yMin || y > yMax || !ownsRow(y, band, bands))
+                continue;
+            const float ty = (static_cast<float>(y - unclippedY0) + 0.5f) / spriteH;
+            const float texVf = v0f + (v1f - v0f) * ty;
+            int fixedV = 0;
+            if (state.prim.fst)
+                fixedV = clampInt(static_cast<int>((texVf * 16.0f) + 0.5f), 0, 0xFFFF);
+
+            for (int x = drawX0; x <= drawX1; ++x)
+            {
+                const float tx = (static_cast<float>(x - unclippedX0) + 0.5f) / spriteW;
+                const float texUf = u0f + (u1f - u0f) * tx;
+                uint32_t texel;
+                if (state.prim.fst)
+                {
+                    const int fixedU = clampInt(static_cast<int>((texUf * 16.0f) + 0.5f), 0, 0xFFFF);
+                    texel = sampler.sample(0.0f, 0.0f, 1.0f, static_cast<uint16_t>(fixedU), static_cast<uint16_t>(fixedV));
+                }
+                else
+                {
+                    texel = sampler.sample(texUf / static_cast<float>(texW), texVf / static_cast<float>(texH), 1.0f, 0u, 0u);
+                }
+
+                const TextureCombineResult color = combineTexture(tex, r, g, b, a,
+                                                                  static_cast<uint8_t>(texel & 0xFF),
+                                                                  static_cast<uint8_t>((texel >> 8) & 0xFF),
+                                                                  static_cast<uint8_t>((texel >> 16) & 0xFF),
+                                                                  static_cast<uint8_t>((texel >> 24) & 0xFF));
+                pipe.write(x, y, static_cast<int>(z1), color.r, color.g, color.b, color.a, v1.fog);
+            }
+        }
+    }
+
+    void drawTriangle(const GSPrimitiveBatch &batch, const PixelPipe &pipe, const TexSampler &sampler,
+                      int band = 0, int bands = 1)
+    {
+        const GSDrawState &state = batch.state;
+        const GSVertex &v0 = batch.vertices[0];
+        const GSVertex &v1 = batch.vertices[1];
+        const GSVertex &v2 = batch.vertices[2];
+        const auto &ctx = state.context;
+
+        int ofx = ctx.xyoffset.ofx >> 4;
+        int ofy = ctx.xyoffset.ofy >> 4;
+
+        float fx0 = v0.x - static_cast<float>(ofx);
+        float fy0 = v0.y - static_cast<float>(ofy);
+        float fx1 = v1.x - static_cast<float>(ofx);
+        float fy1 = v1.y - static_cast<float>(ofy);
+        float fx2 = v2.x - static_cast<float>(ofx);
+        float fy2 = v2.y - static_cast<float>(ofy);
+
+        int minX = static_cast<int>(std::floor(std::min({fx0, fx1, fx2})));
+        int maxX = static_cast<int>(std::ceil(std::max({fx0, fx1, fx2})));
+        int minY = static_cast<int>(std::floor(std::min({fy0, fy1, fy2})));
+        int maxY = static_cast<int>(std::ceil(std::max({fy0, fy1, fy2})));
+
+        minX = clampInt(minX, ctx.scissor.x0, ctx.scissor.x1);
+        maxX = clampInt(maxX, ctx.scissor.x0, ctx.scissor.x1);
+        minY = clampInt(minY, ctx.scissor.y0, ctx.scissor.y1);
+        maxY = clampInt(maxY, ctx.scissor.y0, ctx.scissor.y1);
+
+        float denom = (fy1 - fy2) * (fx0 - fx2) + (fx2 - fx1) * (fy0 - fy2);
+        if (std::fabs(denom) < 0.001f)
+            return;
+
+        const float winding = (denom < 0.0f) ? -1.0f : 1.0f;
+        const float invAbsDenom = 1.0f / std::fabs(denom);
+        constexpr float kEdgeEpsilon = 1.0e-4f;
+        const auto &tex = ctx.tex0;
+
+        for (int y = minY; y <= maxY; ++y)
+        {
+            if (!ownsRow(y, band, bands))
+                continue;
+            float py = static_cast<float>(y) + 0.5f;
+            for (int x = minX; x <= maxX; ++x)
+            {
+                float px = static_cast<float>(x) + 0.5f;
+
+                float w0 = (((fy1 - fy2) * (px - fx2) + (fx2 - fx1) * (py - fy2)) * winding) * invAbsDenom;
+                float w1 = (((fy2 - fy0) * (px - fx2) + (fx0 - fx2) * (py - fy2)) * winding) * invAbsDenom;
+                float w2 = 1.0f - w0 - w1;
+
+                if (w0 < -kEdgeEpsilon || w1 < -kEdgeEpsilon || w2 < -kEdgeEpsilon)
+                    continue;
+
+                double z = v0.z * w0 + v1.z * w1 + v2.z * w2;
+
+                uint8_t r, g, b, a;
+                if (state.prim.iip)
+                {
+                    r = clampU8(static_cast<int>(v0.r * w0 + v1.r * w1 + v2.r * w2));
+                    g = clampU8(static_cast<int>(v0.g * w0 + v1.g * w1 + v2.g * w2));
+                    b = clampU8(static_cast<int>(v0.b * w0 + v1.b * w1 + v2.b * w2));
+                    a = clampU8(static_cast<int>(v0.a * w0 + v1.a * w1 + v2.a * w2));
+                }
+                else
+                {
+                    r = v2.r;
+                    g = v2.g;
+                    b = v2.b;
+                    a = v2.a;
+                }
+
+                if (state.prim.tme)
+                {
+                    uint32_t texel;
+                    if (state.prim.fst)
+                    {
+                        const uint16_t iu = static_cast<uint16_t>(v0.u * w0 + v1.u * w1 + v2.u * w2);
+                        const uint16_t iv = static_cast<uint16_t>(v0.v * w0 + v1.v * w1 + v2.v * w2);
+                        texel = sampler.sample(0.0f, 0.0f, 1.0f, iu, iv);
+                    }
+                    else
+                    {
+                        // The GS DDA interpolates the homogeneous S, T and Q
+                        // values. Texel coordinates are calculated from S/Q and
+                        // T/Q only after interpolation.
+                        const float is = v0.s * w0 + v1.s * w1 + v2.s * w2;
+                        const float it = v0.t * w0 + v1.t * w1 + v2.t * w2;
+                        const float iq = v0.q * w0 + v1.q * w1 + v2.q * w2;
+                        texel = sampler.sample(is, it, iq, 0u, 0u);
+                    }
+
+                    const TextureCombineResult color = combineTexture(tex, r, g, b, a,
+                                                                      static_cast<uint8_t>(texel & 0xFF),
+                                                                      static_cast<uint8_t>((texel >> 8) & 0xFF),
+                                                                      static_cast<uint8_t>((texel >> 16) & 0xFF),
+                                                                      static_cast<uint8_t>((texel >> 24) & 0xFF));
+                    r = color.r;
+                    g = color.g;
+                    b = color.b;
+                    a = color.a;
+                }
+
+                const uint8_t fog = clampU8(static_cast<int>(v0.fog * w0 + v1.fog * w1 + v2.fog * w2));
+                pipe.write(x, y, static_cast<int>(static_cast<u32>(z + 0.5)), r, g, b, a, fog);
+            }
+        }
+    }
+
+    void drawLine(const GSPrimitiveBatch &batch, const PixelPipe &pipe)
+    {
+        const GSDrawState &state = batch.state;
+        const GSVertex &v0 = batch.vertices[0];
+        const GSVertex &v1 = batch.vertices[1];
+        const auto &ctx = state.context;
+
+        int ofx = ctx.xyoffset.ofx >> 4;
+        int ofy = ctx.xyoffset.ofy >> 4;
+
+        int x0 = static_cast<int>(v0.x) - ofx;
+        int y0 = static_cast<int>(v0.y) - ofy;
+        int x1 = static_cast<int>(v1.x) - ofx;
+        int y1 = static_cast<int>(v1.y) - ofy;
+
+        int dx = std::abs(x1 - x0);
+        int dy = -std::abs(y1 - y0);
+        int sx = (x0 < x1) ? 1 : -1;
+        int sy = (y0 < y1) ? 1 : -1;
+        int err = dx + dy;
+
+        int totalSteps = std::max(std::abs(x1 - x0), std::abs(y1 - y0));
+        if (totalSteps == 0)
+            totalSteps = 1;
+        int step = 0;
+
+        for (;;)
+        {
+            float t = static_cast<float>(step) / static_cast<float>(totalSteps);
+            uint8_t r, g, b, a;
+            if (state.prim.iip)
+            {
+                r = clampU8(static_cast<int>(v0.r + (v1.r - v0.r) * t));
+                g = clampU8(static_cast<int>(v0.g + (v1.g - v0.g) * t));
+                b = clampU8(static_cast<int>(v0.b + (v1.b - v0.b) * t));
+                a = clampU8(static_cast<int>(v0.a + (v1.a - v0.a) * t));
+            }
+            else
+            {
+                r = v1.r;
+                g = v1.g;
+                b = v1.b;
+                a = v1.a;
+            }
+
+            double z = (v0.z + (v1.z - v0.z) * t);
+            const uint8_t fog = clampU8(static_cast<int>(v0.fog + (v1.fog - v0.fog) * t));
+            pipe.write(x0, y0, static_cast<int>(static_cast<u32>(z)), r, g, b, a, fog);
+
+            if (x0 == x1 && y0 == y1)
+                break;
+
+            int e2 = 2 * err;
+            if (e2 >= dy)
+            {
+                err += dy;
+                x0 += sx;
+            }
+            if (e2 <= dx)
+            {
+                err += dx;
+                y0 += sy;
+            }
+            ++step;
+        }
+    }
+
+    using PageSet = std::bitset<512>;
+
+    // The 8 KiB pages (mod 4 MiB, as GSMem wraps addresses) a rectangle of a
+    // buffer can touch. Each page's successor is included: a base pointer
+    // part-way into a page spills the swizzle into the next one.
+    void addRectPages(PageSet &set, uint32_t psm, uint32_t bp, uint32_t bw, int x0, int y0, int x1, int y1)
+    {
+        if (x1 < x0 || y1 < y0)
+            return;
+        const GSMem::SwizzleTable swizzle = GSMem::GetSwizzleTable(psm);
+        if (!swizzle.table)
+        {
+            set.set();
+            return;
+        }
+        x0 = std::max(x0, 0);
+        y0 = std::max(y0, 0);
+        if (x1 < x0 || y1 < y0)
+            return;
+        const uint32_t pagesPerRow = (bw * 64u) / swizzle.pageWidth;
+        const uint32_t base = bp / 32u;
+        for (uint32_t py = static_cast<uint32_t>(y0) / swizzle.pageHeight; py <= static_cast<uint32_t>(y1) / swizzle.pageHeight; ++py)
+        {
+            for (uint32_t px = static_cast<uint32_t>(x0) / swizzle.pageWidth; px <= static_cast<uint32_t>(x1) / swizzle.pageWidth; ++px)
+            {
+                const uint32_t page = base + py * pagesPerRow + px;
+                set.set(page & 511u);
+                // A base that is not page aligned spills into the next page.
+                if ((bp & 31u) != 0u)
+                    set.set((page + 1u) & 511u);
+            }
+        }
+    }
+
+    // Pages a primitive may write: its bounding box, inside the scissor, in
+    // the frame and (when depth is tested) the Z buffer.
+    PageSet targetPages(const GSPrimitiveBatch &batch)
+    {
+        PageSet pages;
+        const auto &ctx = batch.state.context;
+        const float ofx = static_cast<float>(ctx.xyoffset.ofx >> 4);
+        const float ofy = static_cast<float>(ctx.xyoffset.ofy >> 4);
+        const uint32_t count = std::min<uint32_t>(batch.vertexCount, 3u);
+        float minX = 1e30f, minY = 1e30f, maxX = -1e30f, maxY = -1e30f;
+        for (uint32_t i = 0; i < count; ++i)
+        {
+            minX = std::min(minX, batch.vertices[i].x - ofx);
+            maxX = std::max(maxX, batch.vertices[i].x - ofx);
+            minY = std::min(minY, batch.vertices[i].y - ofy);
+            maxY = std::max(maxY, batch.vertices[i].y - ofy);
+        }
+        const int x0 = std::max<int>(static_cast<int>(std::floor(minX)) - 1, ctx.scissor.x0);
+        const int x1 = std::min<int>(static_cast<int>(std::ceil(maxX)) + 1, ctx.scissor.x1);
+        const int y0 = std::max<int>(static_cast<int>(std::floor(minY)) - 1, ctx.scissor.y0);
+        const int y1 = std::min<int>(static_cast<int>(std::ceil(maxY)) + 1, ctx.scissor.y1);
+        const uint32_t fbw = std::max<u32>(ctx.frame.fbw, 1u);
+        addRectPages(pages, ctx.frame.psm, GSInternal::framePageBaseToBlock(ctx.frame.fbp), fbw, x0, y0, x1, y1);
+        if (((ctx.test >> 17) & 3u) != 0u)
+            addRectPages(pages, ctx.zbuf.psm, GSInternal::framePageBaseToBlock(ctx.zbuf.zbp), fbw, x0, y0, x1, y1);
+        return pages;
+    }
+
+    int wrapExtent(uint8_t mode, int size, uint16_t regionMin, uint16_t regionMax)
+    {
+        switch (mode & 3u)
+        {
+        case 2:
+            return std::max<int>(regionMin, regionMax);
+        case 3:
+            return static_cast<int>(regionMin | regionMax);
+        default:
+            return size - 1;
+        }
+    }
+
+    void addClutPages(PageSet &pages, const GSDrawState &state);
+
+    // Pages a textured primitive reads: the texels its wrap modes can reach
+    // and its CLUT.
+    PageSet sourcePages(const GSDrawState &state)
+    {
+        PageSet pages;
+        const auto &ctx = state.context;
+        const auto &tex = ctx.tex0;
+        const uint64_t clamp = ctx.clamp;
+        const int maxU = wrapExtent(static_cast<uint8_t>(clamp & 3u), std::max<int>(state.textureWidth, 1),
+                                    static_cast<uint16_t>((clamp >> 4) & 0x3FFu), static_cast<uint16_t>((clamp >> 14) & 0x3FFu));
+        const int maxV = wrapExtent(static_cast<uint8_t>((clamp >> 2) & 3u), std::max<int>(state.textureHeight, 1),
+                                    static_cast<uint16_t>((clamp >> 24) & 0x3FFu), static_cast<uint16_t>((clamp >> 34) & 0x3FFu));
+        addRectPages(pages, tex.psm, tex.tbp0, tex.tbw, 0, 0, maxU, maxV);
+        addClutPages(pages, state);
+        return pages;
+    }
+
+    // The pages of an indexed texture's CLUT.
+    void addClutPages(PageSet &pages, const GSDrawState &state)
+    {
+        const auto &tex = state.context.tex0;
+        switch (tex.psm)
+        {
+        case GS_PSM_T8:
+        case GS_PSM_T8H:
+        case GS_PSM_T4:
+        case GS_PSM_T4HL:
+        case GS_PSM_T4HH:
+        {
+            const uint32_t clutWidth = state.texclut.cbw != 0u ? state.texclut.cbw : 1u;
+            addRectPages(pages, tex.cpsm, tex.cbp, clutWidth, state.texclut.cou, state.texclut.cov,
+                         state.texclut.cou + 15, state.texclut.cov + 31);
+            break;
+        }
+        default:
+            break;
+        }
+    }
+
+    // A textured sprite that samples the buffer it draws can still be drawn
+    // by several threads, in row chunks one after another, when no chunk
+    // samples a page it writes itself: a texel an earlier chunk writes is
+    // then written before it is read, and one a later chunk writes is read
+    // before it is written, just as when drawing in pixel order.
+    struct SpriteRows
+    {
+        int y0 = 0, y1 = -1, x0 = 0, x1 = -1;
+        int unclippedY0 = 0;
+        float spanY = 1.0f;
+        float u0f = 0.0f, u1f = 0.0f, v0f = 0.0f, v1f = 0.0f;
+    };
+
+    bool spriteRows(const GSPrimitiveBatch &batch, SpriteRows &rows)
+    {
+        const GSDrawState &state = batch.state;
+        const GSVertex &v0 = batch.vertices[0];
+        const GSVertex &v1 = batch.vertices[1];
+        const auto &ctx = state.context;
+        const int ofx = ctx.xyoffset.ofx >> 4;
+        const int ofy = ctx.xyoffset.ofy >> 4;
+        int x0 = static_cast<int>(v0.x) - ofx, y0 = static_cast<int>(v0.y) - ofy;
+        int x1 = static_cast<int>(v1.x) - ofx, y1 = static_cast<int>(v1.y) - ofy;
+        if (x0 > x1)
+            std::swap(x0, x1);
+        if (y0 > y1)
+            std::swap(y0, y1);
+        const int spanX = std::max(1, x1 - x0), spanY = std::max(1, y1 - y0);
+        const int ux1 = x0 + spanX - 1, uy1 = y0 + spanY - 1;
+        if (ux1 < ctx.scissor.x0 || x0 > ctx.scissor.x1 || uy1 < ctx.scissor.y0 || y0 > ctx.scissor.y1)
+            return false;
+        rows.x0 = clampInt(x0, ctx.scissor.x0, ctx.scissor.x1);
+        rows.x1 = clampInt(ux1, ctx.scissor.x0, ctx.scissor.x1);
+        rows.y0 = clampInt(y0, ctx.scissor.y0, ctx.scissor.y1);
+        rows.y1 = clampInt(uy1, ctx.scissor.y0, ctx.scissor.y1);
+        rows.unclippedY0 = y0;
+        rows.spanY = static_cast<float>(spanY);
+        if (state.prim.fst)
+        {
+            rows.u0f = static_cast<float>(v0.u >> 4);
+            rows.v0f = static_cast<float>(v0.v >> 4);
+            rows.u1f = static_cast<float>(v1.u >> 4);
+            rows.v1f = static_cast<float>(v1.v >> 4);
+        }
+        else
+        {
+            const float q0 = std::fabs(v0.q), q1 = std::fabs(v1.q);
+            if (!(q0 > 0.0f) || !(q1 > 0.0f))
+                return false;
+            rows.u0f = (v0.s / q0) * static_cast<float>(state.textureWidth);
+            rows.v0f = (v0.t / q0) * static_cast<float>(state.textureHeight);
+            rows.u1f = (v1.s / q1) * static_cast<float>(state.textureWidth);
+            rows.v1f = (v1.t / q1) * static_cast<float>(state.textureHeight);
+        }
+        return std::isfinite(rows.u0f) && std::isfinite(rows.u1f) && std::isfinite(rows.v0f) && std::isfinite(rows.v1f);
+    }
+
+    // Texel range [lo, hi] of one axis after the wrap mode, widened for
+    // rounding and the bilinear neighbour.
+    void wrapRange(uint8_t mode, int size, uint16_t regionMin, uint16_t regionMax, float a, float b, int &lo, int &hi)
+    {
+        lo = static_cast<int>(std::floor(std::min(a, b))) - 2;
+        hi = static_cast<int>(std::ceil(std::max(a, b))) + 2;
+        switch (mode & 3u)
+        {
+        case 1:
+            lo = clampInt(lo, 0, size - 1);
+            hi = clampInt(hi, 0, size - 1);
+            break;
+        case 0:
+            if (lo < 0 || hi > size - 1)
+            {
+                lo = 0;
+                hi = size - 1;
+            }
+            break;
+        default:
+            lo = 0;
+            hi = wrapExtent(mode, size, regionMin, regionMax);
+            break;
+        }
+    }
+
+    // Pages rows [c0, c1] of a sprite read and write.
+    void spriteChunkPages(const GSPrimitiveBatch &batch, const SpriteRows &rows, int c0, int c1,
+                          PageSet &source, PageSet &target)
+    {
+        const GSDrawState &state = batch.state;
+        const auto &ctx = state.context;
+        const uint32_t fbw = std::max<u32>(ctx.frame.fbw, 1u);
+        addRectPages(target, ctx.frame.psm, GSInternal::framePageBaseToBlock(ctx.frame.fbp), fbw, rows.x0, c0, rows.x1, c1);
+        if (((ctx.test >> 17) & 3u) != 0u)
+            addRectPages(target, ctx.zbuf.psm, GSInternal::framePageBaseToBlock(ctx.zbuf.zbp), fbw, rows.x0, c0, rows.x1, c1);
+
+        const auto texV = [&](int y) {
+            return rows.v0f + (rows.v1f - rows.v0f) * ((static_cast<float>(y - rows.unclippedY0) + 0.5f) / rows.spanY);
+        };
+        const uint64_t clamp = ctx.clamp;
+        const int texW = std::max<int>(state.textureWidth, 1), texH = std::max<int>(state.textureHeight, 1);
+        int u0, u1, v0, v1;
+        wrapRange(static_cast<uint8_t>(clamp & 3u), texW, static_cast<uint16_t>((clamp >> 4) & 0x3FFu),
+                  static_cast<uint16_t>((clamp >> 14) & 0x3FFu), rows.u0f, rows.u1f, u0, u1);
+        wrapRange(static_cast<uint8_t>((clamp >> 2) & 3u), texH, static_cast<uint16_t>((clamp >> 24) & 0x3FFu),
+                  static_cast<uint16_t>((clamp >> 34) & 0x3FFu), texV(c0), texV(c1), v0, v1);
+        PageSet texels;
+        addRectPages(texels, ctx.tex0.psm, ctx.tex0.tbp0, ctx.tex0.tbw, u0, v0, u1, v1);
+        source |= texels;
+        addClutPages(source, state);
+    }
+
+    void drawQueued(const GSPrimitiveBatch &batch, const PixelPipe &pipe, const TexSampler &sampler, int band, int bands,
+                    int yMin, int yMax)
+    {
+        if (batch.state.prim.type == GS_PRIM_SPRITE)
+            drawSprite(batch, pipe, sampler, band, bands, yMin, yMax);
+        else
+            drawTriangle(batch, pipe, sampler, band, bands);
+    }
+}
+
 GSCpuBackend::GSCpuBackend()
 {
     using namespace GSMem;
@@ -520,12 +1585,19 @@ GSCpuBackend::GSCpuBackend()
             break;
         }
     }
+    if (const char *threads = std::getenv("DQ8_GS_THREADS"))
+    {
+        const long count = std::strtol(threads, nullptr, 10);
+        if (count > 1 && count <= 16)
+            m_threadCount = static_cast<unsigned>(count);
+    }
     Reset();
 }
 
 void GSCpuBackend::Initialize(uint8_t *vram, uint32_t vramSize)
 {
     std::lock_guard<std::mutex> lock(m_mutex);
+    DrainUnlocked();
     m_vram = vram;
     m_vramSize = vramSize;
     ResetUnlocked();
@@ -534,6 +1606,7 @@ void GSCpuBackend::Initialize(uint8_t *vram, uint32_t vramSize)
 void GSCpuBackend::Reset()
 {
     std::lock_guard<std::mutex> lock(m_mutex);
+    DrainUnlocked();
     ResetUnlocked();
 }
 
@@ -552,6 +1625,13 @@ void GSCpuBackend::Submit(const GSPrimitiveBatch &batch)
     std::lock_guard<std::mutex> lock(m_mutex);
     if (!m_vram || batch.vertexCount == 0u)
         return;
+    if (m_threadCount > 1u)
+    {
+        if (!m_threads)
+            m_threads = std::make_unique<RasterThreads>(m_threadCount);
+        EnqueuePrimitive(batch);
+        return;
+    }
     DrawPrimitive(batch);
 }
 
@@ -568,12 +1648,15 @@ void GSCpuBackend::TextureFlush()
 
 void GSCpuBackend::Sync(GSSyncReason)
 {
+    std::lock_guard<std::mutex> lock(m_mutex);
+    DrainUnlocked();
     // CPU backend is immediate. GPU backends may wait on fences/readbacks here.
 }
 
 uint32_t GSCpuBackend::ReadVram(uint32_t psm, uint32_t base, uint32_t bw, uint32_t x, uint32_t y) const
 {
     std::lock_guard<std::mutex> lock(m_mutex);
+    DrainUnlocked();
     return ReadVramUnlocked(psm, base, bw, x, y);
 }
 
@@ -587,6 +1670,7 @@ uint32_t GSCpuBackend::ReadVramUnlocked(uint32_t psm, uint32_t base, uint32_t bw
 void GSCpuBackend::WriteVram(uint32_t psm, uint32_t base, uint32_t bw, uint32_t x, uint32_t y, uint32_t value)
 {
     std::lock_guard<std::mutex> lock(m_mutex);
+    DrainUnlocked();
     WriteVramUnlocked(psm, base, bw, x, y, value);
 }
 
@@ -600,6 +1684,7 @@ void GSCpuBackend::WriteVramUnlocked(uint32_t psm, uint32_t base, uint32_t bw, u
 void GSCpuBackend::SnapshotVram(std::vector<uint8_t> &out) const
 {
     std::lock_guard<std::mutex> lock(m_mutex);
+    DrainUnlocked();
     if (!m_vram || m_vramSize == 0u)
     {
         out.clear();
@@ -612,6 +1697,7 @@ void GSCpuBackend::SnapshotVram(std::vector<uint8_t> &out) const
 GSTransferSnapshot GSCpuBackend::GetTransferSnapshot() const
 {
     std::lock_guard<std::mutex> lock(m_mutex);
+    DrainUnlocked();
     GSTransferSnapshot result = m_transferState;
     result.localToHostPendingBytes = m_localToHostReadPos < m_localToHostBuffer.size()
                                          ? m_localToHostBuffer.size() - m_localToHostReadPos
@@ -729,638 +1815,46 @@ void GSCpuBackend::DrawPrimitive(const GSPrimitiveBatch &batch)
         }
     });
 
+    PixelPipe pipe;
+    setupPixelPipe(pipe, state, m_vram, m_readVramFuncs.data(), m_writeVramFuncs.data());
+
     switch (state.prim.type)
     {
     case GS_PRIM_SPRITE:
-        DrawSprite(batch);
-        break;
     case GS_PRIM_TRIANGLE:
     case GS_PRIM_TRISTRIP:
     case GS_PRIM_TRIFAN:
-        DrawTriangle(batch);
+    {
+        TexSampler sampler;
+        if (state.prim.tme)
+            setupTexSampler(sampler, state, m_vram, m_readVramFuncs.data());
+        if (state.prim.type == GS_PRIM_SPRITE)
+            drawSprite(batch, pipe, sampler);
+        else
+            drawTriangle(batch, pipe, sampler);
         break;
+    }
     case GS_PRIM_LINE:
     case GS_PRIM_LINESTRIP:
-        DrawLine(batch);
+        drawLine(batch, pipe);
         break;
     case GS_PRIM_POINT:
     {
         const GSVertex &v = batch.vertices[0];
-        const auto &ctx = state.context;
         int px = static_cast<int>(v.x) - (ctx.xyoffset.ofx >> 4);
         int py = static_cast<int>(v.y) - (ctx.xyoffset.ofy >> 4);
-        WritePixel(state, px, py, static_cast<u32>(v.z), v.r, v.g, v.b, v.a, v.fog);
+        pipe.write(px, py, static_cast<int>(static_cast<u32>(v.z)), v.r, v.g, v.b, v.a, v.fog);
         break;
     }
     default:
         break;
-    }
-}
-
-void GSCpuBackend::WritePixel(const GSDrawState &state, int x, int y, int z, uint8_t r, uint8_t g, uint8_t b, uint8_t a, uint8_t fog)
-{
-    const auto &ctx = state.context;
-    if (x < ctx.scissor.x0 || x > ctx.scissor.x1 || y < ctx.scissor.y0 || y > ctx.scissor.y1)
-        return;
-
-    if (state.prim.fge)
-    {
-        const uint32_t inverseFog = 255u - fog;
-        auto applyFog = [&](uint8_t input, uint8_t fogColor) -> uint8_t
-        {
-            return static_cast<uint8_t>(((static_cast<uint32_t>(fog) * input) >> 8) + ((inverseFog * fogColor) >> 8));
-        };
-
-        r = applyFog(r, state.fogR);
-        g = applyFog(g, state.fogG);
-        b = applyFog(b, state.fogB);
-    }
-
-    const u32 fbp = GSInternal::framePageBaseToBlock(ctx.frame.fbp);
-    const u32 fbw = std::max<u32>(ctx.frame.fbw, 1u);
-    const u32 fpsm = ctx.frame.psm;
-    const u32 zbp = GSInternal::framePageBaseToBlock(ctx.zbuf.zbp);
-    const u32 zpsm = ctx.zbuf.psm;
-
-    const PixelWriteMask writeMask = classifyAlphaTest(ctx.test, a, static_cast<uint8_t>(fpsm));
-    if (!writeMask.writesAnything())
-    {
-        return;
-    }
-
-    const uint32_t ztestMethod = static_cast<uint32_t>((ctx.test >> 17) & 3u);
-    const bool alphaBlendEnabled = state.prim.abe;
-    const bool preserveDestinationAlpha = writeMask.writeRgb && !writeMask.writeAlpha && fpsm == GS_PSM_CT32;
-    const bool destinationAlphaTestNeedsRead = ((ctx.test >> 14) & 0x1u) != 0u && (fpsm == GS_PSM_CT32 || fpsm == GS_PSM_CT16 || fpsm == GS_PSM_CT16S);
-
-    // small optimization, avoid reading the framebuffer for simple draws
-    // TODO: only one address lookup for rmw
-    const bool frmw = destinationAlphaTestNeedsRead || (writeMask.writesFramebuffer() && ((ctx.frame.fbmsk != 0) || alphaBlendEnabled || preserveDestinationAlpha));
-
-    u32 rawFramebufferPixel = 0;
-    u32 fbrgba = 0;
-    if (frmw)
-    {
-        rawFramebufferPixel = ReadVramUnlocked(fpsm, fbp, fbw, x, y);
-        fbrgba = rawFramebufferPixel;
-
-        if (bitsPerPixel(fpsm) == 16)
-        {
-            fbrgba = Rgba5551ToRgba8888(fbrgba);
-        }
-        else if (fpsm == GS_PSM_CT24)
-        {
-            // The GS supplies 0x80 as destination alpha for RGB24 blending.
-            fbrgba |= 0x80000000u;
-        }
-    }
-
-    if (!passesDestinationAlphaTest(ctx.test, static_cast<uint8_t>(fpsm), rawFramebufferPixel))
-    {
-        return;
-    }
-
-    bool zpass = false;
-    uint32_t storedZ = 0u;
-    switch (ztestMethod)
-    {
-    case 0:
-        zpass = false;
-        break;
-    case 1:
-        zpass = true;
-        break;
-    case 2:
-        storedZ = ReadVramUnlocked(zpsm, zbp, fbw, x, y);
-        zpass = static_cast<uint32_t>(z) >= storedZ;
-        break;
-    case 3:
-        storedZ = ReadVramUnlocked(zpsm, zbp, fbw, x, y);
-        zpass = static_cast<uint32_t>(z) > storedZ;
-        break;
-    }
-
-    if (!zpass)
-    {
-        return;
-    }
-
-    if (writeMask.writesFramebuffer())
-    {
-        const u8 srcR = r;
-        const u8 srcG = g;
-        const u8 srcB = b;
-
-        if (state.prim.abe)
-        {
-            uint8_t dr = fbrgba & 0xFF;
-            uint8_t dg = (fbrgba >> 8) & 0xFF;
-            uint8_t db = (fbrgba >> 16) & 0xFF;
-            uint8_t da = (fbrgba >> 24) & 0xFF;
-
-            // PABE disables alpha blending when the source alpha MSB is clear.
-            if (!(state.pabe && (a & 0x80u) == 0u))
-            {
-                uint64_t alphaReg = ctx.alpha;
-                uint8_t asel = alphaReg & 3;
-                uint8_t bsel = (alphaReg >> 2) & 3;
-                uint8_t csel = (alphaReg >> 4) & 3;
-                uint8_t dsel = (alphaReg >> 6) & 3;
-                uint8_t fix = static_cast<uint8_t>((alphaReg >> 32) & 0xFF);
-
-                auto pickRGB = [&](uint8_t sel, int cs, int cd) -> int
-                {
-                    if (sel == 0)
-                        return cs;
-                    if (sel == 1)
-                        return cd;
-                    return 0;
-                };
-                int cAlpha = (csel == 0) ? a : (csel == 1) ? da
-                                                           : fix;
-
-                r = clampU8(((pickRGB(asel, r, dr) - pickRGB(bsel, r, dr)) * cAlpha >> 7) + pickRGB(dsel, r, dr));
-                g = clampU8(((pickRGB(asel, g, dg) - pickRGB(bsel, g, dg)) * cAlpha >> 7) + pickRGB(dsel, g, dg));
-                b = clampU8(((pickRGB(asel, b, db) - pickRGB(bsel, b, db)) * cAlpha >> 7) + pickRGB(dsel, b, db));
-            }
-            else
-            {
-                r = srcR;
-                g = srcG;
-                b = srcB;
-            }
-        }
-
-        if (writeMask.writeAlpha && (ctx.fba & 0x1ull) != 0ull && ctx.frame.psm != GS_PSM_CT24)
-        {
-            a = static_cast<uint8_t>(a | 0x80u);
-        }
-
-        u32 pixel = pack32(r, g, b, a);
-
-        if (ctx.frame.fbmsk != 0)
-        {
-            pixel = (pixel & ~ctx.frame.fbmsk) | (fbrgba & ctx.frame.fbmsk);
-        }
-
-        if (preserveDestinationAlpha)
-        {
-            pixel = (pixel & 0x00FFFFFFu) | (fbrgba & 0xFF000000u);
-        }
-
-        // format conversion
-        if (bitsPerPixel(fpsm) == 16)
-        {
-            pixel = Rgba8888ToRgba5551(pixel);
-        }
-
-        WriteVramUnlocked(fpsm, fbp, fbw, x, y, pixel);
-    }
-
-    if (writeMask.writeDepth && !ctx.zbuf.zmask)
-    {
-        WriteVramUnlocked(zpsm, zbp, fbw, x, y, z);
-    }
-}
-
-uint32_t GSCpuBackend::LookupCLUT(const GSDrawState &state,
-                                  uint8_t index,
-                                  uint32_t cbp,
-                                  uint8_t cpsm,
-                                  uint8_t csm,
-                                  uint8_t csa,
-                                  uint8_t sourcePsm)
-{
-    const uint32_t clutIndex = resolveClutIndex(index, cpsm, csm, csa, sourcePsm);
-    const uint32_t clutWidth = (state.texclut.cbw != 0u) ? static_cast<uint32_t>(state.texclut.cbw) : 1u;
-    const uint32_t clutX = static_cast<uint32_t>(state.texclut.cou) + (clutIndex & 0x0Fu);
-    const uint32_t clutY = static_cast<uint32_t>(state.texclut.cov) + (clutIndex >> 4);
-
-    switch (cpsm)
-    {
-    case GS_PSM_CT32:
-        return applyTexa(state.texa, cpsm, GSMem::ReadCT32(m_vram, cbp, clutWidth, clutX, clutY));
-    case GS_PSM_CT24:
-        return applyTexa(state.texa, cpsm, GSMem::ReadCT24(m_vram, cbp, clutWidth, clutX, clutY));
-    case GS_PSM_CT16:
-        return applyTexa(state.texa, cpsm, Rgba5551ToRgba8888(GSMem::ReadCT16(m_vram, cbp, clutWidth, clutX, clutY)));
-    case GS_PSM_CT16S:
-        return applyTexa(state.texa, cpsm, Rgba5551ToRgba8888(GSMem::ReadCT16S(m_vram, cbp, clutWidth, clutX, clutY)));
-    default:
-        break;
-    }
-
-    return 0xFFFF00FFu;
-}
-
-uint32_t GSCpuBackend::SampleTexture(const GSDrawState &state, float s, float t, float q, uint16_t u, uint16_t v)
-{
-    const auto &ctx = state.context;
-    const auto &tex = ctx.tex0;
-
-    const int texW = state.textureWidth;
-    const int texH = state.textureHeight;
-    const uint64_t clamp = ctx.clamp;
-    const uint8_t wrapU = static_cast<uint8_t>(clamp & 0x3u);
-    const uint8_t wrapV = static_cast<uint8_t>((clamp >> 2) & 0x3u);
-    const uint16_t minU = static_cast<uint16_t>((clamp >> 4) & 0x3FFu);
-    const uint16_t maxU = static_cast<uint16_t>((clamp >> 14) & 0x3FFu);
-    const uint16_t minV = static_cast<uint16_t>((clamp >> 24) & 0x3FFu);
-    const uint16_t maxV = static_cast<uint16_t>((clamp >> 34) & 0x3FFu);
-
-    float texUf, texVf;
-    if (state.prim.fst)
-    {
-        texUf = static_cast<float>(u) / 16.0f;
-        texVf = static_cast<float>(v) / 16.0f;
-    }
-    else
-    {
-        const float invQ = 1.0f / fabsQ(q);
-        texUf = s * invQ * static_cast<float>(texW);
-        texVf = t * invQ * static_cast<float>(texH);
-    }
-
-    auto samplePoint = [&](int sampleU, int sampleV) -> uint32_t
-    {
-        sampleU = wrapTextureCoordinate(sampleU, texW, wrapU, minU, maxU);
-        sampleV = wrapTextureCoordinate(sampleV, texH, wrapV, minV, maxV);
-
-        u32 out = ReadVramUnlocked(tex.psm, tex.tbp0, tex.tbw, sampleU, sampleV);
-
-        switch (tex.psm)
-        {
-        case GS_PSM_CT32:
-        case GS_PSM_Z32:
-        case GS_PSM_CT24:
-        case GS_PSM_Z24:
-            return applyTexa(state.texa, tex.psm, out);
-        case GS_PSM_CT16:
-        case GS_PSM_CT16S:
-        case GS_PSM_Z16:
-        case GS_PSM_Z16S:
-            return applyTexa(state.texa, tex.psm, Rgba5551ToRgba8888(out));
-        case GS_PSM_T8:
-        case GS_PSM_T8H:
-        case GS_PSM_T4:
-        case GS_PSM_T4HL:
-        case GS_PSM_T4HH:
-            return LookupCLUT(state, static_cast<u8>(out), tex.cbp, tex.cpsm, tex.csm, tex.csa, tex.psm);
-        }
-
-        return 0xFFFF00FFu;
-    };
-
-    if (!state.linearFilter)
-    {
-        return samplePoint(static_cast<int>(texUf), static_cast<int>(texVf));
-    }
-
-    const float sampleU = texUf - 0.5f;
-    const float sampleV = texVf - 0.5f;
-    const int u0 = static_cast<int>(std::floor(sampleU));
-    const int v0 = static_cast<int>(std::floor(sampleV));
-    const int u1 = u0 + 1;
-    const int v1 = v0 + 1;
-    const float fx = sampleU - static_cast<float>(u0);
-    const float fy = sampleV - static_cast<float>(v0);
-
-    const uint32_t c00 = samplePoint(u0, v0);
-    const uint32_t c10 = samplePoint(u1, v0);
-    const uint32_t c01 = samplePoint(u0, v1);
-    const uint32_t c11 = samplePoint(u1, v1);
-
-    const uint8_t r = lerpChannel(static_cast<uint8_t>(c00 & 0xFFu),
-                                  static_cast<uint8_t>(c10 & 0xFFu),
-                                  static_cast<uint8_t>(c01 & 0xFFu),
-                                  static_cast<uint8_t>(c11 & 0xFFu),
-                                  fx, fy);
-    const uint8_t g = lerpChannel(static_cast<uint8_t>((c00 >> 8) & 0xFFu),
-                                  static_cast<uint8_t>((c10 >> 8) & 0xFFu),
-                                  static_cast<uint8_t>((c01 >> 8) & 0xFFu),
-                                  static_cast<uint8_t>((c11 >> 8) & 0xFFu),
-                                  fx, fy);
-    const uint8_t b = lerpChannel(static_cast<uint8_t>((c00 >> 16) & 0xFFu),
-                                  static_cast<uint8_t>((c10 >> 16) & 0xFFu),
-                                  static_cast<uint8_t>((c01 >> 16) & 0xFFu),
-                                  static_cast<uint8_t>((c11 >> 16) & 0xFFu),
-                                  fx, fy);
-    const uint8_t a = lerpChannel(static_cast<uint8_t>((c00 >> 24) & 0xFFu),
-                                  static_cast<uint8_t>((c10 >> 24) & 0xFFu),
-                                  static_cast<uint8_t>((c01 >> 24) & 0xFFu),
-                                  static_cast<uint8_t>((c11 >> 24) & 0xFFu),
-                                  fx, fy);
-
-    return static_cast<uint32_t>(r) |
-           (static_cast<uint32_t>(g) << 8) |
-           (static_cast<uint32_t>(b) << 16) |
-           (static_cast<uint32_t>(a) << 24);
-}
-
-void GSCpuBackend::DrawSprite(const GSPrimitiveBatch &batch)
-{
-    const GSDrawState &state = batch.state;
-    const GSVertex &v0 = batch.vertices[0];
-    const GSVertex &v1 = batch.vertices[1];
-    const auto &ctx = state.context;
-
-    int ofx = ctx.xyoffset.ofx >> 4;
-    int ofy = ctx.xyoffset.ofy >> 4;
-
-    int x0 = static_cast<int>(v0.x) - ofx;
-    int y0 = static_cast<int>(v0.y) - ofy;
-    int x1 = static_cast<int>(v1.x) - ofx;
-    int y1 = static_cast<int>(v1.y) - ofy;
-    u32 z1 = static_cast<u32>(v1.z);
-
-    if (x0 > x1)
-        std::swap(x0, x1);
-    if (y0 > y1)
-        std::swap(y0, y1);
-
-    const int unclippedX0 = x0;
-    const int unclippedY0 = y0;
-    const int spanX = std::max(1, x1 - x0);
-    const int spanY = std::max(1, y1 - y0);
-    const int unclippedX1 = unclippedX0 + spanX - 1;
-    const int unclippedY1 = unclippedY0 + spanY - 1;
-
-    // If the sprite rectangle is fully outside scissor, nothing should render.
-    if (unclippedX1 < ctx.scissor.x0 || unclippedX0 > ctx.scissor.x1 ||
-        unclippedY1 < ctx.scissor.y0 || unclippedY0 > ctx.scissor.y1)
-        return;
-
-    const int drawX0 = clampInt(unclippedX0, ctx.scissor.x0, ctx.scissor.x1);
-    const int drawY0 = clampInt(unclippedY0, ctx.scissor.y0, ctx.scissor.y1);
-    const int drawX1 = clampInt(unclippedX1, ctx.scissor.x0, ctx.scissor.x1);
-    const int drawY1 = clampInt(unclippedY1, ctx.scissor.y0, ctx.scissor.y1);
-
-    const uint64_t alphaReg = ctx.alpha;
-    const uint8_t alphaMode = static_cast<uint8_t>(alphaReg & 0xFFu);
-    const uint8_t alphaFix = static_cast<uint8_t>((alphaReg >> 32) & 0xFFu);
-
-    uint8_t r = v1.r, g = v1.g, b = v1.b, a = v1.a;
-
-    if (state.prim.tme)
-    {
-        const auto &tex = ctx.tex0;
-        const int texW = state.textureWidth;
-        const int texH = state.textureHeight;
-
-        float u0f, v0f, u1f, v1f;
-        if (state.prim.fst)
-        {
-            u0f = static_cast<float>(v0.u >> 4);
-            v0f = static_cast<float>(v0.v >> 4);
-            u1f = static_cast<float>(v1.u >> 4);
-            v1f = static_cast<float>(v1.v >> 4);
-        }
-        else
-        {
-            const float q0 = fabsQ(v0.q);
-            const float q1 = fabsQ(v1.q);
-            u0f = (v0.s / q0) * static_cast<float>(texW);
-            v0f = (v0.t / q0) * static_cast<float>(texH);
-            u1f = (v1.s / q1) * static_cast<float>(texW);
-            v1f = (v1.t / q1) * static_cast<float>(texH);
-        }
-
-        float spriteW = static_cast<float>(spanX);
-        float spriteH = static_cast<float>(spanY);
-        if (spriteW < 1.0f)
-            spriteW = 1.0f;
-        if (spriteH < 1.0f)
-            spriteH = 1.0f;
-
-        for (int y = drawY0; y <= drawY1; ++y)
-        {
-            float ty = (static_cast<float>(y - unclippedY0) + 0.5f) / spriteH;
-            float texVf = v0f + (v1f - v0f) * ty;
-
-            for (int x = drawX0; x <= drawX1; ++x)
-            {
-                float tx = (static_cast<float>(x - unclippedX0) + 0.5f) / spriteW;
-                float texUf = u0f + (u1f - u0f) * tx;
-                uint32_t texel = 0xFFFF00FFu;
-                if (state.prim.fst)
-                {
-                    const int fixedU = static_cast<int>((texUf * 16.0f) + 0.5f);
-                    const int fixedV = static_cast<int>((texVf * 16.0f) + 0.5f);
-                    const uint16_t sampleU = static_cast<uint16_t>(clampInt(fixedU, 0, 0xFFFF));
-                    const uint16_t sampleV = static_cast<uint16_t>(clampInt(fixedV, 0, 0xFFFF));
-                    texel = SampleTexture(state, 0.0f, 0.0f, 1.0f, sampleU, sampleV);
-                }
-                else
-                {
-                    texel = SampleTexture(state, texUf / static_cast<float>(texW), texVf / static_cast<float>(texH), 1.0f, 0u, 0u);
-                }
-
-                uint8_t tr = static_cast<uint8_t>(texel & 0xFF);
-                uint8_t tg = static_cast<uint8_t>((texel >> 8) & 0xFF);
-                uint8_t tb = static_cast<uint8_t>((texel >> 16) & 0xFF);
-                uint8_t ta = static_cast<uint8_t>((texel >> 24) & 0xFF);
-
-                const TextureCombineResult color = combineTexture(tex, r, g, b, a, tr, tg, tb, ta);
-                WritePixel(state, x, y, z1, color.r, color.g, color.b, color.a, v1.fog);
-            }
-        }
-    }
-    else
-    {
-        for (int y = drawY0; y <= drawY1; ++y)
-            for (int x = drawX0; x <= drawX1; ++x)
-                WritePixel(state, x, y, z1, r, g, b, a, v1.fog);
-    }
-}
-
-void GSCpuBackend::DrawTriangle(const GSPrimitiveBatch &batch)
-{
-    const GSDrawState &state = batch.state;
-    const GSVertex &v0 = batch.vertices[0];
-    const GSVertex &v1 = batch.vertices[1];
-    const GSVertex &v2 = batch.vertices[2];
-    const auto &ctx = state.context;
-
-    int ofx = ctx.xyoffset.ofx >> 4;
-    int ofy = ctx.xyoffset.ofy >> 4;
-
-    float fx0 = v0.x - static_cast<float>(ofx);
-    float fy0 = v0.y - static_cast<float>(ofy);
-    float fx1 = v1.x - static_cast<float>(ofx);
-    float fy1 = v1.y - static_cast<float>(ofy);
-    float fx2 = v2.x - static_cast<float>(ofx);
-    float fy2 = v2.y - static_cast<float>(ofy);
-
-    int minX = static_cast<int>(std::floor(std::min({fx0, fx1, fx2})));
-    int maxX = static_cast<int>(std::ceil(std::max({fx0, fx1, fx2})));
-    int minY = static_cast<int>(std::floor(std::min({fy0, fy1, fy2})));
-    int maxY = static_cast<int>(std::ceil(std::max({fy0, fy1, fy2})));
-
-    minX = clampInt(minX, ctx.scissor.x0, ctx.scissor.x1);
-    maxX = clampInt(maxX, ctx.scissor.x0, ctx.scissor.x1);
-    minY = clampInt(minY, ctx.scissor.y0, ctx.scissor.y1);
-    maxY = clampInt(maxY, ctx.scissor.y0, ctx.scissor.y1);
-
-    float denom = (fy1 - fy2) * (fx0 - fx2) + (fx2 - fx1) * (fy0 - fy2);
-    if (std::fabs(denom) < 0.001f)
-        return;
-
-    const float winding = (denom < 0.0f) ? -1.0f : 1.0f;
-    const float invAbsDenom = 1.0f / std::fabs(denom);
-    constexpr float kEdgeEpsilon = 1.0e-4f;
-
-    for (int y = minY; y <= maxY; ++y)
-    {
-        float py = static_cast<float>(y) + 0.5f;
-        for (int x = minX; x <= maxX; ++x)
-        {
-            float px = static_cast<float>(x) + 0.5f;
-
-            float w0 = (((fy1 - fy2) * (px - fx2) + (fx2 - fx1) * (py - fy2)) * winding) * invAbsDenom;
-            float w1 = (((fy2 - fy0) * (px - fx2) + (fx0 - fx2) * (py - fy2)) * winding) * invAbsDenom;
-            float w2 = 1.0f - w0 - w1;
-
-            if (w0 < -kEdgeEpsilon || w1 < -kEdgeEpsilon || w2 < -kEdgeEpsilon)
-                continue;
-
-            double z = v0.z * w0 + v1.z * w1 + v2.z * w2;
-
-            uint8_t r, g, b, a;
-            if (state.prim.iip)
-            {
-                r = clampU8(static_cast<int>(v0.r * w0 + v1.r * w1 + v2.r * w2));
-                g = clampU8(static_cast<int>(v0.g * w0 + v1.g * w1 + v2.g * w2));
-                b = clampU8(static_cast<int>(v0.b * w0 + v1.b * w1 + v2.b * w2));
-                a = clampU8(static_cast<int>(v0.a * w0 + v1.a * w1 + v2.a * w2));
-            }
-            else
-            {
-                r = v2.r;
-                g = v2.g;
-                b = v2.b;
-                a = v2.a;
-            }
-
-            if (state.prim.tme)
-            {
-                float is, it, iq;
-                uint16_t iu, iv;
-                if (state.prim.fst)
-                {
-                    iu = static_cast<uint16_t>(v0.u * w0 + v1.u * w1 + v2.u * w2);
-                    iv = static_cast<uint16_t>(v0.v * w0 + v1.v * w1 + v2.v * w2);
-                    is = 0.0f;
-                    it = 0.0f;
-                    iq = 1.0f;
-                }
-                else
-                {
-                    // The GS DDA interpolates the homogeneous S, T and Q
-                    // values. Texel coordinates are calculated from S/Q and
-                    // T/Q only after interpolation.
-                    is = v0.s * w0 + v1.s * w1 + v2.s * w2;
-                    it = v0.t * w0 + v1.t * w1 + v2.t * w2;
-                    iq = v0.q * w0 + v1.q * w1 + v2.q * w2;
-                    iu = 0;
-                    iv = 0;
-                }
-
-                uint32_t texel = SampleTexture(state, is, it, iq, iu, iv);
-
-                uint8_t tr = static_cast<uint8_t>(texel & 0xFF);
-                uint8_t tg = static_cast<uint8_t>((texel >> 8) & 0xFF);
-                uint8_t tb = static_cast<uint8_t>((texel >> 16) & 0xFF);
-                uint8_t ta = static_cast<uint8_t>((texel >> 24) & 0xFF);
-
-                const auto &tex = ctx.tex0;
-                const uint8_t shadeR = r;
-                const uint8_t shadeG = g;
-                const uint8_t shadeB = b;
-                const uint8_t shadeA = a;
-                const TextureCombineResult color = combineTexture(tex, shadeR, shadeG, shadeB, shadeA, tr, tg, tb, ta);
-
-                r = color.r;
-                g = color.g;
-                b = color.b;
-                a = color.a;
-            }
-
-            const uint8_t fog = clampU8(static_cast<int>(v0.fog * w0 + v1.fog * w1 + v2.fog * w2));
-            WritePixel(state, x, y, static_cast<u32>(z + 0.5), r, g, b, a, fog);
-        }
-    }
-}
-
-void GSCpuBackend::DrawLine(const GSPrimitiveBatch &batch)
-{
-    const GSDrawState &state = batch.state;
-    const GSVertex &v0 = batch.vertices[0];
-    const GSVertex &v1 = batch.vertices[1];
-    const auto &ctx = state.context;
-
-    int ofx = ctx.xyoffset.ofx >> 4;
-    int ofy = ctx.xyoffset.ofy >> 4;
-
-    int x0 = static_cast<int>(v0.x) - ofx;
-    int y0 = static_cast<int>(v0.y) - ofy;
-    int x1 = static_cast<int>(v1.x) - ofx;
-    int y1 = static_cast<int>(v1.y) - ofy;
-
-    int dx = std::abs(x1 - x0);
-    int dy = -std::abs(y1 - y0);
-    int sx = (x0 < x1) ? 1 : -1;
-    int sy = (y0 < y1) ? 1 : -1;
-    int err = dx + dy;
-
-    int totalSteps = std::max(std::abs(x1 - x0), std::abs(y1 - y0));
-    if (totalSteps == 0)
-        totalSteps = 1;
-    int step = 0;
-
-    for (;;)
-    {
-        float t = static_cast<float>(step) / static_cast<float>(totalSteps);
-        uint8_t r, g, b, a;
-        if (state.prim.iip)
-        {
-            r = clampU8(static_cast<int>(v0.r + (v1.r - v0.r) * t));
-            g = clampU8(static_cast<int>(v0.g + (v1.g - v0.g) * t));
-            b = clampU8(static_cast<int>(v0.b + (v1.b - v0.b) * t));
-            a = clampU8(static_cast<int>(v0.a + (v1.a - v0.a) * t));
-        }
-        else
-        {
-            r = v1.r;
-            g = v1.g;
-            b = v1.b;
-            a = v1.a;
-        }
-
-        double z = (v0.z + (v1.z - v0.z) * t);
-        const uint8_t fog = clampU8(static_cast<int>(v0.fog + (v1.fog - v0.fog) * t));
-        WritePixel(state, x0, y0, static_cast<u32>(z), r, g, b, a, fog);
-
-        if (x0 == x1 && y0 == y1)
-            break;
-
-        int e2 = 2 * err;
-        if (e2 >= dy)
-        {
-            err += dy;
-            x0 += sx;
-        }
-        if (e2 <= dx)
-        {
-            err += dx;
-            y0 += sy;
-        }
-        ++step;
     }
 }
 
 void GSCpuBackend::BeginTransfer(const GSTransferCommand &command)
 {
     std::lock_guard<std::mutex> lock(m_mutex);
+    DrainUnlocked();
     m_transfer = command;
     m_transferState.x = command.trxpos.dsax;
     m_transferState.y = command.trxpos.dsay;
@@ -1378,6 +1872,7 @@ void GSCpuBackend::BeginTransfer(const GSTransferCommand &command)
 void GSCpuBackend::UploadImage(const uint8_t *data, uint32_t sizeBytes)
 {
     std::lock_guard<std::mutex> lock(m_mutex);
+    DrainUnlocked();
     if (!data || sizeBytes == 0u || !m_vram || m_transferState.direction != 0u)
         return;
     if (m_transfer.trxreg.rrw == 0u || m_transfer.trxreg.rrh == 0u || m_transferState.totalPixels == 0u)
@@ -1595,6 +2090,7 @@ void GSCpuBackend::PerformLocalToHostTransfer()
 uint32_t GSCpuBackend::ConsumeLocalToHostBytes(uint8_t *dst, uint32_t maxBytes)
 {
     std::lock_guard<std::mutex> lock(m_mutex);
+    DrainUnlocked();
     if (!dst || maxBytes == 0u || m_localToHostReadPos >= m_localToHostBuffer.size())
         return 0u;
     const size_t count = std::min<size_t>(maxBytes, m_localToHostBuffer.size() - m_localToHostReadPos);
@@ -1607,6 +2103,7 @@ uint32_t GSCpuBackend::ConsumeLocalToHostBytes(uint8_t *dst, uint32_t maxBytes)
 bool GSCpuBackend::ClearFramebuffer(const GSContext &context, uint32_t rgba)
 {
     std::lock_guard<std::mutex> lock(m_mutex);
+    DrainUnlocked();
     if (!m_vram || context.frame.fbw == 0u)
         return false;
 
@@ -1883,4 +2380,247 @@ PresentationFrame GSCpuBackend::PresentFromLocalMemory(const GSPresentationReque
     result.displayFbp = displayFrame.fbp;
     result.sourceFbp = selected.fbp;
     return result;
+}
+#include <chrono>
+#include <climits>
+
+// ---------------------------------------------------------------------------
+// Raster threads. With DQ8_GS_THREADS=N (N > 1) primitives are queued and N
+// threads draw them, each the rows of its own 8-row bands, in submission
+// order. A pixel is only ever touched by one thread, so the result is the
+// same as drawing on one thread, provided no primitive samples a page that
+// queued primitives may still be writing: such a primitive waits for the
+// queue to drain first. Everything that reads or writes local memory outside
+// primitives (transfers, presentation, readback) drains the queue too.
+// ---------------------------------------------------------------------------
+
+namespace
+{
+    struct ThreadStats
+    {
+        std::atomic<uint64_t> busyNs[4]{}, drainWaitNs{0}, reserveWaitNs{0}, selfNs{0}, nonQNs{0}; std::atomic<uint64_t> chunked{0}; std::atomic<uint64_t> queued{0}, nonQueueable{0}, selfSample{0}, sourceDirty{0}, drains{0}, emptyDrains{0};
+        ~ThreadStats()
+        {
+            if (std::getenv("DQ8_GS_THREAD_STATS"))
+                std::fprintf(stderr, "[gs:threads] queued=%llu nonqueueable=%llu selfsample=%llu sourcedirty=%llu drains=%llu emptydrains=%llu\n",
+                             (unsigned long long)queued, (unsigned long long)nonQueueable, (unsigned long long)selfSample,
+                             (unsigned long long)sourceDirty, (unsigned long long)drains, (unsigned long long)emptyDrains);
+            if (std::getenv("DQ8_GS_THREAD_STATS"))
+                std::fprintf(stderr, "[gs:threads] busy ms %.0f %.0f %.0f %.0f drainwait ms %.0f reservewait ms %.0f\n", busyNs[0]/1e6, busyNs[1]/1e6, busyNs[2]/1e6, busyNs[3]/1e6, drainWaitNs/1e6, reserveWaitNs/1e6);
+            if (std::getenv("DQ8_GS_THREAD_STATS"))
+                std::fprintf(stderr, "[gs:threads] selfdraw ms %.0f nonqueueable ms %.0f chunked %llu\n", selfNs/1e6, nonQNs/1e6, (unsigned long long)chunked);
+        }
+    };
+    ThreadStats s_threadStats;
+}
+
+struct GSCpuBackend::RasterThreads
+{
+    struct Job
+    {
+        GSPrimitiveBatch batch;
+        PixelPipe pipe;
+        TexSampler sampler;
+        int yMin = INT_MIN, yMax = INT_MAX;
+    };
+
+    explicit RasterThreads(unsigned count) : ring(kRingSize), done(count, 0u)
+    {
+        for (unsigned i = 0; i < count; ++i)
+            threads.emplace_back([this, i, count] { run(static_cast<int>(i), static_cast<int>(count)); });
+    }
+
+    ~RasterThreads()
+    {
+        {
+            std::lock_guard<std::mutex> lock(mutex);
+            stop = true;
+        }
+        workCv.notify_all();
+        for (auto &thread : threads)
+            thread.join();
+    }
+
+    void run(int band, int bands)
+    {
+#if defined(__linux__)
+        char name[16];
+        std::snprintf(name, sizeof(name), "GSRaster%d", band);
+        pthread_setname_np(pthread_self(), name);
+#endif
+        uint64_t next = 0u;
+        for (;;)
+        {
+            uint64_t end;
+            {
+                std::unique_lock<std::mutex> lock(mutex);
+                workCv.wait(lock, [&] { return stop || head > next; });
+                if (head == next)
+                    return;
+                end = head;
+            }
+            const auto t0 = std::chrono::steady_clock::now();
+            for (; next < end; ++next)
+            {
+                const Job &job = ring[next % kRingSize];
+                drawQueued(job.batch, job.pipe, job.sampler, band, bands, job.yMin, job.yMax);
+            }
+            s_threadStats.busyNs[band & 3] += std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - t0).count();
+            {
+                std::lock_guard<std::mutex> lock(mutex);
+                done[static_cast<size_t>(band)] = next;
+            }
+            doneCv.notify_all();
+        }
+    }
+
+    uint64_t slowest() const
+    {
+        uint64_t value = head;
+        for (uint64_t d : done)
+            value = std::min(value, d);
+        return value;
+    }
+
+    // The slot for the next job, once every thread is past its last use.
+    Job &reserve()
+    {
+        const auto t0 = std::chrono::steady_clock::now();
+        std::unique_lock<std::mutex> lock(mutex);
+        doneCv.wait(lock, [&] { return head - slowest() < kRingSize; });
+        s_threadStats.reserveWaitNs += std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - t0).count();
+        return ring[head % kRingSize];
+    }
+
+    void publish()
+    {
+        {
+            std::lock_guard<std::mutex> lock(mutex);
+            ++head;
+        }
+        workCv.notify_all();
+    }
+
+    void drain()
+    {
+        std::unique_lock<std::mutex> lock(mutex);
+        ++s_threadStats.drains;
+        if (slowest() == head)
+            ++s_threadStats.emptyDrains;
+        const auto t0 = std::chrono::steady_clock::now();
+        doneCv.wait(lock, [&] { return slowest() == head; });
+        s_threadStats.drainWaitNs += std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - t0).count();
+        dirty.reset();
+    }
+
+    static constexpr size_t kRingSize = 512u;
+    std::vector<Job> ring;
+    std::vector<uint64_t> done;
+    std::vector<std::thread> threads;
+    std::mutex mutex;
+    std::condition_variable workCv, doneCv;
+    uint64_t head = 0u;
+    bool stop = false;
+    // Pages queued primitives may write.
+    PageSet dirty;
+};
+
+
+GSCpuBackend::~GSCpuBackend() = default;
+
+void GSCpuBackend::DrainUnlocked() const
+{
+    if (m_threads)
+        m_threads->drain();
+}
+
+void GSCpuBackend::EnqueuePrimitive(const GSPrimitiveBatch &batch)
+{
+    const GSDrawState &state = batch.state;
+    const GSPrimType type = state.prim.type;
+    const bool queueable = type == GS_PRIM_SPRITE || type == GS_PRIM_TRIANGLE ||
+                           type == GS_PRIM_TRISTRIP || type == GS_PRIM_TRIFAN;
+    if (!queueable)
+    {
+        ++s_threadStats.nonQueueable;
+        m_threads->drain();
+        const auto t0 = std::chrono::steady_clock::now();
+        DrawPrimitive(batch);
+        s_threadStats.nonQNs += std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - t0).count();
+        return;
+    }
+
+    const PageSet target = targetPages(batch);
+    if (state.prim.tme)
+    {
+        const PageSet source = sourcePages(state);
+        if ((source & target).any() && type == GS_PRIM_SPRITE && EnqueueSpriteChunks(batch))
+            return;
+        if ((source & target).any())
+        {
+            // Samples what it draws: only one thread, in pixel order, gives
+            // the same answer.
+            ++s_threadStats.selfSample;
+            m_threads->drain();
+            const auto t0 = std::chrono::steady_clock::now();
+            DrawPrimitive(batch);
+            s_threadStats.selfNs += std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - t0).count();
+            return;
+        }
+        if ((source & m_threads->dirty).any())
+        {
+            ++s_threadStats.sourceDirty;
+            m_threads->drain();
+        }
+    }
+
+    ++s_threadStats.queued;
+    RasterThreads::Job &job = m_threads->reserve();
+    job.batch = batch;
+    job.yMin = INT_MIN;
+    job.yMax = INT_MAX;
+    setupPixelPipe(job.pipe, state, m_vram, m_readVramFuncs.data(), m_writeVramFuncs.data());
+    if (state.prim.tme)
+        setupTexSampler(job.sampler, state, m_vram, m_readVramFuncs.data());
+    m_threads->dirty |= target;
+    m_threads->publish();
+}
+
+// A sprite that samples pages it draws: queue it in row chunks, each drawn
+// by all threads and finished before the next starts, when no chunk samples
+// pages it writes itself (see spriteChunkPages). False: draw it in one go.
+bool GSCpuBackend::EnqueueSpriteChunks(const GSPrimitiveBatch &batch)
+{
+    SpriteRows rows;
+    if (!spriteRows(batch, rows))
+        return false;
+    const int chunkRows = 16 * static_cast<int>(m_threadCount);
+    const int first = rows.y0 & ~7;
+    for (int c0 = first; c0 <= rows.y1; c0 += chunkRows)
+    {
+        const int c1 = std::min(c0 + chunkRows - 1, rows.y1);
+        PageSet source, target;
+        spriteChunkPages(batch, rows, std::max(c0, rows.y0), c1, source, target);
+        if ((source & target).any())
+            return false;
+    }
+
+    m_threads->drain();
+    PixelPipe pipe;
+    TexSampler sampler;
+    setupPixelPipe(pipe, batch.state, m_vram, m_readVramFuncs.data(), m_writeVramFuncs.data());
+    setupTexSampler(sampler, batch.state, m_vram, m_readVramFuncs.data());
+    for (int c0 = first; c0 <= rows.y1; c0 += chunkRows)
+    {
+        RasterThreads::Job &job = m_threads->reserve();
+        job.batch = batch;
+        job.pipe = pipe;
+        job.sampler = sampler;
+        job.yMin = c0;
+        job.yMax = c0 + chunkRows - 1;
+        m_threads->publish();
+        m_threads->drain();
+    }
+    ++s_threadStats.chunked;
+    return true;
 }

@@ -333,6 +333,20 @@ static void ensureOsdConfigInitialized()
     uint32_t ps1drvConfig = 0;
     uint32_t version = 1;  // OSD2
     uint32_t language = 1; // English
+    // PS2X_LANGUAGE picks the console language a multi-language disc reads:
+    // a code 0-7 or ja/en/fr/es/de/it/nl/pt.
+    if (const char *env = std::getenv("PS2X_LANGUAGE"))
+    {
+        static const char *const kCodes[] = {"ja", "en", "fr", "es", "de", "it", "nl", "pt"};
+        for (uint32_t i = 0; i < 8u; ++i)
+        {
+            if (std::strcmp(env, kCodes[i]) == 0 || (env[0] == static_cast<char>('0' + i) && env[1] == '\0'))
+            {
+                language = i;
+                japLanguage = (i == 0u) ? 0u : 1u;
+            }
+        }
+    }
     g_osd_config_raw = packOsdConfig(spdifMode, screenType, videoOutput, japLanguage, ps1drvConfig, version, language, tz);
     g_osd_config2_raw = packOsdConfig2(0, 0, 0, 0, version, language);
     g_osd_config_initialized = true;

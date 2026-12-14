@@ -380,13 +380,23 @@ public:
     bool registerFunction(uint32_t address, RecompiledFunction func);
     RecompiledFunction lookupFunction(uint32_t address);
     bool hasFunction(uint32_t address) const;
-    bool dispatchGuestBranch(uint8_t *rdram,
-                             R5900Context *ctx,
-                             uint32_t targetPc,
-                             uint32_t sourcePc,
-                             uint32_t fallthroughPc,
-                             GuestBranchKind kind,
-                             const char *debugName);
+    // Every inter-function transfer of generated code. Inline so that a
+    // direct call to a function in the dense table costs a table load and
+    // the EE safe point; everything else goes to dispatchGuestBranchSlow.
+    inline bool dispatchGuestBranch(uint8_t *rdram,
+                                    R5900Context *ctx,
+                                    uint32_t targetPc,
+                                    uint32_t sourcePc,
+                                    uint32_t fallthroughPc,
+                                    GuestBranchKind kind,
+                                    const char *debugName);
+    bool dispatchGuestBranchSlow(uint8_t *rdram,
+                                 R5900Context *ctx,
+                                 uint32_t targetPc,
+                                 uint32_t sourcePc,
+                                 uint32_t fallthroughPc,
+                                 GuestBranchKind kind,
+                                 const char *debugName);
     void reportMissingFunction(uint8_t *rdram,
                                R5900Context *ctx,
                                uint32_t targetPc,
@@ -602,5 +612,41 @@ extern const uint32_t g_ps2RecompiledFunctionTableBase;
 extern const uint32_t g_ps2RecompiledFunctionTableEnd;
 extern const uint32_t g_ps2RecompiledFunctionTableSlotCount;
 extern PS2Runtime::RecompiledFunction g_ps2RecompiledFunctionTable[];
+
+// Same steps as dispatchGuestBranchSlow takes for a direct call whose target
+// is in the table: safe point, call, then the return checks. (The slow path
+// also records the target in the dispatch history shown with missing-function
+// errors; direct calls into existing functions no longer do.)
+inline bool PS2Runtime::dispatchGuestBranch(uint8_t *rdram,
+                                            R5900Context *ctx,
+                                            uint32_t targetPc,
+                                            uint32_t sourcePc,
+                                            uint32_t fallthroughPc,
+                                            GuestBranchKind kind,
+                                            const char *debugName)
+{
+    if (kind == GuestBranchKind::DirectCall && (targetPc & 3u) == 0u &&
+        targetPc >= g_ps2RecompiledFunctionTableBase && targetPc < g_ps2RecompiledFunctionTableEnd)
+    {
+        const uint32_t slot = (targetPc - g_ps2RecompiledFunctionTableBase) >> 2;
+        if (slot < g_ps2RecompiledFunctionTableSlotCount)
+        {
+            const RecompiledFunction target = g_ps2RecompiledFunctionTable[slot];
+            if (target != nullptr)
+            {
+                ctx->pc = targetPc;
+                if (eeCheckpointDue(8u /* EeScheduler::kGuestDispatchCycles */))
+                    return false;
+                target(rdram, ctx, this);
+                if (m_stopRequested.load(std::memory_order_relaxed) || ctx->pc == 0u)
+                    return false;
+                if (ctx->pc == targetPc)
+                    ctx->pc = fallthroughPc;
+                return ctx->pc == fallthroughPc;
+            }
+        }
+    }
+    return dispatchGuestBranchSlow(rdram, ctx, targetPc, sourcePc, fallthroughPc, kind, debugName);
+}
 
 #endif // PS2_RUNTIME_H

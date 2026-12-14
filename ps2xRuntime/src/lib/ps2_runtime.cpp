@@ -1483,7 +1483,9 @@ void PS2Runtime::reportMissingFunction(uint8_t *rdram,
     }
 }
 
-bool PS2Runtime::dispatchGuestBranch(uint8_t *rdram,
+static_assert(EeScheduler::kGuestDispatchCycles == 8u, "keep the inline dispatchGuestBranch charge in step");
+
+bool PS2Runtime::dispatchGuestBranchSlow(uint8_t *rdram,
                                      R5900Context *ctx,
                                      uint32_t targetPc,
                                      uint32_t sourcePc,

@@ -12,6 +12,10 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include "runtime/video_mode.h"
+
+#include <chrono>
+#include <cstring>
 #include <fstream>
 #include <iostream>
 #include <limits>
@@ -50,6 +54,82 @@ namespace
             return value ? std::strtoull(value, nullptr, 10) : 0ull;
         }();
         return fromVsync != 0u && regs.vsyncTick.load(std::memory_order_relaxed) < fromVsync;
+    }
+
+    // Frame skipping (PS2X_FRAMESKIP): a game frame is the run of draws
+    // into off-screen buffers that ends with draws into the displayed buffer
+    // (DQ8 renders into buffer 0 and upscales it into the shown one). A
+    // skipped frame drops all its draws, so the screen keeps the previous
+    // frame while the game logic, uploads and sound go on. N skips N frames
+    // after each drawn one; "auto" skips one frame at a time only while
+    // the emulation runs behind real time. Games that draw straight into the
+    // displayed buffer never start an off-screen frame and are never skipped.
+    struct FrameSkipper
+    {
+        int fixed = 0;      // frames to skip after each drawn one
+        bool automatic = false;
+        bool skipping = false;
+        bool inDisplay = false; // the current frame reached the displayed buffer
+        int skippedInRow = 0;
+        uint64_t frameStartTick = 0;
+        std::chrono::steady_clock::time_point frameStartHost{};
+        double lag = 0.0; // smoothed host time / emulated time of drawn frames
+
+        FrameSkipper()
+        {
+            const char *value = std::getenv("PS2X_FRAMESKIP");
+            if (!value)
+                return;
+            if (std::strcmp(value, "auto") == 0)
+                automatic = true;
+            else
+                fixed = std::max(0, std::min(4, std::atoi(value)));
+        }
+
+        bool enabled() const { return automatic || fixed > 0; }
+
+        // Called for each draw; returns true when the draw is to be dropped.
+        bool draw(bool toDisplay, uint64_t tick, uint64_t vblankMicros)
+        {
+            if (toDisplay)
+            {
+                inDisplay = true;
+                return skipping;
+            }
+            if (!inDisplay)
+                return skipping;
+
+            // First off-screen draw after the displayed buffer: a new frame.
+            inDisplay = false;
+            const auto now = std::chrono::steady_clock::now();
+            if (!skipping && tick > frameStartTick && frameStartHost.time_since_epoch().count() != 0)
+            {
+                const double host = std::chrono::duration<double, std::micro>(now - frameStartHost).count();
+                const double guest = static_cast<double>(tick - frameStartTick) * static_cast<double>(vblankMicros);
+                const double ratio = host / guest;
+                lag = lag == 0.0 ? ratio : lag * 0.75 + ratio * 0.25;
+            }
+            frameStartTick = tick;
+            frameStartHost = now;
+
+            if (skipping)
+                ++skippedInRow;
+            else
+                skippedInRow = 0;
+            if (automatic)
+                skipping = !skipping && lag > 1.05;
+            else
+                skipping = skipping ? skippedInRow < fixed : fixed > 0;
+            if (!skipping)
+                skippedInRow = 0;
+            return skipping;
+        }
+    };
+
+    FrameSkipper &frameSkipper()
+    {
+        static FrameSkipper skipper;
+        return skipper;
     }
 
     GSPrimReg decodePrimRegister(uint64_t value)
@@ -1992,7 +2072,7 @@ void GS::vertexKick(bool drawing)
     if (m_vtxCount < needed)
         return;
 
-    if (drawing && m_backend && !(m_privRegs && drawsSuppressed(*m_privRegs)))
+    if (drawing && m_backend && !(m_privRegs && drawsSuppressed(*m_privRegs)) && !skipDrawForFrameSkip())
     {
         GSPrimitiveBatch batch = buildDrawBatch(needed);
         updatePreferredDisplaySourceForDraw(batch);
@@ -2154,6 +2234,20 @@ void GS::updatePreferredDisplaySourceForDraw(const GSPrimitiveBatch &batch)
         m_preferredDisplayDestFbp = ctx.frame.fbp;
         m_hasPreferredDisplaySource = true;
     }
+}
+
+bool GS::skipDrawForFrameSkip()
+{
+    FrameSkipper &skipper = frameSkipper();
+    if (!skipper.enabled() || !m_privRegs)
+        return false;
+    const GSRegisters &regs = *m_privRegs;
+    const uint32_t fbp = activeContext().frame.fbp;
+    const uint64_t pmode = regs.pmode;
+    const bool toDisplay = (((pmode & 1u) != 0u) && fbp == static_cast<uint32_t>(regs.dispfb1 & 0x1FFu)) ||
+                           (((pmode & 2u) != 0u) && fbp == static_cast<uint32_t>(regs.dispfb2 & 0x1FFu));
+    return skipper.draw(toDisplay, regs.vsyncTick.load(std::memory_order_relaxed),
+                        ps2x::videoFieldRate().periodMicroseconds);
 }
 
 uint64_t gsDisplayFrameCount()

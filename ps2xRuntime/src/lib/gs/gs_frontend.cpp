@@ -38,6 +38,20 @@ namespace
         g_displayFrames.fetch_add(1u, std::memory_order_relaxed);
     }
 
+    // DQ8_GS_DRAW_FROM_VSYNC=N drops every draw before guest vsync N: a
+    // benchmark that only measures a later scene boots through the menus
+    // several times faster, since rasterising is nearly all of the cost.
+    // Transfers still run, so textures uploaded early are there when drawing
+    // starts.
+    bool drawsSuppressed(const GSRegisters &regs)
+    {
+        static const uint64_t fromVsync = [] {
+            const char *value = std::getenv("DQ8_GS_DRAW_FROM_VSYNC");
+            return value ? std::strtoull(value, nullptr, 10) : 0ull;
+        }();
+        return fromVsync != 0u && regs.vsyncTick.load(std::memory_order_relaxed) < fromVsync;
+    }
+
     GSPrimReg decodePrimRegister(uint64_t value)
     {
         GSPrimReg prim{};
@@ -1745,7 +1759,7 @@ void GS::vertexKick(bool drawing)
     if (m_vtxCount < needed)
         return;
 
-    if (drawing && m_backend)
+    if (drawing && m_backend && !(m_privRegs && drawsSuppressed(*m_privRegs)))
     {
         GSPrimitiveBatch batch = buildDrawBatch(needed);
         updatePreferredDisplaySourceForDraw(batch);

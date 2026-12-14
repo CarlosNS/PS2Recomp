@@ -43,13 +43,14 @@ namespace ps2_syscalls
         // both ways, the IOP waking its server thread and running the
         // handler. The host answers at once; without this charge a thread
         // polling the IOP in a loop gets far more round trips per frame than
-        // hardware allows. DQ8_RPC_LATENCY_US overrides it.
+        // hardware allows. 150 us keeps the music stream intact (400 us breaks
+        // it) while cutting calls ~3x. DQ8_RPC_LATENCY_US overrides it.
         uint64_t rpcReplyLatencyCycles()
         {
             static const uint64_t cycles = []
             {
                 const char *value = std::getenv("DQ8_RPC_LATENCY_US");
-                const long long us = value ? std::atoll(value) : 40;
+                const long long us = value ? std::atoll(value) : 150;
                 return static_cast<uint64_t>(std::max(0ll, us)) * 294912ull / 1000ull;
             }();
             return cycles;

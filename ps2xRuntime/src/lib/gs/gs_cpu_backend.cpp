@@ -1217,7 +1217,7 @@ namespace
         }
     }
 
-    void drawLine(const GSPrimitiveBatch &batch, const PixelPipe &pipe)
+    void drawLine(const GSPrimitiveBatch &batch, const PixelPipe &pipe, int band = 0, int bands = 1)
     {
         const GSDrawState &state = batch.state;
         const GSVertex &v0 = batch.vertices[0];
@@ -1264,7 +1264,8 @@ namespace
 
             double z = (v0.z + (v1.z - v0.z) * t);
             const uint8_t fog = clampU8(static_cast<int>(v0.fog + (v1.fog - v0.fog) * t));
-            pipe.write(x0, y0, static_cast<int>(static_cast<u32>(z)), r, g, b, a, fog);
+            if (ownsRow(y0, band, bands))
+                pipe.write(x0, y0, static_cast<int>(static_cast<u32>(z)), r, g, b, a, fog);
 
             if (x0 == x1 && y0 == y1)
                 break;
@@ -1513,10 +1514,29 @@ namespace
     void drawQueued(const GSPrimitiveBatch &batch, const PixelPipe &pipe, const TexSampler &sampler, int band, int bands,
                     int yMin, int yMax)
     {
-        if (batch.state.prim.type == GS_PRIM_SPRITE)
+        switch (batch.state.prim.type)
+        {
+        case GS_PRIM_SPRITE:
             drawSprite(batch, pipe, sampler, band, bands, yMin, yMax);
-        else
+            break;
+        case GS_PRIM_LINE:
+        case GS_PRIM_LINESTRIP:
+            drawLine(batch, pipe, band, bands);
+            break;
+        case GS_PRIM_POINT:
+        {
+            const GSVertex &v = batch.vertices[0];
+            const auto &ctx = batch.state.context;
+            const int px = static_cast<int>(v.x) - (ctx.xyoffset.ofx >> 4);
+            const int py = static_cast<int>(v.y) - (ctx.xyoffset.ofy >> 4);
+            if (ownsRow(py, band, bands))
+                pipe.write(px, py, static_cast<int>(static_cast<u32>(v.z)), v.r, v.g, v.b, v.a, v.fog);
+            break;
+        }
+        default:
             drawTriangle(batch, pipe, sampler, band, bands);
+            break;
+        }
     }
 }
 
@@ -1623,9 +1643,23 @@ void GSCpuBackend::ResetUnlocked()
     m_localToHostReadPos = 0u;
 }
 
+namespace
+{
+    void gsThreadStatsTick(uint64_t lockWaitNs);
+}
+
 void GSCpuBackend::Submit(const GSPrimitiveBatch &batch)
 {
-    std::lock_guard<std::mutex> lock(m_mutex);
+    std::unique_lock<std::mutex> lock(m_mutex, std::try_to_lock);
+    uint64_t lockWaitNs = 0u;
+    if (!lock.owns_lock())
+    {
+        const auto t0 = std::chrono::steady_clock::now();
+        lock.lock();
+        lockWaitNs = static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - t0).count());
+    }
+    if (m_threadCount > 1u)
+        gsThreadStatsTick(lockWaitNs);
     if (!m_vram || batch.vertexCount == 0u)
         return;
     if (m_threadCount > 1u)
@@ -1649,8 +1683,13 @@ void GSCpuBackend::TextureFlush()
     // backends use this boundary to invalidate texture views.
 }
 
-void GSCpuBackend::Sync(GSSyncReason)
+void GSCpuBackend::Sync(GSSyncReason reason)
 {
+    // FINISH and presentation need no finished pixels here: everything that
+    // reads local memory (transfers, Present, readback) waits for the jobs
+    // writing what it reads.
+    if (reason == GSSyncReason::Finish || reason == GSSyncReason::Presentation)
+        return;
     std::lock_guard<std::mutex> lock(m_mutex);
     DrainUnlocked();
     // CPU backend is immediate. GPU backends may wait on fences/readbacks here.
@@ -2403,9 +2442,35 @@ namespace
     struct ThreadStats
     {
         std::atomic<uint64_t> busyNs[4]{}, waitNs{0}, waits{0}, chunked{0}, selfAlone{0}, nonQueueable{0}, queued{0}, drains{0};
+        std::atomic<uint64_t> lockWaitNs{0}, presentWaits{0}, presentWaitNs{0};
+        const bool enabled = std::getenv("DQ8_GS_THREAD_STATS") != nullptr;
+        std::chrono::steady_clock::time_point since = std::chrono::steady_clock::now();
+
+        // DQ8_GS_THREAD_STATS: every 10 s, from the submitting thread.
+        void tick(uint64_t lockWait)
+        {
+            if (!enabled)
+                return;
+            lockWaitNs += lockWait;
+            const auto now = std::chrono::steady_clock::now();
+            if (now - since < std::chrono::seconds(10))
+                return;
+            std::fprintf(stderr, "[gs:threads] last %.1f s: game waited %.0f ms for raster (%llu waits, %llu drains), %.0f ms for the GS lock;"
+                                 " presentation waited %.0f ms (%llu); busy ms %.0f %.0f %.0f; queued %llu, chunked %llu, alone %llu, not queued %llu\n",
+                         std::chrono::duration<double>(now - since).count(), waitNs / 1e6, (unsigned long long)waits,
+                         (unsigned long long)drains, lockWaitNs / 1e6, presentWaitNs / 1e6, (unsigned long long)presentWaits,
+                         busyNs[0] / 1e6, busyNs[1] / 1e6, busyNs[2] / 1e6, (unsigned long long)queued,
+                         (unsigned long long)chunked, (unsigned long long)selfAlone, (unsigned long long)nonQueueable);
+            since = now;
+            for (auto &b : busyNs)
+                b = 0u;
+            waitNs = waits = chunked = selfAlone = nonQueueable = queued = drains = 0u;
+            lockWaitNs = presentWaits = presentWaitNs = 0u;
+        }
+
         ~ThreadStats()
         {
-            if (!std::getenv("DQ8_GS_THREAD_STATS"))
+            if (!enabled)
                 return;
             std::fprintf(stderr, "[gs:threads] queued=%llu nonqueueable=%llu chunked=%llu selfalone=%llu waits=%llu drains=%llu\n",
                          (unsigned long long)queued, (unsigned long long)nonQueueable, (unsigned long long)chunked,
@@ -2415,6 +2480,11 @@ namespace
         }
     };
     ThreadStats s_threadStats;
+
+    void gsThreadStatsTick(uint64_t lockWaitNs)
+    {
+        s_threadStats.tick(lockWaitNs);
+    }
 
     uint64_t elapsedNs(std::chrono::steady_clock::time_point since)
     {
@@ -2539,15 +2609,15 @@ struct GSCpuBackend::RasterThreads
     }
 
     // Waits until jobs [0, count) are finished by every thread.
-    void waitFor(uint64_t count)
+    void waitFor(uint64_t count, bool presenting = false)
     {
         std::unique_lock<std::mutex> lock(mutex);
         if (slowestLocked() >= count)
             return;
-        ++s_threadStats.waits;
         const auto t0 = std::chrono::steady_clock::now();
         doneCv.wait(lock, [&] { return slowestLocked() >= count; });
-        s_threadStats.waitNs += elapsedNs(t0);
+        (presenting ? s_threadStats.presentWaitNs : s_threadStats.waitNs) += elapsedNs(t0);
+        ++(presenting ? s_threadStats.presentWaits : s_threadStats.waits);
     }
 
     void drain()
@@ -2642,7 +2712,8 @@ void GSCpuBackend::EnqueuePrimitive(const GSPrimitiveBatch &batch)
     const GSDrawState &state = batch.state;
     const GSPrimType type = state.prim.type;
     const bool queueable = type == GS_PRIM_SPRITE || type == GS_PRIM_TRIANGLE ||
-                           type == GS_PRIM_TRISTRIP || type == GS_PRIM_TRIFAN;
+                           type == GS_PRIM_TRISTRIP || type == GS_PRIM_TRIFAN ||
+                           type == GS_PRIM_LINE || type == GS_PRIM_LINESTRIP || type == GS_PRIM_POINT;
     if (!queueable)
     {
         ++s_threadStats.nonQueueable;
@@ -2751,7 +2822,7 @@ void GSCpuBackend::SnapshotForPresentation(const GSPresentationRequest &request,
     // Only the pages the display reads have to be finished and copied; the
     // rest of the snapshot is never looked at.
     const PageSet pages = presentationPages(request);
-    m_threads->waitFor(m_threads->writersOf(pages));
+    m_threads->waitFor(m_threads->writersOf(pages), true);
     constexpr size_t kPageBytes = 8192u;
     if (out.size() != m_vramSize || pages.all() || m_vramSize != pages.size() * kPageBytes)
     {

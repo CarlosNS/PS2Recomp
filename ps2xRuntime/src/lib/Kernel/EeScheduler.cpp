@@ -19,6 +19,45 @@
 #include <utility>
 #include <vector>
 
+namespace
+{
+    // DQ8_EE_WAIT_STATS: every 10 s, how long the EE thread slept on the host
+    // clock and what it was waiting for.
+    struct EeWaitStats
+    {
+        bool enabled = std::getenv("DQ8_EE_WAIT_STATS") != nullptr;
+        double idleNs[4] = {}; // nothing scheduled, scheduled event, EE timer, due-event pacing
+        uint64_t idleCount[4] = {};
+        double byType[16] = {};
+        std::chrono::steady_clock::time_point since = std::chrono::steady_clock::now();
+
+        void add(int kind, int eventType, std::chrono::steady_clock::time_point t0)
+        {
+            if (!enabled)
+                return;
+            const auto now = std::chrono::steady_clock::now();
+            const double ns = std::chrono::duration<double, std::nano>(now - t0).count();
+            idleNs[kind] += ns;
+            ++idleCount[kind];
+            if (eventType >= 0 && eventType < 16)
+                byType[eventType] += ns;
+            if (now - since < std::chrono::seconds(10))
+                return;
+            const double secs = std::chrono::duration<double>(now - since).count();
+            std::fprintf(stderr, "[ee:wait] last %.1f s: idle-none %.0f ms (%llu), idle-event %.0f ms (%llu), idle-timer %.0f ms (%llu), due-pacing %.0f ms (%llu); by event type:",
+                         secs, idleNs[0] / 1e6, (unsigned long long)idleCount[0], idleNs[1] / 1e6, (unsigned long long)idleCount[1],
+                         idleNs[2] / 1e6, (unsigned long long)idleCount[2], idleNs[3] / 1e6, (unsigned long long)idleCount[3]);
+            for (int i = 0; i < 16; ++i)
+                if (byType[i] > 0.0)
+                    std::fprintf(stderr, " %d=%.0fms", i, byType[i] / 1e6);
+            std::fprintf(stderr, "\n");
+            *this = EeWaitStats{};
+            since = now;
+        }
+    };
+    EeWaitStats s_eeWaitStats;
+}
+
 // How many times the executor re-entered guest code. The EE clock advances
 // kGuestDispatchCycles per dispatch, so this is what paces the emulated frame.
 std::atomic<uint64_t> g_eeGuestDispatchCount{0};
@@ -2379,9 +2418,11 @@ void EeScheduler::processDueDeadlines()
 
             if (now < pacingDeadline)
             {
+                const auto waitStart = std::chrono::steady_clock::now();
                 pacingWaitUntil(lock, pacingDeadline, [this]()
                                 { return !m_events.empty() ||
                                          m_stopRequested.load(std::memory_order_acquire); });
+                s_eeWaitStats.add(3, -1, waitStart);
                 if (!m_events.empty() || m_stopRequested.load(std::memory_order_acquire))
                 {
                     updateNextDeadline();
@@ -2591,13 +2632,16 @@ void EeScheduler::waitForEvent()
     const bool hasTimerDeadline = timerCycles != std::numeric_limits<uint64_t>::max();
     if (m_deadlines.empty() && !hasTimerDeadline)
     {
+        const auto t0 = std::chrono::steady_clock::now();
         m_eventCv.wait(lock, [this]()
                        { return !m_events.empty() || m_stopRequested.load(std::memory_order_acquire); });
+        s_eeWaitStats.add(0, -1, t0);
         return;
     }
 
     uint64_t deadlineCycle = 0u;
     auto hostDeadline = std::chrono::steady_clock::time_point::max();
+    int waitKind = 1, waitType = -1;
     if (!m_deadlines.empty())
     {
         const auto next = std::min_element(m_deadlines.begin(), m_deadlines.end(),
@@ -2611,6 +2655,8 @@ void EeScheduler::waitForEvent()
                                            });
         deadlineCycle = next->deadlineCycle;
         hostDeadline = next->hostDeadline;
+        waitKind = 1;
+        waitType = static_cast<int>(next->event.type);
     }
     if (hasTimerDeadline)
     {
@@ -2619,12 +2665,16 @@ void EeScheduler::waitForEvent()
         {
             deadlineCycle = m_eeCycle + timerCycles;
             hostDeadline = timerHostDeadline;
+            waitKind = 2;
+            waitType = -1;
         }
     }
 
+    const auto waitStart = std::chrono::steady_clock::now();
     const bool signaled = pacingWaitUntil(lock, hostDeadline, [this]()
                                           { return !m_events.empty() ||
                                                    m_stopRequested.load(std::memory_order_acquire); });
+    s_eeWaitStats.add(waitKind, waitType, waitStart);
     if (!signaled)
     {
         const uint64_t elapsed = deadlineCycle > m_eeCycle ? deadlineCycle - m_eeCycle : 0u;

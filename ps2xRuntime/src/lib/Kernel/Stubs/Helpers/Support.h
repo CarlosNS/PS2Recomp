@@ -9,9 +9,18 @@ namespace
     struct CdFileEntry
     {
         std::filesystem::path hostPath;
+        // Where the file starts in hostPath: 0 for an extracted file, its
+        // extent for a file read straight out of the disc image.
+        uint64_t hostOffsetBytes = 0;
         uint32_t sizeBytes = 0;
         uint32_t baseLbn = 0;
         uint32_t sectors = 0;
+    };
+
+    struct CdImageFile
+    {
+        uint64_t offsetBytes = 0;
+        uint64_t sizeBytes = 0;
     };
 
     std::unordered_map<std::string, CdFileEntry> g_cdFilesByKey;
@@ -19,6 +28,9 @@ namespace
     std::unordered_map<std::string, std::filesystem::path> g_cdLoosePathIndex;
     std::filesystem::path g_cdLeafIndexRoot;
     bool g_cdLeafIndexBuilt = false;
+    std::unordered_map<std::string, CdImageFile> g_cdImageIndex;
+    std::filesystem::path g_cdImageIndexPath;
+    bool g_cdImageIndexBuilt = false;
     uint32_t g_nextPseudoLbn = kCdPseudoLbnStart;
     std::filesystem::path g_cdImageSizePath;
     uint64_t g_cdImageSizeBytes = 0;
@@ -327,6 +339,119 @@ namespace
         }
     }
 
+    uint32_t readLe32(const uint8_t *p)
+    {
+        return static_cast<uint32_t>(p[0]) | (static_cast<uint32_t>(p[1]) << 8) |
+               (static_cast<uint32_t>(p[2]) << 16) | (static_cast<uint32_t>(p[3]) << 24);
+    }
+
+    // Indexes the ISO 9660 directory tree of the configured disc image, so a
+    // file missing from the cdrom0: directory is read straight out of the
+    // image. A handheld then needs only the image and a few extracted files.
+    void ensureCdImageIndex()
+    {
+        const std::filesystem::path image = getCdImagePath();
+        if (image.empty() || (g_cdImageIndexBuilt && g_cdImageIndexPath == image))
+        {
+            return;
+        }
+
+        g_cdImageIndex.clear();
+        g_cdImageIndexPath = image;
+        g_cdImageIndexBuilt = true;
+
+        std::ifstream file(image, std::ios::binary);
+        if (!file.is_open())
+        {
+            return;
+        }
+
+        auto readBytes = [&file](uint64_t offset, std::vector<uint8_t> &out, size_t count) -> bool
+        {
+            out.assign(count, 0);
+            file.clear();
+            file.seekg(static_cast<std::streamoff>(offset), std::ios::beg);
+            file.read(reinterpret_cast<char *>(out.data()), static_cast<std::streamsize>(count));
+            return file.gcount() == static_cast<std::streamsize>(count);
+        };
+
+        // The primary volume descriptor sits in sector 16.
+        std::vector<uint8_t> pvd;
+        if (!readBytes(16ull * kCdSectorSize, pvd, kCdSectorSize) || pvd[0] != 1 ||
+            std::memcmp(pvd.data() + 1, "CD001", 5) != 0)
+        {
+            std::cerr << "[cd] " << image.string() << " has no ISO 9660 volume; files come only from the cdrom0: directory" << std::endl;
+            return;
+        }
+
+        struct PendingDir
+        {
+            uint32_t lbn;
+            uint32_t bytes;
+            std::string prefix;
+            uint32_t depth;
+        };
+        std::vector<PendingDir> pending{{readLe32(pvd.data() + 156 + 2), readLe32(pvd.data() + 156 + 10), std::string(), 0}};
+        std::unordered_set<uint32_t> visited;
+        std::vector<uint8_t> dir;
+        while (!pending.empty())
+        {
+            const PendingDir current = pending.back();
+            pending.pop_back();
+            if (current.depth > 16 || current.bytes == 0 || current.bytes > (16u << 20) ||
+                !visited.insert(current.lbn).second ||
+                !readBytes(static_cast<uint64_t>(current.lbn) * kCdSectorSize, dir, current.bytes))
+            {
+                continue;
+            }
+
+            size_t pos = 0;
+            while (pos < dir.size())
+            {
+                const uint8_t length = dir[pos];
+                if (length == 0)
+                {
+                    // Records never cross a sector; the rest of this one is padding.
+                    pos = (pos / kCdSectorSize + 1) * kCdSectorSize;
+                    continue;
+                }
+                if (length < 34 || pos + length > dir.size())
+                {
+                    break;
+                }
+
+                const uint8_t *record = dir.data() + pos;
+                const uint32_t extent = readLe32(record + 2);
+                const uint32_t dataLength = readLe32(record + 10);
+                const uint8_t flags = record[25];
+                const uint8_t nameLength = record[32];
+                pos += length;
+                if (33u + nameLength > length || nameLength == 0 ||
+                    (nameLength == 1 && (record[33] == 0 || record[33] == 1)))
+                {
+                    continue;
+                }
+
+                std::string name(reinterpret_cast<const char *>(record + 33), nameLength);
+                if ((flags & 0x02) != 0)
+                {
+                    pending.push_back({extent, dataLength, current.prefix + name + "/", current.depth + 1});
+                    continue;
+                }
+
+                name = stripIsoVersionSuffix(std::move(name));
+                if (!name.empty() && name.back() == '.')
+                {
+                    name.pop_back();
+                }
+                g_cdImageIndex[toLowerAscii(current.prefix + name)] =
+                    CdImageFile{static_cast<uint64_t>(extent) * kCdSectorSize, dataLength};
+            }
+        }
+
+        std::cerr << "[cd] indexed " << g_cdImageIndex.size() << " files in " << image.string() << std::endl;
+    }
+
     bool registerCdFile(const std::string &ps2Path, CdFileEntry &entryOut)
     {
         const std::string key = cdPathKey(ps2Path);
@@ -377,8 +502,25 @@ namespace
                     }
                     else
                     {
-                        g_lastCdError = -1;
-                        return false;
+                        ensureCdImageIndex();
+                        auto imageIt = g_cdImageIndex.find(key);
+                        if (imageIt == g_cdImageIndex.end())
+                        {
+                            g_lastCdError = -1;
+                            return false;
+                        }
+
+                        CdFileEntry entry;
+                        entry.hostPath = getCdImagePath();
+                        entry.hostOffsetBytes = imageIt->second.offsetBytes;
+                        entry.sizeBytes = static_cast<uint32_t>(std::min<uint64_t>(imageIt->second.sizeBytes, 0xFFFFFFFFu));
+                        entry.baseLbn = g_nextPseudoLbn;
+                        entry.sectors = sectorsForBytes(imageIt->second.sizeBytes);
+                        g_nextPseudoLbn += entry.sectors + 1;
+                        g_cdFilesByKey.emplace(key, entry);
+                        entryOut = entry;
+                        g_lastCdError = 0;
+                        return true;
                     }
                 }
             }
@@ -448,7 +590,7 @@ namespace
             }
 
             const uint64_t relativeLbn = static_cast<uint64_t>(lbn - entry.baseLbn);
-            const uint64_t offset = relativeLbn * kCdSectorSize;
+            const uint64_t offset = entry.hostOffsetBytes + relativeLbn * kCdSectorSize;
             return readHostRange(entry.hostPath, offset, dst, byteCount);
         }
 

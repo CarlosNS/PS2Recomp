@@ -623,6 +623,27 @@ namespace
         }
     };
 
+    // Surface::pixel() for one row: the y part is done once per row.
+    struct SurfaceRow
+    {
+        const u16 *table = nullptr;
+        uint32_t pageBase = 0, wShift = 0, pageShift = 0, wMask = 0;
+
+        SurfaceRow() = default;
+        SurfaceRow(const Surface &surface, uint32_t y)
+            : table(surface.table + ((y & ((1u << surface.pageHShift) - 1u)) << surface.pageWShift)),
+              pageBase(surface.basePage + (y >> surface.pageHShift) * surface.pagesPerRow),
+              wShift(surface.pageWShift), pageShift(surface.pageWShift + surface.pageHShift),
+              wMask((1u << surface.pageWShift) - 1u)
+        {
+        }
+
+        inline uint32_t pixel(uint32_t x) const
+        {
+            return ((pageBase + (x >> wShift)) << pageShift) + table[x & wMask];
+        }
+    };
+
     inline bool writableKind(PixelKind kind)
     {
         return kind == PixelKind::P32 || kind == PixelKind::P24 || kind == PixelKind::P16;
@@ -649,8 +670,15 @@ namespace
         bool abe = false, pabe = false, fba = false, zmask = false;
         uint8_t asel = 0, bsel = 0, csel = 0, dsel = 0, fix = 0;
         uint32_t fbmsk = 0;
-        Surface frameSurface, zSurface;
+        Surface frameSurface, zSurface, zNibbleSurface;
         bool fastFrame = false, fastZ = false;
+        // The sprite fast path (drawSpriteFast) applies: every pixel passes
+        // the alpha, destination alpha and depth tests and writes all of
+        // RGBA, blending (if at all) as Cs*As + Cd*(1-As).
+        bool simple = false;
+        // How the fast path writes depth: none (ZMASK), through zSurface, or
+        // like WriteZ24 (also the P4HH nibble at the CT32 address).
+        enum ZWrite : uint8_t { ZNone, ZSurface, ZWriteZ24 } zWrite = ZNone;
 
         inline uint32_t readFrameAt(int x, int y, uint32_t pix) const
         {
@@ -927,6 +955,19 @@ namespace
         pipe.fba = (ctx.fba & 0x1ull) != 0ull && ctx.frame.psm != GS_PSM_CT24;
         pipe.fbmsk = ctx.frame.fbmsk;
         pipe.zmask = ctx.zbuf.zmask;
+        // Direct addressing where it does exactly what the GSMem functions
+        // do. Not for Z24: WriteZ24 also writes the P4HH nibble.
+        pipe.fastFrame = writableKind(pixelKindOf(pipe.fpsm)) && pipe.frameSurface.setup(pipe.fpsm, pipe.fbp, pipe.fbw);
+        const bool zSurface = writableKind(pixelKindOf(pipe.zpsm)) && pipe.zSurface.setup(pipe.zpsm, pipe.zbp, pipe.fbw);
+        pipe.fastZ = pipe.zpsm != GS_PSM_Z24 && zSurface;
+        const bool z24 = pipe.zpsm == GS_PSM_Z24 && zSurface && pipe.zNibbleSurface.setup(GS_PSM_T4HH, pipe.zbp, pipe.fbw);
+
+        pipe.zWrite = pipe.zmask ? PixelPipe::ZNone : pipe.fastZ ? PixelPipe::ZSurface : PixelPipe::ZWriteZ24;
+        const bool standardBlend = !pipe.pabe && pipe.asel == 0 && pipe.bsel == 1 && pipe.csel == 0 && pipe.dsel == 1;
+        pipe.simple = !pipe.fge && (!pipe.alphaTest || pipe.atst == 1) && ((ctx.test >> 14) & 0x1u) == 0u &&
+                      pipe.ztst == 1u && pipe.fbmsk == 0u && !pipe.fba && pipe.fastFrame &&
+                      (pipe.fpsm == GS_PSM_CT32 || pipe.fpsm == GS_PSM_CT24) && (!pipe.abe || standardBlend) &&
+                      (pipe.zmask || pipe.fastZ || z24);
     }
 
     void setupTexSampler(TexSampler &sampler, const GSDrawState &state, uint8_t *vram, const VramReadFn *readFns)
@@ -949,6 +990,7 @@ namespace
         sampler.tbp0 = tex.tbp0;
         sampler.tbw = tex.tbw;
         sampler.read = readFns[tex.psm & 0x3Fu];
+        sampler.fast = sampler.surface.setup(tex.psm, tex.tbp0, tex.tbw);
         sampler.texa = state.texa;
         switch (tex.psm)
         {
@@ -988,6 +1030,235 @@ namespace
     inline bool ownsRow(int y, int band, int bands)
     {
         return bands <= 1 || (static_cast<uint32_t>(y) >> 3) % static_cast<uint32_t>(bands) == static_cast<uint32_t>(band);
+    }
+
+    // The common DQ8 sprites (clears, screen copies, the bilinear upscale,
+    // FMV frames) without the per-pixel decoding of PixelPipe::write and
+    // TexSampler::sample: same arithmetic, in the same order, so the same
+    // pixels. Only for pipe.simple and, when textured, fst coordinates and a
+    // Surface-addressed 32-bit or indexed texture.
+    struct SpriteSpan
+    {
+        int drawX0, drawY0, drawX1, drawY1;
+        int unclippedX0, unclippedY0;
+        float spriteW, spriteH;
+        float u0f, v0f, u1f, v1f;
+        uint32_t z;
+        uint8_t r, g, b, a;
+        // Bilinear texels may be reused across a row (clamped texture, no
+        // depth written) where that row writes none of the texture's pages:
+        // texture columns [texColLo, texColHi] of whole pages.
+        bool cacheTexels;
+        uint32_t texColLo, texColHi;
+    };
+
+    // GS pages (8 KB each, 512 in local memory) [base + lo, base + hi] and
+    // [base2 + lo2, base2 + hi2] may share one. Ranges that wrap around the
+    // end of memory count as overlapping.
+    inline bool pageRangesOverlap(uint32_t lo1, uint32_t hi1, uint32_t lo2, uint32_t hi2)
+    {
+        constexpr uint32_t kPages = static_cast<uint32_t>(GSMem::MEMORY_SIZE) / 8192u;
+        if ((lo1 / kPages) != (hi1 / kPages) || (lo2 / kPages) != (hi2 / kPages))
+            return true;
+        lo1 %= kPages;
+        hi1 %= kPages;
+        lo2 %= kPages;
+        hi2 %= kPages;
+        return lo1 <= hi2 && lo2 <= hi1;
+    }
+
+    template <bool Tex, bool Linear, bool Indexed, bool Blend, PixelPipe::ZWrite ZW>
+    void drawSpriteFast(const SpriteSpan &span, const GSTex0Reg &tex, const PixelPipe &pipe, const TexSampler &sampler,
+                        int band, int bands, int yMin, int yMax)
+    {
+        constexpr uint32_t kMem = static_cast<uint32_t>(GSMem::MEMORY_SIZE);
+        uint8_t *const vram = pipe.vram;
+        const bool fbCt24 = pipe.fbCt24;
+        const bool frameP24 = pipe.frameSurface.kind == PixelKind::P24;
+        const bool texP24 = sampler.surface.kind == PixelKind::P24;
+
+        auto texel = [&](const SurfaceRow &row, int u) -> uint32_t
+        {
+            u = wrapTextureCoordinate(u, sampler.texW, sampler.wrapU, sampler.minU, sampler.maxU);
+            const uint32_t pix = row.pixel(static_cast<uint32_t>(u));
+            if constexpr (Indexed)
+                return sampler.clut[static_cast<u8>(sampler.surface.read(vram, pix))];
+            else
+            {
+                uint32_t v;
+                std::memcpy(&v, vram + ((pix * 4u) & (kMem - 4u)), 4u);
+                if (texP24)
+                    v &= 0x00FFFFFFu;
+                return applyTexa(sampler.texa, sampler.psm, v);
+            }
+        };
+        auto texRow = [&](int v) -> SurfaceRow
+        {
+            v = wrapTextureCoordinate(v, sampler.texH, sampler.wrapV, sampler.minV, sampler.maxV);
+            return SurfaceRow(sampler.surface, static_cast<uint32_t>(v));
+        };
+
+        for (int y = span.drawY0; y <= span.drawY1; ++y)
+        {
+            if (y < yMin || y > yMax || !ownsRow(y, band, bands))
+                continue;
+            const SurfaceRow frameRow(pipe.frameSurface, static_cast<uint32_t>(y));
+            SurfaceRow zRow, nibbleRow;
+            if constexpr (ZW != PixelPipe::ZNone)
+                zRow = SurfaceRow(pipe.zSurface, static_cast<uint32_t>(y));
+            if constexpr (ZW == PixelPipe::ZWriteZ24)
+                nibbleRow = SurfaceRow(pipe.zNibbleSurface, static_cast<uint32_t>(y));
+
+            SurfaceRow row0, row1;
+            float fy = 0.0f;
+            bool cacheRow = false;
+            if constexpr (Tex)
+            {
+                const float ty = (static_cast<float>(y - span.unclippedY0) + 0.5f) / span.spriteH;
+                const float texVf = span.v0f + (span.v1f - span.v0f) * ty;
+                const int fixedV = clampInt(static_cast<int>((texVf * 16.0f) + 0.5f), 0, 0xFFFF);
+                const float sampleVf = static_cast<float>(static_cast<uint16_t>(fixedV)) / 16.0f;
+                if constexpr (Linear)
+                {
+                    const float sampleV = sampleVf - 0.5f;
+                    const int v0 = floorToInt(sampleV);
+                    fy = sampleV - static_cast<float>(v0);
+                    row0 = texRow(v0);
+                    row1 = texRow(v0 + 1);
+                    if (span.cacheTexels)
+                    {
+                        const uint32_t frameLo = frameRow.pageBase + (static_cast<uint32_t>(span.drawX0) >> frameRow.wShift);
+                        const uint32_t frameHi = frameRow.pageBase + (static_cast<uint32_t>(span.drawX1) >> frameRow.wShift);
+                        cacheRow = !pageRangesOverlap(frameLo, frameHi, row0.pageBase + span.texColLo, row0.pageBase + span.texColHi) &&
+                                   !pageRangesOverlap(frameLo, frameHi, row1.pageBase + span.texColLo, row1.pageBase + span.texColHi);
+                    }
+                }
+                else
+                {
+                    row0 = texRow(static_cast<int>(sampleVf));
+                }
+            }
+
+            int cachedU0 = INT_MIN;
+            uint32_t c00 = 0u, c10 = 0u, c01 = 0u, c11 = 0u;
+            for (int x = span.drawX0; x <= span.drawX1; ++x)
+            {
+                uint8_t r = span.r, g = span.g, b = span.b, a = span.a;
+                if constexpr (Tex)
+                {
+                    const float tx = (static_cast<float>(x - span.unclippedX0) + 0.5f) / span.spriteW;
+                    const float texUf = span.u0f + (span.u1f - span.u0f) * tx;
+                    const int fixedU = clampInt(static_cast<int>((texUf * 16.0f) + 0.5f), 0, 0xFFFF);
+                    const float sampleUf = static_cast<float>(static_cast<uint16_t>(fixedU)) / 16.0f;
+                    uint32_t t;
+                    if constexpr (Linear)
+                    {
+                        const float sampleU = sampleUf - 0.5f;
+                        const int u0 = floorToInt(sampleU);
+                        const float fx = sampleU - static_cast<float>(u0);
+                        // Upscaling reuses the same texels for neighbouring
+                        // pixels; a 1:1 copy shifts them by one.
+                        if (!cacheRow || u0 != cachedU0)
+                        {
+                            if (cacheRow && u0 == cachedU0 + 1)
+                            {
+                                c00 = c10;
+                                c01 = c11;
+                            }
+                            else
+                            {
+                                c00 = texel(row0, u0);
+                                c01 = texel(row1, u0);
+                            }
+                            c10 = texel(row0, u0 + 1);
+                            c11 = texel(row1, u0 + 1);
+                            cachedU0 = u0;
+                        }
+                        t = 0u;
+                        for (uint32_t shift = 0u; shift < 32u; shift += 8u)
+                        {
+                            t |= static_cast<uint32_t>(lerpTexel((c00 >> shift) & 0xFFu, (c10 >> shift) & 0xFFu,
+                                                                 (c01 >> shift) & 0xFFu, (c11 >> shift) & 0xFFu, fx, fy))
+                                 << shift;
+                        }
+                    }
+                    else
+                    {
+                        t = texel(row0, static_cast<int>(sampleUf));
+                    }
+                    const TextureCombineResult color = combineTexture(tex, span.r, span.g, span.b, span.a,
+                                                                      static_cast<uint8_t>(t & 0xFF),
+                                                                      static_cast<uint8_t>((t >> 8) & 0xFF),
+                                                                      static_cast<uint8_t>((t >> 16) & 0xFF),
+                                                                      static_cast<uint8_t>((t >> 24) & 0xFF));
+                    r = color.r;
+                    g = color.g;
+                    b = color.b;
+                    a = color.a;
+                }
+
+                const uint32_t fpix = frameRow.pixel(static_cast<uint32_t>(x));
+                uint8_t *const fptr = vram + ((fpix * 4u) & (kMem - 4u));
+                uint32_t old;
+                std::memcpy(&old, fptr, 4u);
+                if constexpr (Blend)
+                {
+                    uint32_t fbrgba = frameP24 ? (old & 0x00FFFFFFu) : old;
+                    if (fbCt24)
+                        fbrgba |= 0x80000000u;
+                    const int dr = static_cast<int>(fbrgba & 0xFFu);
+                    const int dg = static_cast<int>((fbrgba >> 8) & 0xFFu);
+                    const int db = static_cast<int>((fbrgba >> 16) & 0xFFu);
+                    r = clampU8(((r - dr) * a >> 7) + dr);
+                    g = clampU8(((g - dg) * a >> 7) + dg);
+                    b = clampU8(((b - db) * a >> 7) + db);
+                }
+                uint32_t pixel = pack32(r, g, b, a);
+                if (frameP24)
+                    pixel = (old & 0xFF000000u) | (pixel & 0x00FFFFFFu);
+                std::memcpy(fptr, &pixel, 4u);
+
+                if constexpr (ZW == PixelPipe::ZSurface)
+                {
+                    pipe.zSurface.write(vram, zRow.pixel(static_cast<uint32_t>(x)), span.z);
+                }
+                else if constexpr (ZW == PixelPipe::ZWriteZ24)
+                {
+                    uint8_t *const zptr = vram + ((zRow.pixel(static_cast<uint32_t>(x)) * 4u) & (kMem - 4u));
+                    uint32_t zold;
+                    std::memcpy(&zold, zptr, 4u);
+                    const uint32_t zvalue = (zold & 0xFF000000u) | (span.z & 0x00FFFFFFu);
+                    std::memcpy(zptr, &zvalue, 4u);
+                    uint8_t &nibble = vram[(nibbleRow.pixel(static_cast<uint32_t>(x)) * 4u + 3u) & (kMem - 1u)];
+                    nibble = static_cast<uint8_t>((nibble & ~(0x0Fu << 4)) | ((span.z & 0x0Fu) << 4));
+                }
+            }
+        }
+    }
+
+    template <bool Tex, bool Linear, bool Indexed, bool Blend>
+    void drawSpriteFastZ(const SpriteSpan &span, const GSTex0Reg &tex, const PixelPipe &pipe, const TexSampler &sampler,
+                         int band, int bands, int yMin, int yMax)
+    {
+        switch (pipe.zWrite)
+        {
+        case PixelPipe::ZNone:
+            return drawSpriteFast<Tex, Linear, Indexed, Blend, PixelPipe::ZNone>(span, tex, pipe, sampler, band, bands, yMin, yMax);
+        case PixelPipe::ZSurface:
+            return drawSpriteFast<Tex, Linear, Indexed, Blend, PixelPipe::ZSurface>(span, tex, pipe, sampler, band, bands, yMin, yMax);
+        case PixelPipe::ZWriteZ24:
+            return drawSpriteFast<Tex, Linear, Indexed, Blend, PixelPipe::ZWriteZ24>(span, tex, pipe, sampler, band, bands, yMin, yMax);
+        }
+    }
+
+    template <bool Tex, bool Linear, bool Indexed>
+    void drawSpriteFastBlend(const SpriteSpan &span, const GSTex0Reg &tex, const PixelPipe &pipe, const TexSampler &sampler,
+                             int band, int bands, int yMin, int yMax)
+    {
+        if (pipe.abe)
+            drawSpriteFastZ<Tex, Linear, Indexed, true>(span, tex, pipe, sampler, band, bands, yMin, yMax);
+        else
+            drawSpriteFastZ<Tex, Linear, Indexed, false>(span, tex, pipe, sampler, band, bands, yMin, yMax);
     }
 
     // yMin/yMax limit the rows drawn, so a sprite can be drawn in row chunks;
@@ -1032,6 +1303,14 @@ namespace
 
         const uint8_t r = v1.r, g = v1.g, b = v1.b, a = v1.a;
 
+        SpriteSpan span{drawX0, drawY0, drawX1, drawY1, unclippedX0, unclippedY0, 0.0f, 0.0f,
+                        0.0f, 0.0f, 0.0f, 0.0f, z1, r, g, b, a, false, 0u, 0u};
+        if (!state.prim.tme && pipe.simple)
+        {
+            drawSpriteFastBlend<false, false, false>(span, ctx.tex0, pipe, sampler, band, bands, yMin, yMax);
+            return;
+        }
+
         if (!state.prim.tme)
         {
             for (int y = drawY0; y <= drawY1; ++y)
@@ -1072,6 +1351,40 @@ namespace
             spriteW = 1.0f;
         if (spriteH < 1.0f)
             spriteH = 1.0f;
+
+        const bool fastTexture = state.prim.fst && sampler.fast &&
+                                 (sampler.kind == TexSampler::Indexed ||
+                                  (sampler.kind == TexSampler::Direct32 && sampler.surface.kind != PixelKind::P16));
+        if (pipe.simple && fastTexture)
+        {
+            span.spriteW = spriteW;
+            span.spriteH = spriteH;
+            span.u0f = u0f;
+            span.v0f = v0f;
+            span.u1f = u1f;
+            span.v1f = v1f;
+            const bool indexed = sampler.kind == TexSampler::Indexed;
+            if (sampler.linear)
+            {
+                span.cacheTexels = pipe.zWrite == PixelPipe::ZNone && sampler.wrapU == 1u && sampler.wrapV == 1u;
+                const int texLo = clampInt(static_cast<int>(std::floor(std::min(u0f, u1f))) - 2, 0, sampler.texW - 1);
+                const int texHi = clampInt(static_cast<int>(std::ceil(std::max(u0f, u1f))) + 2, 0, sampler.texW - 1);
+                span.texColLo = static_cast<uint32_t>(texLo) >> sampler.surface.pageWShift;
+                span.texColHi = static_cast<uint32_t>(texHi) >> sampler.surface.pageWShift;
+                if (indexed)
+                    drawSpriteFastBlend<true, true, true>(span, tex, pipe, sampler, band, bands, yMin, yMax);
+                else
+                    drawSpriteFastBlend<true, true, false>(span, tex, pipe, sampler, band, bands, yMin, yMax);
+            }
+            else
+            {
+                if (indexed)
+                    drawSpriteFastBlend<true, false, true>(span, tex, pipe, sampler, band, bands, yMin, yMax);
+                else
+                    drawSpriteFastBlend<true, false, false>(span, tex, pipe, sampler, band, bands, yMin, yMax);
+            }
+            return;
+        }
 
         for (int y = drawY0; y <= drawY1; ++y)
         {
@@ -1924,6 +2237,36 @@ void GSCpuBackend::BeginTransfer(const GSTransferCommand &command)
 
 namespace
 {
+    // write(x, y, value) for one transfer's destination: the GSMem write
+    // function, or direct addressing where Surface does exactly the same
+    // (not Z24: WriteZ24 also writes the P4HH nibble).
+    struct UploadWriter
+    {
+        using Fn = void (*)(uint8_t *, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t);
+        uint8_t *vram;
+        Fn fn;
+        uint32_t dbp, dbw;
+        Surface surface;
+        bool fast = false;
+
+        UploadWriter(uint8_t *vram_, const Fn *fns, const GSTransferCommand &transfer, uint32_t vramSize)
+            : vram(vram_), fn(fns[transfer.bitbltbuf.dpsm & 0x3Fu]), dbp(transfer.bitbltbuf.dbp),
+              dbw(std::max<uint32_t>(transfer.bitbltbuf.dbw, 1u))
+        {
+            const uint8_t psm = transfer.bitbltbuf.dpsm;
+            fast = psm != GS_PSM_Z24 && vramSize == GSMem::MEMORY_SIZE && writableKind(pixelKindOf(psm)) &&
+                   surface.setup(psm, dbp, dbw);
+        }
+
+        inline void operator()(uint32_t x, uint32_t y, uint32_t value) const
+        {
+            if (fast)
+                surface.write(vram, surface.pixel(x, y), value);
+            else
+                fn(vram, dbp, dbw, x, y, value);
+        }
+    };
+
     // Unpacks one chunk of a host-to-local transfer, calling write(x, y, value)
     // for each pixel and advancing state. Pure on the transfer, so the
     // producer can advance its state while a raster job does the writing.
@@ -1961,11 +2304,18 @@ namespace
             {
                 if (sizeBytes - offset < 4u)
                     return;
-                uint32_t value = 0u;
-                std::memcpy(&value, data + offset, sizeof(value));
-                write(state.x, state.y, value);
-                offset += 4u;
-                advancePixel(1u);
+                // The rest of the current row in one go: x steps by one
+                // until the row (or the transfer) ends.
+                const uint32_t rowLeft = rrw - (state.copiedPixels % rrw);
+                const uint32_t count = std::min({(sizeBytes - offset) / 4u, rowLeft, state.totalPixels - state.copiedPixels});
+                for (uint32_t i = 0; i < count; ++i)
+                {
+                    uint32_t value = 0u;
+                    std::memcpy(&value, data + offset + i * 4u, sizeof(value));
+                    write(state.x + i, state.y, value);
+                }
+                offset += count * 4u;
+                advancePixel(count);
                 break;
             }
             case GS_PSM_CT24:
@@ -2033,11 +2383,8 @@ void GSCpuBackend::UploadImage(const uint8_t *data, uint32_t sizeBytes)
     if (m_threads && QueueUploadIfBusy(data, sizeBytes))
         return;
 
-    const uint32_t dbp = m_transfer.bitbltbuf.dbp;
-    const uint32_t dbw = std::max<uint32_t>(m_transfer.bitbltbuf.dbw, 1u);
-    const uint8_t dpsm = m_transfer.bitbltbuf.dpsm;
-    unpackUpload(m_transfer, m_transferState, data, sizeBytes, [&](uint32_t x, uint32_t y, uint32_t value)
-                 { WriteVramUnlocked(dpsm, dbp, dbw, x, y, value); });
+    const UploadWriter write(m_vram, m_writeVramFuncs.data(), m_transfer, m_vramSize);
+    unpackUpload(m_transfer, m_transferState, data, sizeBytes, write);
 }
 
 void GSCpuBackend::PerformLocalToLocalTransfer()
@@ -2246,6 +2593,41 @@ bool GSCpuBackend::CopyFrameToHostRgba(const GSFrameReg &frame,
     const uint32_t bytesPerPixel = (frame.psm == GS_PSM_CT16 || frame.psm == GS_PSM_CT16S) ? 2u : 4u;
     const uint32_t stride = fbw * 64u * bytesPerPixel;
 
+    // Swizzled reads with the row part of the address done once per row:
+    // what ReadVramUnlocked does, without a call per pixel.
+    Surface surface;
+    if (useLocalMemoryLayout && writableKind(pixelKindOf(frame.psm)) && m_vramSize == GSMem::MEMORY_SIZE &&
+        surface.setup(frame.psm, basePtr, fbw))
+    {
+        const bool p16 = surface.kind == PixelKind::P16;
+        const bool opaque = !preserveAlpha || frame.psm == GS_PSM_CT24;
+        for (uint32_t y = 0; y < height; ++y)
+        {
+            uint8_t *dst = outPixels.data() + y * kHostFrameWidth * 4u;
+            const SurfaceRow row(surface, sourceOriginY + (doubleSourceRows ? (y >> 1u) : y));
+            for (uint32_t x = 0; x < width; ++x)
+            {
+                const uint32_t color = surface.read(m_vram, row.pixel(sourceOriginX + x));
+                if (p16)
+                {
+                    const uint32_t r = color & 31u;
+                    const uint32_t g = (color >> 5u) & 31u;
+                    const uint32_t b = (color >> 10u) & 31u;
+                    dst[x * 4u] = static_cast<uint8_t>((r << 3u) | (r >> 2u));
+                    dst[x * 4u + 1u] = static_cast<uint8_t>((g << 3u) | (g >> 2u));
+                    dst[x * 4u + 2u] = static_cast<uint8_t>((b << 3u) | (b >> 2u));
+                    dst[x * 4u + 3u] = preserveAlpha ? ((color & 0x8000u) ? 0x80u : 0u) : 255u;
+                }
+                else
+                {
+                    const uint32_t rgba = opaque ? (color | 0xFF000000u) : color;
+                    std::memcpy(dst + x * 4u, &rgba, 4u);
+                }
+            }
+        }
+        return true;
+    }
+
     for (uint32_t y = 0; y < height; ++y)
     {
         uint8_t *dst = outPixels.data() + y * kHostFrameWidth * 4u;
@@ -2395,8 +2777,18 @@ PresentationFrame GSCpuBackend::PresentFromLocalMemory(const GSPresentationReque
         GSFrameReg selected1{}, selected2{};
         std::vector<uint8_t> crt1, crt2;
         bool preferred1 = false, preferred2 = false;
-        if (copySource(displayFrame1, origin1, width1, height1, false, true, selected1, crt1, preferred1) &&
-            copySource(displayFrame2, origin2, width2, height2, false, true, selected2, crt2, preferred2))
+        // The flicker filter case reads the same rows twice: convert once.
+        const bool sameRead = sameReadSource && origin1.y == origin2.y && width1 == width2 && height1 == height2;
+        bool copied = copySource(displayFrame1, origin1, width1, height1, false, true, selected1, crt1, preferred1);
+        if (copied && sameRead)
+        {
+            selected2 = selected1;
+            crt2 = crt1;
+            preferred2 = preferred1;
+        }
+        else if (copied)
+            copied = copySource(displayFrame2, origin2, width2, height2, false, true, selected2, crt2, preferred2);
+        if (copied)
         {
             result.width = std::max(width1, width2);
             result.height = std::max(height1, height2);
@@ -2570,6 +2962,7 @@ struct GSCpuBackend::RasterThreads
         std::vector<GSUploadSegment> uploadSegments;
         const WriteVramFunc *writeVram = nullptr;
         uint8_t *vram = nullptr;
+        uint32_t vramSize = 0u;
     };
 
     explicit RasterThreads(unsigned count) : ring(kRingSize), done(count, 0u)
@@ -2639,14 +3032,12 @@ struct GSCpuBackend::RasterThreads
         for (const GSUploadSegment &segment : job.uploadSegments)
         {
             GSTransferSnapshot state = segment.start;
-            const uint32_t dbp = segment.transfer.bitbltbuf.dbp;
-            const uint32_t dbw = std::max<uint32_t>(segment.transfer.bitbltbuf.dbw, 1u);
-            const WriteVramFunc write = job.writeVram[segment.transfer.bitbltbuf.dpsm & 0x3Fu];
+            const UploadWriter write(job.vram, job.writeVram, segment.transfer, job.vramSize);
             unpackUpload(segment.transfer, state, job.uploadData.data() + segment.offset, static_cast<uint32_t>(segment.size),
                          [&](uint32_t x, uint32_t y, uint32_t value)
                          {
                              if (ownsRow(static_cast<int>(y), band, bands))
-                                 write(job.vram, dbp, dbw, x, y, value);
+                                 write(x, y, value);
                          });
         }
     }
@@ -2938,6 +3329,7 @@ void GSCpuBackend::FlushPendingUploadUnlocked() const
     m_pendingUpload.segments.clear();
     job.writeVram = m_writeVramFuncs.data();
     job.vram = m_vram;
+    job.vramSize = m_vramSize;
     job.yMin = INT_MIN;
     job.yMax = INT_MAX;
     job.after = m_pendingUpload.after;

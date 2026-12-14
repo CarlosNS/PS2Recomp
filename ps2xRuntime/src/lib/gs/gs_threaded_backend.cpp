@@ -400,6 +400,12 @@ PresentationFrame GSThreadedBackend::Present(const GSPresentationRequest &reques
         return DisplayPreparedPresentation(PreparePresentation(request));
     return m_impl->observe([&](auto &b) { return b.Present(request); });
 }
+PresentationFrame GSThreadedBackend::PresentIfChanged(const GSPresentationRequest &request)
+{
+    if (SupportsPreparedPresentation())
+        return Present(request);
+    return m_impl->observe([&](auto &b) { return b.PresentIfChanged(request); });
+}
 bool GSThreadedBackend::SupportsPreparedPresentation() const
 {
     return m_impl->backend->SupportsPreparedPresentation();

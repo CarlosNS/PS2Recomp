@@ -595,7 +595,21 @@ void GS::latchHostPresentationFrame()
     {
         m_backend->Flush();
         m_backend->Sync(GSSyncReason::Presentation);
-        frame = m_backend->Present(request);
+        bool haveFrame = false;
+        {
+            std::lock_guard<std::mutex> presentationLock(m_presentationMutex);
+            haveFrame = m_hasHostPresentationFrame;
+        }
+        frame = haveFrame ? m_backend->PresentIfChanged(request) : m_backend->Present(request);
+    }
+
+    if (frame.unchanged)
+    {
+        // Same picture as the frame already latched: keep it.
+        ticket.reset();
+        backendLock.unlock();
+        maybeWriteScreenshot(*this);
+        return;
     }
 
     const bool presented = static_cast<bool>(frame);
@@ -621,6 +635,7 @@ void GS::latchHostPresentationFrame()
         m_hostPresentationSourceFbp = sourceFbp;
         m_hostPresentationUsedPreferred = usedPreferred;
         m_hasHostPresentationFrame = hasHostFrame;
+        ++m_hostPresentationGeneration;
     }
     ticket.reset();
     backendLock.unlock();
@@ -707,6 +722,12 @@ static void maybeWriteScreenshot(GS &gs)
         rgb[i * 3u + 2u] = pixels[i * 4u + 2u];
     }
     out.write(reinterpret_cast<const char *>(rgb.data()), static_cast<std::streamsize>(rgb.size()));
+}
+
+uint64_t GS::latchedHostPresentationGeneration() const
+{
+    std::lock_guard<std::mutex> lock(m_presentationMutex);
+    return m_hostPresentationGeneration;
 }
 
 bool GS::copyLatchedHostPresentationFrame(std::vector<uint8_t> &outPixels,

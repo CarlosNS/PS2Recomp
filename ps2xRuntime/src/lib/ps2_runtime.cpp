@@ -430,6 +430,17 @@ static void UploadFrame(Texture2D &tex, PS2Runtime *rt, uint32_t &outWidth, uint
         outHeight = (s_lastHeight != 0u) ? s_lastHeight : DEFAULT_DISPLAY_HEIGHT;
         return;
     }
+    // The latched frame did not change (the game shows each frame for two
+    // or more vsyncs): the texture already holds it.
+    static uint64_t s_uploadedGeneration = std::numeric_limits<uint64_t>::max();
+    const uint64_t generation = rt->gs().latchedHostPresentationGeneration();
+    if (s_hasUploadedFrame && generation == s_uploadedGeneration)
+    {
+        outWidth = (s_lastWidth != 0u) ? s_lastWidth : FB_WIDTH;
+        outHeight = (s_lastHeight != 0u) ? s_lastHeight : DEFAULT_DISPLAY_HEIGHT;
+        return;
+    }
+    s_uploadedGeneration = generation;
 
     s_scratch.clear();
     uint32_t width = 0u;
@@ -480,26 +491,31 @@ static void UploadFrame(Texture2D &tex, PS2Runtime *rt, uint32_t &outWidth, uint
     s_lastWidth = width;
     s_lastHeight = height;
 
-    std::fill(s_uploadBuffer.begin(), s_uploadBuffer.end(), 0u);
+    // Each row: the frame's pixels, then black. Then black rows. The same
+    // buffer as clearing it all first and copying, without writing it twice.
+    const size_t dstRowBytes = static_cast<size_t>(FB_WIDTH) * 4u;
+    uint32_t copiedRows = 0u;
     if (!s_scratch.empty() && width != 0u && height != 0u)
     {
         const uint32_t copyWidth = std::min<uint32_t>(width, FB_WIDTH);
         const uint32_t copyHeight = std::min<uint32_t>(height, FB_HEIGHT);
         const size_t srcRowBytes = static_cast<size_t>(width) * 4u;
-        const size_t dstRowBytes = static_cast<size_t>(FB_WIDTH) * 4u;
         const size_t copyRowBytes = static_cast<size_t>(copyWidth) * 4u;
         for (uint32_t y = 0; y < copyHeight; ++y)
         {
             const size_t srcOffset = static_cast<size_t>(y) * srcRowBytes;
             const size_t dstOffset = static_cast<size_t>(y) * dstRowBytes;
             if (srcOffset + copyRowBytes > s_scratch.size() ||
-                dstOffset + copyRowBytes > s_uploadBuffer.size())
+                dstOffset + dstRowBytes > s_uploadBuffer.size())
             {
                 break;
             }
             std::memcpy(s_uploadBuffer.data() + dstOffset, s_scratch.data() + srcOffset, copyRowBytes);
+            std::memset(s_uploadBuffer.data() + dstOffset + copyRowBytes, 0, dstRowBytes - copyRowBytes);
+            copiedRows = y + 1u;
         }
     }
+    std::fill(s_uploadBuffer.begin() + std::min(s_uploadBuffer.size(), copiedRows * dstRowBytes), s_uploadBuffer.end(), uint8_t{0});
 
     UpdateTexture(tex, s_uploadBuffer.data());
     outWidth = width;

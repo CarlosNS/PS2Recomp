@@ -36,6 +36,7 @@ public:
     void TextureFlush() override;
     void Sync(GSSyncReason reason) override;
     PresentationFrame Present(const GSPresentationRequest &request) override;
+    PresentationFrame PresentIfChanged(const GSPresentationRequest &request) override;
 
     bool ClearFramebuffer(const GSContext &context, uint32_t rgba) override;
     uint32_t ConsumeLocalToHostBytes(uint8_t *dst, uint32_t maxBytes) override;
@@ -52,7 +53,8 @@ private:
     bool EnqueueSpriteChunks(const GSPrimitiveBatch &batch);
     bool QueueUploadIfBusy(const uint8_t *data, uint32_t sizeBytes);
     void FlushPendingUploadUnlocked() const;
-    void SnapshotForPresentation(const GSPresentationRequest &request, std::vector<uint8_t> &out) const;
+    bool SnapshotForPresentation(const GSPresentationRequest &request, std::vector<uint8_t> &out) const;
+    PresentationFrame PresentSnapshot(const GSPresentationRequest &request, bool reuse);
     uint32_t ReadVramUnlocked(uint32_t psm, uint32_t base, uint32_t bw, uint32_t x, uint32_t y) const;
     void WriteVramUnlocked(uint32_t psm, uint32_t base, uint32_t bw, uint32_t x, uint32_t y, uint32_t value);
 

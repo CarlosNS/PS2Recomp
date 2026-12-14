@@ -2784,16 +2784,59 @@ bool GSCpuBackend::CopyFrameToHostRgba(const GSFrameReg &frame,
 
 PresentationFrame GSCpuBackend::Present(const GSPresentationRequest &request)
 {
+    return PresentSnapshot(request, false);
+}
+
+PresentationFrame GSCpuBackend::PresentIfChanged(const GSPresentationRequest &request)
+{
+    return PresentSnapshot(request, true);
+}
+
+namespace
+{
+    // Everything PresentFromLocalMemory reads from a request (not vsyncTick).
+    bool samePresentationInputs(const GSPresentationRequest &a, const GSPresentationRequest &b)
+    {
+        const auto sameFrame = [](const GSFrameReg &x, const GSFrameReg &y)
+        { return x.fbp == y.fbp && x.fbw == y.fbw && x.psm == y.psm && x.fbmsk == y.fbmsk; };
+        return a.pmode == b.pmode && a.smode2 == b.smode2 && a.dispfb1 == b.dispfb1 && a.display1 == b.display1 &&
+               a.dispfb2 == b.dispfb2 && a.display2 == b.display2 && a.bgcolor == b.bgcolor &&
+               sameFrame(a.contextFrames[0], b.contextFrames[0]) && sameFrame(a.contextFrames[1], b.contextFrames[1]) &&
+               sameFrame(a.preferredSource, b.preferredSource) && a.preferredDestFbp == b.preferredDestFbp &&
+               a.hasPreferredSource == b.hasPreferredSource;
+    }
+}
+
+PresentationFrame GSCpuBackend::PresentSnapshot(const GSPresentationRequest &request, bool reuse)
+{
     // Snapshot local memory under the backend lock, then perform the expensive
     // display conversion without holding the producer-side raster lock.
     thread_local std::vector<uint8_t> snapshot;
-    SnapshotForPresentation(request, snapshot);
+    // The last frame PresentIfChanged returned on this thread: which backend,
+    // for what request. Present() makes no promise and forgets it.
+    thread_local const GSCpuBackend *lastOwner = nullptr;
+    thread_local GSPresentationRequest lastRequest{};
+    const bool sameMemory = SnapshotForPresentation(request, snapshot);
     if (snapshot.empty())
+    {
+        lastOwner = nullptr;
         return {};
+    }
+    if (reuse && sameMemory && lastOwner == this && samePresentationInputs(lastRequest, request))
+    {
+        // The game shows a frame for two or more vsyncs: same pixels in,
+        // same picture out.
+        PresentationFrame frame{};
+        frame.unchanged = true;
+        return frame;
+    }
 
     thread_local GSCpuBackend snapshotBackend;
     snapshotBackend.Initialize(snapshot.data(), static_cast<uint32_t>(snapshot.size()));
-    return snapshotBackend.PresentFromLocalMemory(request);
+    PresentationFrame frame = snapshotBackend.PresentFromLocalMemory(request);
+    lastOwner = (reuse && frame) ? this : nullptr;
+    lastRequest = request;
+    return frame;
 }
 
 PresentationFrame GSCpuBackend::PresentFromLocalMemory(const GSPresentationRequest &request)
@@ -3445,20 +3488,25 @@ void GSCpuBackend::FlushPendingUploadUnlocked() const
     m_threads->publish(pages, pages);
 }
 
-void GSCpuBackend::SnapshotForPresentation(const GSPresentationRequest &request, std::vector<uint8_t> &out) const
+// True when every page the display reads holds the same bytes as in the last
+// snapshot taken into out (for the same set of pages).
+bool GSCpuBackend::SnapshotForPresentation(const GSPresentationRequest &request, std::vector<uint8_t> &out) const
 {
     std::lock_guard<std::mutex> lock(m_mutex);
     FlushPendingUploadUnlocked();
+    thread_local PageSet lastPages;
     if (!m_vram || m_vramSize == 0u)
     {
         out.clear();
-        return;
+        lastPages.reset();
+        return false;
     }
     if (!m_threads)
     {
         out.resize(m_vramSize);
         std::memcpy(out.data(), m_vram, m_vramSize);
-        return;
+        lastPages.reset();
+        return false;
     }
     // Only the pages the display reads have to be finished and copied; the
     // rest of the snapshot is never looked at.
@@ -3470,8 +3518,20 @@ void GSCpuBackend::SnapshotForPresentation(const GSPresentationRequest &request,
         out.resize(m_vramSize);
         m_threads->drain();
         std::memcpy(out.data(), m_vram, m_vramSize);
-        return;
+        lastPages.reset();
+        return false;
     }
+    bool same = pages == lastPages;
     for (size_t p = pages._Find_first(); p < pages.size(); p = pages._Find_next(p))
-        std::memcpy(out.data() + p * kPageBytes, m_vram + p * kPageBytes, kPageBytes);
+    {
+        uint8_t *const dst = out.data() + p * kPageBytes;
+        const uint8_t *const src = m_vram + p * kPageBytes;
+        if (std::memcmp(dst, src, kPageBytes) != 0)
+        {
+            std::memcpy(dst, src, kPageBytes);
+            same = false;
+        }
+    }
+    lastPages = pages;
+    return same;
 }

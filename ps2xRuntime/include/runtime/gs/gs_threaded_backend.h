@@ -23,6 +23,7 @@ public:
     void TextureFlush() override;
     void Sync(GSSyncReason reason) override;
     PresentationFrame Present(const GSPresentationRequest &request) override;
+    PresentationFrame PresentIfChanged(const GSPresentationRequest &request) override;
     bool SupportsPreparedPresentation() const override;
     bool QueuesPreparedPresentation() const override { return SupportsPreparedPresentation(); }
     GSPresentationTicket PreparePresentation(const GSPresentationRequest &request) override;

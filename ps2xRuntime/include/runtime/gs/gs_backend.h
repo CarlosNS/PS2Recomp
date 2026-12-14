@@ -38,6 +38,10 @@ public:
     virtual void TextureFlush() = 0;
     virtual void Sync(GSSyncReason reason) = 0;
     virtual PresentationFrame Present(const GSPresentationRequest &request) = 0;
+    // Present() for a caller that keeps the last frame it got from here: a
+    // backend may answer with frame.unchanged set and no pixels when that
+    // frame is still exactly what the display shows.
+    virtual PresentationFrame PresentIfChanged(const GSPresentationRequest &request) { return Present(request); }
 
     virtual bool ClearFramebuffer(const GSContext &context, uint32_t rgba) = 0;
     virtual uint32_t ConsumeLocalToHostBytes(uint8_t *dst, uint32_t maxBytes) = 0;

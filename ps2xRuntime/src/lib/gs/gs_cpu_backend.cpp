@@ -6,7 +6,10 @@
 #include "runtime/gs/ps2_gs_psmt8.h"
 #include "runtime/gs/ps2_gs_memory.h"
 #include "ps2_log.h"
+#include <array>
 #include <atomic>
+#include <chrono>
+#include <climits>
 #include <bitset>
 #include <condition_variable>
 #include <cstdlib>
@@ -1854,7 +1857,9 @@ void GSCpuBackend::DrawPrimitive(const GSPrimitiveBatch &batch)
 void GSCpuBackend::BeginTransfer(const GSTransferCommand &command)
 {
     std::lock_guard<std::mutex> lock(m_mutex);
-    DrainUnlocked();
+    // Host-to-local uploads wait in UploadImage for the pages they write.
+    if (command.direction != 0u)
+        DrainUnlocked();
     m_transfer = command;
     m_transferState.x = command.trxpos.dsax;
     m_transferState.y = command.trxpos.dsay;
@@ -1872,7 +1877,7 @@ void GSCpuBackend::BeginTransfer(const GSTransferCommand &command)
 void GSCpuBackend::UploadImage(const uint8_t *data, uint32_t sizeBytes)
 {
     std::lock_guard<std::mutex> lock(m_mutex);
-    DrainUnlocked();
+    WaitForTransferPagesUnlocked();
     if (!data || sizeBytes == 0u || !m_vram || m_transferState.direction != 0u)
         return;
     if (m_transfer.trxreg.rrw == 0u || m_transfer.trxreg.rrh == 0u || m_transferState.totalPixels == 0u)
@@ -2244,7 +2249,7 @@ PresentationFrame GSCpuBackend::Present(const GSPresentationRequest &request)
     // Snapshot local memory under the backend lock, then perform the expensive
     // display conversion without holding the producer-side raster lock.
     thread_local std::vector<uint8_t> snapshot;
-    SnapshotVram(snapshot);
+    SnapshotForPresentation(request, snapshot);
     if (snapshot.empty())
         return {};
 
@@ -2381,37 +2386,80 @@ PresentationFrame GSCpuBackend::PresentFromLocalMemory(const GSPresentationReque
     result.sourceFbp = selected.fbp;
     return result;
 }
-#include <chrono>
-#include <climits>
 
 // ---------------------------------------------------------------------------
-// Raster threads. With DQ8_GS_THREADS=N (N > 1) primitives are queued and N
-// threads draw them, each the rows of its own 8-row bands, in submission
-// order. A pixel is only ever touched by one thread, so the result is the
-// same as drawing on one thread, provided no primitive samples a page that
-// queued primitives may still be writing: such a primitive waits for the
-// queue to drain first. Everything that reads or writes local memory outside
-// primitives (transfers, presentation, readback) drains the queue too.
+// Raster threads. With DQ8_GS_THREADS=N (N > 1) sprites and triangles are
+// queued and N threads draw them, each the rows of its own 8-row bands, in
+// submission order, so every pixel is drawn by one thread in the same order
+// as on a single thread. What crosses rows is local memory read as texture,
+// CLUT, transfer or display: each 8 KiB page remembers the last queued job
+// that writes it and the last that reads it, and whoever is about to read a
+// page waits for the jobs writing it, and whoever is about to write it for
+// the jobs reading it too. Only those jobs, not the whole queue.
 // ---------------------------------------------------------------------------
 
 namespace
 {
     struct ThreadStats
     {
-        std::atomic<uint64_t> busyNs[4]{}, drainWaitNs{0}, reserveWaitNs{0}, selfNs{0}, nonQNs{0}; std::atomic<uint64_t> chunked{0}; std::atomic<uint64_t> queued{0}, nonQueueable{0}, selfSample{0}, sourceDirty{0}, drains{0}, emptyDrains{0};
+        std::atomic<uint64_t> busyNs[4]{}, waitNs{0}, waits{0}, chunked{0}, selfAlone{0}, nonQueueable{0}, queued{0}, drains{0};
         ~ThreadStats()
         {
-            if (std::getenv("DQ8_GS_THREAD_STATS"))
-                std::fprintf(stderr, "[gs:threads] queued=%llu nonqueueable=%llu selfsample=%llu sourcedirty=%llu drains=%llu emptydrains=%llu\n",
-                             (unsigned long long)queued, (unsigned long long)nonQueueable, (unsigned long long)selfSample,
-                             (unsigned long long)sourceDirty, (unsigned long long)drains, (unsigned long long)emptyDrains);
-            if (std::getenv("DQ8_GS_THREAD_STATS"))
-                std::fprintf(stderr, "[gs:threads] busy ms %.0f %.0f %.0f %.0f drainwait ms %.0f reservewait ms %.0f\n", busyNs[0]/1e6, busyNs[1]/1e6, busyNs[2]/1e6, busyNs[3]/1e6, drainWaitNs/1e6, reserveWaitNs/1e6);
-            if (std::getenv("DQ8_GS_THREAD_STATS"))
-                std::fprintf(stderr, "[gs:threads] selfdraw ms %.0f nonqueueable ms %.0f chunked %llu\n", selfNs/1e6, nonQNs/1e6, (unsigned long long)chunked);
+            if (!std::getenv("DQ8_GS_THREAD_STATS"))
+                return;
+            std::fprintf(stderr, "[gs:threads] queued=%llu nonqueueable=%llu chunked=%llu selfalone=%llu waits=%llu drains=%llu\n",
+                         (unsigned long long)queued, (unsigned long long)nonQueueable, (unsigned long long)chunked,
+                         (unsigned long long)selfAlone, (unsigned long long)waits, (unsigned long long)drains);
+            std::fprintf(stderr, "[gs:threads] busy ms %.0f %.0f %.0f %.0f, producer waited ms %.0f\n",
+                         busyNs[0] / 1e6, busyNs[1] / 1e6, busyNs[2] / 1e6, busyNs[3] / 1e6, waitNs / 1e6);
         }
     };
     ThreadStats s_threadStats;
+
+    uint64_t elapsedNs(std::chrono::steady_clock::time_point since)
+    {
+        return static_cast<uint64_t>(
+            std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - since).count());
+    }
+
+    // Pages a transfer rectangle covers.
+    PageSet transferPages(uint32_t bp, uint32_t bw, uint8_t psm, uint32_t x, uint32_t y, uint32_t w, uint32_t h)
+    {
+        PageSet pages;
+        if (w == 0u || h == 0u)
+            return pages;
+        addRectPages(pages, psm, bp, std::max<uint32_t>(bw, 1u), static_cast<int>(x), static_cast<int>(y),
+                     static_cast<int>(x + w - 1u), static_cast<int>(y + h - 1u));
+        return pages;
+    }
+
+    // Pages PresentFromLocalMemory can read for this request.
+    PageSet presentationPages(const GSPresentationRequest &request)
+    {
+        PageSet pages;
+        const auto addFrame = [&](const GSFrameReg &frame, uint32_t x, uint32_t y, uint32_t width, uint32_t height) {
+            addRectPages(pages, frame.psm, GSInternal::framePageBaseToBlock(frame.fbp), std::max<uint32_t>(frame.fbw, 1u),
+                         static_cast<int>(x), static_cast<int>(y),
+                         static_cast<int>(x + width - 1u), static_cast<int>(y + height - 1u));
+        };
+        const uint64_t dispfb[2] = {request.dispfb1, request.dispfb2};
+        const uint64_t display[2] = {request.display1, request.display2};
+        for (int i = 0; i < 2; ++i)
+        {
+            const GSFrameReg frame = decodeDisplayFrame(dispfb[i]);
+            const GSDisplayReadOrigin origin = decodeDisplayReadOrigin(dispfb[i]);
+            uint32_t width = 0u, height = 0u;
+            decodeDisplaySize(display[i], width, height);
+            addFrame(frame, origin.x, origin.y, width, height);
+            if (request.hasPreferredSource)
+                addFrame(request.preferredSource, 0u, 0u, width, height);
+            // A black display buffer at page 0 falls back to the context frames.
+            if (frame.fbp == 0u)
+                for (const GSFrameReg &candidate : request.contextFrames)
+                    addFrame(candidate, 0u, 0u, width, height);
+        }
+        return pages;
+    }
 }
 
 struct GSCpuBackend::RasterThreads
@@ -2422,10 +2470,14 @@ struct GSCpuBackend::RasterThreads
         PixelPipe pipe;
         TexSampler sampler;
         int yMin = INT_MIN, yMax = INT_MAX;
+        // Starts only once every thread has finished the jobs before it.
+        bool barrier = false;
     };
 
     explicit RasterThreads(unsigned count) : ring(kRingSize), done(count, 0u)
     {
+        lastWrite.fill(0u);
+        lastRead.fill(0u);
         for (unsigned i = 0; i < count; ++i)
             threads.emplace_back([this, i, count] { run(static_cast<int>(i), static_cast<int>(count)); });
     }
@@ -2454,6 +2506,8 @@ struct GSCpuBackend::RasterThreads
             uint64_t end;
             {
                 std::unique_lock<std::mutex> lock(mutex);
+                done[static_cast<size_t>(band)] = next;
+                doneCv.notify_all();
                 workCv.wait(lock, [&] { return stop || head > next; });
                 if (head == next)
                     return;
@@ -2463,18 +2517,20 @@ struct GSCpuBackend::RasterThreads
             for (; next < end; ++next)
             {
                 const Job &job = ring[next % kRingSize];
+                if (job.barrier)
+                {
+                    std::unique_lock<std::mutex> lock(mutex);
+                    done[static_cast<size_t>(band)] = next;
+                    doneCv.notify_all();
+                    doneCv.wait(lock, [&] { return slowestLocked() >= next; });
+                }
                 drawQueued(job.batch, job.pipe, job.sampler, band, bands, job.yMin, job.yMax);
             }
-            s_threadStats.busyNs[band & 3] += std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - t0).count();
-            {
-                std::lock_guard<std::mutex> lock(mutex);
-                done[static_cast<size_t>(band)] = next;
-            }
-            doneCv.notify_all();
+            s_threadStats.busyNs[band & 3] += elapsedNs(t0);
         }
     }
 
-    uint64_t slowest() const
+    uint64_t slowestLocked() const
     {
         uint64_t value = head;
         for (uint64_t d : done)
@@ -2482,35 +2538,81 @@ struct GSCpuBackend::RasterThreads
         return value;
     }
 
-    // The slot for the next job, once every thread is past its last use.
-    Job &reserve()
+    // Waits until jobs [0, count) are finished by every thread.
+    void waitFor(uint64_t count)
     {
-        const auto t0 = std::chrono::steady_clock::now();
         std::unique_lock<std::mutex> lock(mutex);
-        doneCv.wait(lock, [&] { return head - slowest() < kRingSize; });
-        s_threadStats.reserveWaitNs += std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - t0).count();
-        return ring[head % kRingSize];
-    }
-
-    void publish()
-    {
-        {
-            std::lock_guard<std::mutex> lock(mutex);
-            ++head;
-        }
-        workCv.notify_all();
+        if (slowestLocked() >= count)
+            return;
+        ++s_threadStats.waits;
+        const auto t0 = std::chrono::steady_clock::now();
+        doneCv.wait(lock, [&] { return slowestLocked() >= count; });
+        s_threadStats.waitNs += elapsedNs(t0);
     }
 
     void drain()
     {
-        std::unique_lock<std::mutex> lock(mutex);
         ++s_threadStats.drains;
-        if (slowest() == head)
-            ++s_threadStats.emptyDrains;
-        const auto t0 = std::chrono::steady_clock::now();
-        doneCv.wait(lock, [&] { return slowest() == head; });
-        s_threadStats.drainWaitNs += std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - t0).count();
-        dirty.reset();
+        waitFor(published);
+    }
+
+    // The jobs to wait for before reading / writing these pages.
+    uint64_t writersOf(const PageSet &pages) const
+    {
+        if (pages.all())
+            return published;
+        uint64_t need = 0u;
+        for (size_t p = pages._Find_first(); p < pages.size(); p = pages._Find_next(p))
+            need = std::max(need, lastWrite[p]);
+        return need;
+    }
+
+    uint64_t readersOf(const PageSet &pages) const
+    {
+        if (pages.all())
+            return published;
+        uint64_t need = 0u;
+        for (size_t p = pages._Find_first(); p < pages.size(); p = pages._Find_next(p))
+            need = std::max(need, lastRead[p]);
+        return need;
+    }
+
+    uint64_t usersOf(const PageSet &pages) const
+    {
+        if (pages.all())
+            return published;
+        uint64_t need = 0u;
+        for (size_t p = pages._Find_first(); p < pages.size(); p = pages._Find_next(p))
+            need = std::max({need, lastWrite[p], lastRead[p]});
+        return need;
+    }
+
+    // The slot for the next job, once every thread is past its last use.
+    Job &reserve()
+    {
+        std::unique_lock<std::mutex> lock(mutex);
+        if (head - slowestLocked() >= kRingSize)
+        {
+            const auto t0 = std::chrono::steady_clock::now();
+            doneCv.wait(lock, [&] { return head - slowestLocked() < kRingSize; });
+            s_threadStats.waitNs += elapsedNs(t0);
+        }
+        return ring[head % kRingSize];
+    }
+
+    void publish(const PageSet &reads, const PageSet &writes)
+    {
+        const uint64_t count = published + 1u;
+        for (size_t p = reads._Find_first(); p < reads.size(); p = reads._Find_next(p))
+            lastRead[p] = count;
+        for (size_t p = writes._Find_first(); p < writes.size(); p = writes._Find_next(p))
+            lastWrite[p] = count;
+        published = count;
+        {
+            std::lock_guard<std::mutex> lock(mutex);
+            head = count;
+        }
+        workCv.notify_all();
     }
 
     static constexpr size_t kRingSize = 512u;
@@ -2521,10 +2623,11 @@ struct GSCpuBackend::RasterThreads
     std::condition_variable workCv, doneCv;
     uint64_t head = 0u;
     bool stop = false;
-    // Pages queued primitives may write.
-    PageSet dirty;
+    // Producer side, under the backend mutex: jobs published, and per page
+    // the job count after the last job that writes / reads it.
+    uint64_t published = 0u;
+    std::array<uint64_t, 512> lastWrite{}, lastRead{};
 };
-
 
 GSCpuBackend::~GSCpuBackend() = default;
 
@@ -2544,34 +2647,29 @@ void GSCpuBackend::EnqueuePrimitive(const GSPrimitiveBatch &batch)
     {
         ++s_threadStats.nonQueueable;
         m_threads->drain();
-        const auto t0 = std::chrono::steady_clock::now();
         DrawPrimitive(batch);
-        s_threadStats.nonQNs += std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - t0).count();
         return;
     }
 
     const PageSet target = targetPages(batch);
+    PageSet source;
     if (state.prim.tme)
+        source = sourcePages(state);
+    // The CLUT is read now and the texels by the threads: both after the jobs
+    // writing them. What this writes, after the jobs still reading it (jobs
+    // writing it draw each row before this one does anyway).
+    m_threads->waitFor(std::max(m_threads->writersOf(source), m_threads->readersOf(target)));
+
+    if ((source & target).any())
     {
-        const PageSet source = sourcePages(state);
-        if ((source & target).any() && type == GS_PRIM_SPRITE && EnqueueSpriteChunks(batch))
+        if (type == GS_PRIM_SPRITE && EnqueueSpriteChunks(batch))
             return;
-        if ((source & target).any())
-        {
-            // Samples what it draws: only one thread, in pixel order, gives
-            // the same answer.
-            ++s_threadStats.selfSample;
-            m_threads->drain();
-            const auto t0 = std::chrono::steady_clock::now();
-            DrawPrimitive(batch);
-            s_threadStats.selfNs += std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - t0).count();
-            return;
-        }
-        if ((source & m_threads->dirty).any())
-        {
-            ++s_threadStats.sourceDirty;
-            m_threads->drain();
-        }
+        // Samples what it draws: only one thread, in pixel order, gives the
+        // same answer.
+        ++s_threadStats.selfAlone;
+        m_threads->drain();
+        DrawPrimitive(batch);
+        return;
     }
 
     ++s_threadStats.queued;
@@ -2579,18 +2677,20 @@ void GSCpuBackend::EnqueuePrimitive(const GSPrimitiveBatch &batch)
     job.batch = batch;
     job.yMin = INT_MIN;
     job.yMax = INT_MAX;
+    job.barrier = false;
     setupPixelPipe(job.pipe, state, m_vram, m_readVramFuncs.data(), m_writeVramFuncs.data());
     if (state.prim.tme)
         setupTexSampler(job.sampler, state, m_vram, m_readVramFuncs.data());
-    m_threads->dirty |= target;
-    m_threads->publish();
+    m_threads->publish(source, target);
 }
 
-// A sprite that samples pages it draws: queue it in row chunks, each drawn
-// by all threads and finished before the next starts, when no chunk samples
+// A sprite that samples pages it draws: queued in row chunks, each started
+// only when every thread has finished the one before, when no chunk samples
 // pages it writes itself (see spriteChunkPages). False: draw it in one go.
 bool GSCpuBackend::EnqueueSpriteChunks(const GSPrimitiveBatch &batch)
 {
+    const PageSet target = targetPages(batch);
+    const PageSet source = sourcePages(batch.state);
     SpriteRows rows;
     if (!spriteRows(batch, rows))
         return false;
@@ -2599,13 +2699,12 @@ bool GSCpuBackend::EnqueueSpriteChunks(const GSPrimitiveBatch &batch)
     for (int c0 = first; c0 <= rows.y1; c0 += chunkRows)
     {
         const int c1 = std::min(c0 + chunkRows - 1, rows.y1);
-        PageSet source, target;
-        spriteChunkPages(batch, rows, std::max(c0, rows.y0), c1, source, target);
-        if ((source & target).any())
+        PageSet chunkSource, chunkTarget;
+        spriteChunkPages(batch, rows, std::max(c0, rows.y0), c1, chunkSource, chunkTarget);
+        if ((chunkSource & chunkTarget).any())
             return false;
     }
 
-    m_threads->drain();
     PixelPipe pipe;
     TexSampler sampler;
     setupPixelPipe(pipe, batch.state, m_vram, m_readVramFuncs.data(), m_writeVramFuncs.data());
@@ -2618,9 +2717,49 @@ bool GSCpuBackend::EnqueueSpriteChunks(const GSPrimitiveBatch &batch)
         job.sampler = sampler;
         job.yMin = c0;
         job.yMax = c0 + chunkRows - 1;
-        m_threads->publish();
-        m_threads->drain();
+        job.barrier = true;
+        m_threads->publish(source, target);
     }
     ++s_threadStats.chunked;
     return true;
+}
+
+void GSCpuBackend::WaitForTransferPagesUnlocked()
+{
+    if (!m_threads)
+        return;
+    const PageSet pages = transferPages(m_transfer.bitbltbuf.dbp, m_transfer.bitbltbuf.dbw, m_transfer.bitbltbuf.dpsm,
+                                        m_transfer.trxpos.dsax, m_transfer.trxpos.dsay,
+                                        m_transfer.trxreg.rrw, m_transfer.trxreg.rrh);
+    m_threads->waitFor(m_threads->usersOf(pages));
+}
+
+void GSCpuBackend::SnapshotForPresentation(const GSPresentationRequest &request, std::vector<uint8_t> &out) const
+{
+    std::lock_guard<std::mutex> lock(m_mutex);
+    if (!m_vram || m_vramSize == 0u)
+    {
+        out.clear();
+        return;
+    }
+    if (!m_threads)
+    {
+        out.resize(m_vramSize);
+        std::memcpy(out.data(), m_vram, m_vramSize);
+        return;
+    }
+    // Only the pages the display reads have to be finished and copied; the
+    // rest of the snapshot is never looked at.
+    const PageSet pages = presentationPages(request);
+    m_threads->waitFor(m_threads->writersOf(pages));
+    constexpr size_t kPageBytes = 8192u;
+    if (out.size() != m_vramSize || pages.all() || m_vramSize != pages.size() * kPageBytes)
+    {
+        out.resize(m_vramSize);
+        m_threads->drain();
+        std::memcpy(out.data(), m_vram, m_vramSize);
+        return;
+    }
+    for (size_t p = pages._Find_first(); p < pages.size(); p = pages._Find_next(p))
+        std::memcpy(out.data() + p * kPageBytes, m_vram + p * kPageBytes, kPageBytes);
 }

@@ -39,6 +39,8 @@ private:
     void DrainUnlocked() const;
     void EnqueuePrimitive(const GSPrimitiveBatch &batch);
     bool EnqueueSpriteChunks(const GSPrimitiveBatch &batch);
+    void WaitForTransferPagesUnlocked();
+    void SnapshotForPresentation(const GSPresentationRequest &request, std::vector<uint8_t> &out) const;
     uint32_t ReadVramUnlocked(uint32_t psm, uint32_t base, uint32_t bw, uint32_t x, uint32_t y) const;
     void WriteVramUnlocked(uint32_t psm, uint32_t base, uint32_t bw, uint32_t x, uint32_t y, uint32_t value);
 

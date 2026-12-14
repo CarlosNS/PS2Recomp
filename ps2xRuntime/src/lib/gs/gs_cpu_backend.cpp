@@ -1620,6 +1620,7 @@ GSCpuBackend::GSCpuBackend()
 void GSCpuBackend::Initialize(uint8_t *vram, uint32_t vramSize)
 {
     std::lock_guard<std::mutex> lock(m_mutex);
+    FlushPendingUploadUnlocked();
     DrainUnlocked();
     m_vram = vram;
     m_vramSize = vramSize;
@@ -1629,6 +1630,7 @@ void GSCpuBackend::Initialize(uint8_t *vram, uint32_t vramSize)
 void GSCpuBackend::Reset()
 {
     std::lock_guard<std::mutex> lock(m_mutex);
+    FlushPendingUploadUnlocked();
     DrainUnlocked();
     ResetUnlocked();
 }
@@ -1658,6 +1660,7 @@ void GSCpuBackend::Submit(const GSPrimitiveBatch &batch)
         lock.lock();
         lockWaitNs = static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - t0).count());
     }
+    FlushPendingUploadUnlocked();
     if (m_threadCount > 1u)
         gsThreadStatsTick(lockWaitNs);
     if (!m_vram || batch.vertexCount == 0u)
@@ -1691,6 +1694,7 @@ void GSCpuBackend::Sync(GSSyncReason reason)
     if (reason == GSSyncReason::Finish || reason == GSSyncReason::Presentation)
         return;
     std::lock_guard<std::mutex> lock(m_mutex);
+    FlushPendingUploadUnlocked();
     DrainUnlocked();
     // CPU backend is immediate. GPU backends may wait on fences/readbacks here.
 }
@@ -1698,6 +1702,7 @@ void GSCpuBackend::Sync(GSSyncReason reason)
 uint32_t GSCpuBackend::ReadVram(uint32_t psm, uint32_t base, uint32_t bw, uint32_t x, uint32_t y) const
 {
     std::lock_guard<std::mutex> lock(m_mutex);
+    FlushPendingUploadUnlocked();
     DrainUnlocked();
     return ReadVramUnlocked(psm, base, bw, x, y);
 }
@@ -1712,6 +1717,7 @@ uint32_t GSCpuBackend::ReadVramUnlocked(uint32_t psm, uint32_t base, uint32_t bw
 void GSCpuBackend::WriteVram(uint32_t psm, uint32_t base, uint32_t bw, uint32_t x, uint32_t y, uint32_t value)
 {
     std::lock_guard<std::mutex> lock(m_mutex);
+    FlushPendingUploadUnlocked();
     DrainUnlocked();
     WriteVramUnlocked(psm, base, bw, x, y, value);
 }
@@ -1726,6 +1732,7 @@ void GSCpuBackend::WriteVramUnlocked(uint32_t psm, uint32_t base, uint32_t bw, u
 void GSCpuBackend::SnapshotVram(std::vector<uint8_t> &out) const
 {
     std::lock_guard<std::mutex> lock(m_mutex);
+    FlushPendingUploadUnlocked();
     DrainUnlocked();
     if (!m_vram || m_vramSize == 0u)
     {
@@ -1739,6 +1746,7 @@ void GSCpuBackend::SnapshotVram(std::vector<uint8_t> &out) const
 GSTransferSnapshot GSCpuBackend::GetTransferSnapshot() const
 {
     std::lock_guard<std::mutex> lock(m_mutex);
+    FlushPendingUploadUnlocked();
     DrainUnlocked();
     GSTransferSnapshot result = m_transferState;
     result.localToHostPendingBytes = m_localToHostReadPos < m_localToHostBuffer.size()
@@ -1896,7 +1904,8 @@ void GSCpuBackend::DrawPrimitive(const GSPrimitiveBatch &batch)
 void GSCpuBackend::BeginTransfer(const GSTransferCommand &command)
 {
     std::lock_guard<std::mutex> lock(m_mutex);
-    // Host-to-local uploads wait in UploadImage for the pages they write.
+    // Host-to-local uploads wait in UploadImage for the pages they write, or
+    // join the pending upload job.
     if (command.direction != 0u)
         DrainUnlocked();
     m_transfer = command;
@@ -1913,112 +1922,122 @@ void GSCpuBackend::BeginTransfer(const GSTransferCommand &command)
         PerformLocalToHostTransfer();
 }
 
+namespace
+{
+    // Unpacks one chunk of a host-to-local transfer, calling write(x, y, value)
+    // for each pixel and advancing state. Pure on the transfer, so the
+    // producer can advance its state while a raster job does the writing.
+    template <typename Write>
+    void unpackUpload(const GSTransferCommand &transfer, GSTransferSnapshot &state,
+                      const uint8_t *data, uint32_t sizeBytes, Write &&write)
+    {
+        const uint8_t dpsm = transfer.bitbltbuf.dpsm;
+        const uint32_t rrw = transfer.trxreg.rrw;
+        const uint32_t dsax = transfer.trxpos.dsax;
+        uint32_t offset = 0u;
+
+        auto advancePixel = [&](uint32_t count)
+        {
+            const uint32_t totalPixels = state.totalPixels;
+            state.copiedPixels = std::min<uint32_t>(totalPixels, state.copiedPixels + count);
+
+            if (state.copiedPixels >= totalPixels)
+            {
+                state.direction = 3u;
+                state.totalPixels = 0u;
+                return;
+            }
+
+            state.x = dsax + (state.copiedPixels % rrw);
+            state.y = transfer.trxpos.dsay + (state.copiedPixels / rrw);
+        };
+
+        while (offset < sizeBytes && state.direction == 0u)
+        {
+            switch (dpsm)
+            {
+            case GS_PSM_CT32:
+            case GS_PSM_Z32:
+            {
+                if (sizeBytes - offset < 4u)
+                    return;
+                uint32_t value = 0u;
+                std::memcpy(&value, data + offset, sizeof(value));
+                write(state.x, state.y, value);
+                offset += 4u;
+                advancePixel(1u);
+                break;
+            }
+            case GS_PSM_CT24:
+            case GS_PSM_Z24:
+            {
+                if (sizeBytes - offset < 3u)
+                    return;
+                const uint32_t value = static_cast<uint32_t>(data[offset]) |
+                                       (static_cast<uint32_t>(data[offset + 1u]) << 8u) |
+                                       (static_cast<uint32_t>(data[offset + 2u]) << 16u);
+                write(state.x, state.y, value);
+                offset += 3u;
+                advancePixel(1u);
+                break;
+            }
+            case GS_PSM_CT16:
+            case GS_PSM_CT16S:
+            case GS_PSM_Z16:
+            case GS_PSM_Z16S:
+            {
+                if (sizeBytes - offset < 2u)
+                    return;
+                uint16_t value = 0u;
+                std::memcpy(&value, data + offset, sizeof(value));
+                write(state.x, state.y, value);
+                offset += 2u;
+                advancePixel(1u);
+                break;
+            }
+            case GS_PSM_T8:
+            case GS_PSM_T8H:
+                write(state.x, state.y, data[offset++]);
+                advancePixel(1u);
+                break;
+            case GS_PSM_T4:
+            case GS_PSM_T4HL:
+            case GS_PSM_T4HH:
+            {
+                const uint8_t packed = data[offset++];
+                const uint32_t firstPixel = state.copiedPixels;
+                write(dsax + (firstPixel % rrw), transfer.trxpos.dsay + (firstPixel / rrw), packed & 0x0Fu);
+                if (firstPixel + 1u < state.totalPixels)
+                {
+                    const uint32_t secondPixel = firstPixel + 1u;
+                    write(dsax + (secondPixel % rrw), transfer.trxpos.dsay + (secondPixel / rrw),
+                          (packed >> 4u) & 0x0Fu);
+                }
+                advancePixel(std::min<uint32_t>(2u, state.totalPixels - firstPixel));
+                break;
+            }
+            default:
+                return;
+            }
+        }
+    }
+}
+
 void GSCpuBackend::UploadImage(const uint8_t *data, uint32_t sizeBytes)
 {
     std::lock_guard<std::mutex> lock(m_mutex);
-    WaitForTransferPagesUnlocked();
     if (!data || sizeBytes == 0u || !m_vram || m_transferState.direction != 0u)
         return;
     if (m_transfer.trxreg.rrw == 0u || m_transfer.trxreg.rrh == 0u || m_transferState.totalPixels == 0u)
+        return;
+    if (m_threads && QueueUploadIfBusy(data, sizeBytes))
         return;
 
     const uint32_t dbp = m_transfer.bitbltbuf.dbp;
     const uint32_t dbw = std::max<uint32_t>(m_transfer.bitbltbuf.dbw, 1u);
     const uint8_t dpsm = m_transfer.bitbltbuf.dpsm;
-    const uint32_t rrw = m_transfer.trxreg.rrw;
-    const uint32_t dsax = m_transfer.trxpos.dsax;
-    uint32_t offset = 0u;
-
-    auto advancePixel = [&](uint32_t count)
-    {
-        const uint32_t totalPixels = m_transferState.totalPixels;
-        m_transferState.copiedPixels =
-            std::min<uint32_t>(totalPixels, m_transferState.copiedPixels + count);
-
-        if (m_transferState.copiedPixels >= totalPixels)
-        {
-            m_transferState.direction = 3u;
-            m_transferState.totalPixels = 0u;
-            return;
-        }
-
-        m_transferState.x = dsax + (m_transferState.copiedPixels % rrw);
-        m_transferState.y = m_transfer.trxpos.dsay + (m_transferState.copiedPixels / rrw);
-    };
-
-    while (offset < sizeBytes && m_transferState.direction == 0u)
-    {
-        switch (dpsm)
-        {
-        case GS_PSM_CT32:
-        case GS_PSM_Z32:
-        {
-            if (sizeBytes - offset < 4u)
-                return;
-            uint32_t value = 0u;
-            std::memcpy(&value, data + offset, sizeof(value));
-            WriteVramUnlocked(dpsm, dbp, dbw, m_transferState.x, m_transferState.y, value);
-            offset += 4u;
-            advancePixel(1u);
-            break;
-        }
-        case GS_PSM_CT24:
-        case GS_PSM_Z24:
-        {
-            if (sizeBytes - offset < 3u)
-                return;
-            const uint32_t value = static_cast<uint32_t>(data[offset]) |
-                                   (static_cast<uint32_t>(data[offset + 1u]) << 8u) |
-                                   (static_cast<uint32_t>(data[offset + 2u]) << 16u);
-            WriteVramUnlocked(dpsm, dbp, dbw, m_transferState.x, m_transferState.y, value);
-            offset += 3u;
-            advancePixel(1u);
-            break;
-        }
-        case GS_PSM_CT16:
-        case GS_PSM_CT16S:
-        case GS_PSM_Z16:
-        case GS_PSM_Z16S:
-        {
-            if (sizeBytes - offset < 2u)
-                return;
-            uint16_t value = 0u;
-            std::memcpy(&value, data + offset, sizeof(value));
-            WriteVramUnlocked(dpsm, dbp, dbw, m_transferState.x, m_transferState.y, value);
-            offset += 2u;
-            advancePixel(1u);
-            break;
-        }
-        case GS_PSM_T8:
-        case GS_PSM_T8H:
-            WriteVramUnlocked(dpsm, dbp, dbw, m_transferState.x, m_transferState.y, data[offset++]);
-            advancePixel(1u);
-            break;
-        case GS_PSM_T4:
-        case GS_PSM_T4HL:
-        case GS_PSM_T4HH:
-        {
-            const uint8_t packed = data[offset++];
-            const uint32_t firstPixel = m_transferState.copiedPixels;
-            WriteVramUnlocked(dpsm, dbp, dbw,
-                              dsax + (firstPixel % rrw),
-                              m_transfer.trxpos.dsay + (firstPixel / rrw),
-                              packed & 0x0Fu);
-            if (firstPixel + 1u < m_transferState.totalPixels)
-            {
-                const uint32_t secondPixel = firstPixel + 1u;
-                WriteVramUnlocked(dpsm, dbp, dbw,
-                                  dsax + (secondPixel % rrw),
-                                  m_transfer.trxpos.dsay + (secondPixel / rrw),
-                                  (packed >> 4u) & 0x0Fu);
-            }
-            advancePixel(std::min<uint32_t>(2u, m_transferState.totalPixels - firstPixel));
-            break;
-        }
-        default:
-            return;
-        }
-    }
+    unpackUpload(m_transfer, m_transferState, data, sizeBytes, [&](uint32_t x, uint32_t y, uint32_t value)
+                 { WriteVramUnlocked(dpsm, dbp, dbw, x, y, value); });
 }
 
 void GSCpuBackend::PerformLocalToLocalTransfer()
@@ -2134,6 +2153,7 @@ void GSCpuBackend::PerformLocalToHostTransfer()
 uint32_t GSCpuBackend::ConsumeLocalToHostBytes(uint8_t *dst, uint32_t maxBytes)
 {
     std::lock_guard<std::mutex> lock(m_mutex);
+    FlushPendingUploadUnlocked();
     DrainUnlocked();
     if (!dst || maxBytes == 0u || m_localToHostReadPos >= m_localToHostBuffer.size())
         return 0u;
@@ -2147,6 +2167,7 @@ uint32_t GSCpuBackend::ConsumeLocalToHostBytes(uint8_t *dst, uint32_t maxBytes)
 bool GSCpuBackend::ClearFramebuffer(const GSContext &context, uint32_t rgba)
 {
     std::lock_guard<std::mutex> lock(m_mutex);
+    FlushPendingUploadUnlocked();
     DrainUnlocked();
     if (!m_vram || context.frame.fbw == 0u)
         return false;
@@ -2442,7 +2463,7 @@ namespace
     struct ThreadStats
     {
         std::atomic<uint64_t> busyNs[4]{}, waitNs{0}, waits{0}, chunked{0}, selfAlone{0}, nonQueueable{0}, queued{0}, drains{0};
-        std::atomic<uint64_t> lockWaitNs{0}, presentWaits{0}, presentWaitNs{0}, sourceWaits{0};
+        std::atomic<uint64_t> lockWaitNs{0}, presentWaits{0}, presentWaitNs{0}, sourceWaits{0}, uploadsQueued{0};
         const bool enabled = std::getenv("DQ8_GS_THREAD_STATS") != nullptr;
         std::chrono::steady_clock::time_point since = std::chrono::steady_clock::now();
 
@@ -2456,24 +2477,24 @@ namespace
             if (now - since < std::chrono::seconds(10))
                 return;
             std::fprintf(stderr, "[gs:threads] last %.1f s: game waited %.0f ms for raster (%llu waits, %llu drains), %.0f ms for the GS lock;"
-                                 " CLUT waits %llu; presentation waited %.0f ms (%llu); busy ms %.0f %.0f %.0f; queued %llu, chunked %llu, alone %llu, not queued %llu\n",
+                                 " CLUT waits %llu; uploads queued %llu; presentation waited %.0f ms (%llu); busy ms %.0f %.0f %.0f; queued %llu, chunked %llu, alone %llu, not queued %llu\n",
                          std::chrono::duration<double>(now - since).count(), waitNs / 1e6, (unsigned long long)waits,
-                         (unsigned long long)drains, lockWaitNs / 1e6, (unsigned long long)sourceWaits, presentWaitNs / 1e6, (unsigned long long)presentWaits,
+                         (unsigned long long)drains, lockWaitNs / 1e6, (unsigned long long)sourceWaits, (unsigned long long)uploadsQueued, presentWaitNs / 1e6, (unsigned long long)presentWaits,
                          busyNs[0] / 1e6, busyNs[1] / 1e6, busyNs[2] / 1e6, (unsigned long long)queued,
                          (unsigned long long)chunked, (unsigned long long)selfAlone, (unsigned long long)nonQueueable);
             since = now;
             for (auto &b : busyNs)
                 b = 0u;
             waitNs = waits = chunked = selfAlone = nonQueueable = queued = drains = 0u;
-            lockWaitNs = presentWaits = presentWaitNs = sourceWaits = 0u;
+            lockWaitNs = presentWaits = presentWaitNs = sourceWaits = uploadsQueued = 0u;
         }
 
         ~ThreadStats()
         {
             if (!enabled)
                 return;
-            std::fprintf(stderr, "[gs:threads] queued=%llu nonqueueable=%llu chunked=%llu selfalone=%llu waits=%llu drains=%llu\n",
-                         (unsigned long long)queued, (unsigned long long)nonQueueable, (unsigned long long)chunked,
+            std::fprintf(stderr, "[gs:threads] queued=%llu uploads=%llu nonqueueable=%llu chunked=%llu selfalone=%llu waits=%llu drains=%llu\n",
+                         (unsigned long long)queued, (unsigned long long)uploadsQueued, (unsigned long long)nonQueueable, (unsigned long long)chunked,
                          (unsigned long long)selfAlone, (unsigned long long)waits, (unsigned long long)drains);
             std::fprintf(stderr, "[gs:threads] busy ms %.0f %.0f %.0f %.0f, producer waited ms %.0f\n",
                          busyNs[0] / 1e6, busyNs[1] / 1e6, busyNs[2] / 1e6, busyNs[3] / 1e6, waitNs / 1e6);
@@ -2542,6 +2563,13 @@ struct GSCpuBackend::RasterThreads
         int yMin = INT_MIN, yMax = INT_MAX;
         // Starts only once every thread has finished jobs [0, after).
         uint64_t after = 0u;
+        // A host-to-local transfer chunk instead of a primitive (see
+        // QueueUploadIfBusy): each thread writes the rows it owns.
+        bool upload = false;
+        std::vector<uint8_t> uploadData;
+        std::vector<GSUploadSegment> uploadSegments;
+        const WriteVramFunc *writeVram = nullptr;
+        uint8_t *vram = nullptr;
     };
 
     explicit RasterThreads(unsigned count) : ring(kRingSize), done(count, 0u)
@@ -2597,9 +2625,29 @@ struct GSCpuBackend::RasterThreads
                         doneCv.wait(lock, [&] { return slowestLocked() >= job.after; });
                     }
                 }
-                drawQueued(job.batch, job.pipe, job.sampler, band, bands, job.yMin, job.yMax);
+                if (job.upload)
+                    runUpload(job, band, bands);
+                else
+                    drawQueued(job.batch, job.pipe, job.sampler, band, bands, job.yMin, job.yMax);
             }
             s_threadStats.busyNs[band & 3] += elapsedNs(t0);
+        }
+    }
+
+    static void runUpload(const Job &job, int band, int bands)
+    {
+        for (const GSUploadSegment &segment : job.uploadSegments)
+        {
+            GSTransferSnapshot state = segment.start;
+            const uint32_t dbp = segment.transfer.bitbltbuf.dbp;
+            const uint32_t dbw = std::max<uint32_t>(segment.transfer.bitbltbuf.dbw, 1u);
+            const WriteVramFunc write = job.writeVram[segment.transfer.bitbltbuf.dpsm & 0x3Fu];
+            unpackUpload(segment.transfer, state, job.uploadData.data() + segment.offset, static_cast<uint32_t>(segment.size),
+                         [&](uint32_t x, uint32_t y, uint32_t value)
+                         {
+                             if (ownsRow(static_cast<int>(y), band, bands))
+                                 write(job.vram, dbp, dbw, x, y, value);
+                         });
         }
     }
 
@@ -2676,7 +2724,16 @@ struct GSCpuBackend::RasterThreads
             doneCv.wait(lock, [&] { return head - slowestLocked() < kRingSize; });
             s_threadStats.waitNs += elapsedNs(t0);
         }
-        return ring[head % kRingSize];
+        Job &job = ring[head % kRingSize];
+        if (job.upload)
+        {
+            // Every thread is past this slot: free its pixels, uploads can
+            // be megabytes and the ring would otherwise keep 512 of them.
+            job.upload = false;
+            std::vector<uint8_t>().swap(job.uploadData);
+            std::vector<GSUploadSegment>().swap(job.uploadSegments);
+        }
+        return job;
     }
 
     void publish(const PageSet &reads, const PageSet &writes)
@@ -2712,6 +2769,7 @@ GSCpuBackend::~GSCpuBackend() = default;
 
 void GSCpuBackend::DrainUnlocked() const
 {
+    FlushPendingUploadUnlocked();
     if (m_threads)
         m_threads->drain();
 }
@@ -2819,19 +2877,79 @@ bool GSCpuBackend::EnqueueSpriteChunks(const GSPrimitiveBatch &batch)
     return true;
 }
 
-void GSCpuBackend::WaitForTransferPagesUnlocked()
+// An upload into pages queued jobs still read or write: rather than waiting
+// for them (DQ8 rewrites a 16x16 texture each frame that the previous frame
+// is still sampling, which held the game a whole frame), queue it behind
+// them. Every upload that follows, busy or not, joins the same job so that
+// uploads stay in order; the job is published as soon as anything else
+// reaches the backend (a draw, another kind of transfer, a readback). DQ8
+// sends its CLUT atlas as ~300 16x16 uploads in a row, which become one job.
+bool GSCpuBackend::QueueUploadIfBusy(const uint8_t *data, uint32_t sizeBytes)
 {
-    if (!m_threads)
+    const bool continuing = m_pendingUpload.active && !m_pendingUpload.segments.empty() &&
+                            m_transferState.copiedPixels != 0u;
+    if (!continuing)
+    {
+        const PageSet pages = transferPages(m_transfer.bitbltbuf.dbp, m_transfer.bitbltbuf.dbw, m_transfer.bitbltbuf.dpsm,
+                                            m_transfer.trxpos.dsax, m_transfer.trxpos.dsay,
+                                            m_transfer.trxreg.rrw, m_transfer.trxreg.rrh);
+        const uint64_t users = m_threads->usersOf(pages);
+        if (!m_pendingUpload.active)
+        {
+            if (users <= m_threads->completed())
+                return false;
+            m_pendingUpload.active = true;
+            m_pendingUpload.data.clear();
+            m_pendingUpload.segments.clear();
+            m_pendingUpload.after = 0u;
+        }
+        m_pendingUpload.after = std::max(m_pendingUpload.after, users);
+        GSUploadSegment segment;
+        segment.transfer = m_transfer;
+        segment.start = m_transferState;
+        segment.offset = m_pendingUpload.data.size();
+        m_pendingUpload.segments.push_back(segment);
+    }
+    m_pendingUpload.data.insert(m_pendingUpload.data.end(), data, data + sizeBytes);
+    m_pendingUpload.segments.back().size += sizeBytes;
+    unpackUpload(m_transfer, m_transferState, data, sizeBytes, [](uint32_t, uint32_t, uint32_t) {});
+    return true;
+}
+
+void GSCpuBackend::FlushPendingUploadUnlocked() const
+{
+    if (!m_pendingUpload.active)
         return;
-    const PageSet pages = transferPages(m_transfer.bitbltbuf.dbp, m_transfer.bitbltbuf.dbw, m_transfer.bitbltbuf.dpsm,
-                                        m_transfer.trxpos.dsax, m_transfer.trxpos.dsay,
-                                        m_transfer.trxreg.rrw, m_transfer.trxreg.rrh);
-    m_threads->waitFor(m_threads->usersOf(pages));
+    m_pendingUpload.active = false;
+    PageSet pages;
+    for (const GSUploadSegment &segment : m_pendingUpload.segments)
+    {
+        const GSTransferCommand &transfer = segment.transfer;
+        pages |= transferPages(transfer.bitbltbuf.dbp, transfer.bitbltbuf.dbw, transfer.bitbltbuf.dpsm,
+                               transfer.trxpos.dsax, transfer.trxpos.dsay,
+                               transfer.trxreg.rrw, transfer.trxreg.rrh);
+    }
+    ++s_threadStats.uploadsQueued;
+    RasterThreads::Job &job = m_threads->reserve();
+    job.upload = true;
+    job.uploadData.swap(m_pendingUpload.data);
+    job.uploadSegments.swap(m_pendingUpload.segments);
+    m_pendingUpload.data.clear();
+    m_pendingUpload.segments.clear();
+    job.writeVram = m_writeVramFuncs.data();
+    job.vram = m_vram;
+    job.yMin = INT_MIN;
+    job.yMax = INT_MAX;
+    job.after = m_pendingUpload.after;
+    // Read and written: later draws into these pages, in whatever format,
+    // wait for every thread to finish it.
+    m_threads->publish(pages, pages);
 }
 
 void GSCpuBackend::SnapshotForPresentation(const GSPresentationRequest &request, std::vector<uint8_t> &out) const
 {
     std::lock_guard<std::mutex> lock(m_mutex);
+    FlushPendingUploadUnlocked();
     if (!m_vram || m_vramSize == 0u)
     {
         out.clear();

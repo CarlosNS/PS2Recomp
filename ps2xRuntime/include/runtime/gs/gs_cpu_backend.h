@@ -8,6 +8,17 @@
 #include <mutex>
 #include <vector>
 
+// One host-to-local transfer whose pixels a raster job writes later: the
+// command, the transfer position its bytes start at, and where they are in
+// the job's data.
+struct GSUploadSegment
+{
+    GSTransferCommand transfer{};
+    GSTransferSnapshot start{};
+    size_t offset = 0;
+    size_t size = 0;
+};
+
 class GSCpuBackend final : public GSRasterBackend
 {
 public:
@@ -39,7 +50,8 @@ private:
     void DrainUnlocked() const;
     void EnqueuePrimitive(const GSPrimitiveBatch &batch);
     bool EnqueueSpriteChunks(const GSPrimitiveBatch &batch);
-    void WaitForTransferPagesUnlocked();
+    bool QueueUploadIfBusy(const uint8_t *data, uint32_t sizeBytes);
+    void FlushPendingUploadUnlocked() const;
     void SnapshotForPresentation(const GSPresentationRequest &request, std::vector<uint8_t> &out) const;
     uint32_t ReadVramUnlocked(uint32_t psm, uint32_t base, uint32_t bw, uint32_t x, uint32_t y) const;
     void WriteVramUnlocked(uint32_t psm, uint32_t base, uint32_t bw, uint32_t x, uint32_t y, uint32_t value);
@@ -75,6 +87,15 @@ private:
 
     GSTransferCommand m_transfer{};
     GSTransferSnapshot m_transferState{};
+    // A host-to-local transfer gathered for one raster job (QueueUploadIfBusy).
+    struct PendingUpload
+    {
+        bool active = false;
+        std::vector<uint8_t> data;
+        std::vector<GSUploadSegment> segments;
+        uint64_t after = 0;
+    };
+    mutable PendingUpload m_pendingUpload;
     std::vector<uint8_t> m_localToHostBuffer;
     size_t m_localToHostReadPos = 0;
 };

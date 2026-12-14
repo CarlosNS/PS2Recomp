@@ -22,6 +22,7 @@
 #include <array>
 #include <cctype>
 #include <cmath>
+#include <cstdlib>
 #include <cstring>
 #include <limits>
 #include <chrono>
@@ -733,6 +734,31 @@ static void applyDefaultWindowScale()
                       static_cast<int>(origin.y) + (monitorHeight - height) / 2);
 }
 
+// Handhelds have one screen and no window manager: PS2X_FULLSCREEN=1 fills
+// the display, and the presenter keeps the game's aspect inside it.
+static bool envFlagEnabled(const char *name)
+{
+    const char *value = std::getenv(name);
+    return value && *value && std::strcmp(value, "0") != 0;
+}
+
+static void applyFullscreenWindow()
+{
+    const int monitor = GetCurrentMonitor();
+    const int monitorWidth = GetMonitorWidth(monitor);
+    const int monitorHeight = GetMonitorHeight(monitor);
+    if (monitorWidth > 0 && monitorHeight > 0)
+    {
+        const Vector2 origin = GetMonitorPosition(monitor);
+        SetWindowSize(monitorWidth, monitorHeight);
+        SetWindowPosition(static_cast<int>(origin.x), static_cast<int>(origin.y));
+    }
+    if (!IsWindowFullscreen())
+    {
+        ToggleFullscreen();
+    }
+}
+
 bool PS2Runtime::initialize(const char *title)
 {
     try
@@ -768,7 +794,14 @@ bool PS2Runtime::initialize(const char *title)
             InitWindow(HOST_WINDOW_WIDTH, HOST_WINDOW_HEIGHT, title);
             // Escape is bound to Circle; without this raylib also closes on it.
             SetExitKey(KEY_NULL);
-            applyDefaultWindowScale();
+            if (envFlagEnabled("PS2X_FULLSCREEN"))
+            {
+                applyFullscreenWindow();
+            }
+            else
+            {
+                applyDefaultWindowScale();
+            }
 #endif
             SetTargetFPS(60);
         }

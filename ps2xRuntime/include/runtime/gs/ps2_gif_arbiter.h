@@ -5,6 +5,8 @@
 #include <functional>
 #include <vector>
 
+#include "runtime/gs/gif_segment.h"
+
 enum class GifPathId : uint8_t
 {
     Path1 = 1,
@@ -18,17 +20,22 @@ struct GifArbiterPacket
     bool path2DirectHl = false;
     bool path3Image = false;
     std::vector<uint8_t> data;
+    // Borrowed pieces of guest memory, used instead of data; they must stay
+    // unchanged until drain().
+    std::vector<GifSegment> segments;
 };
 
 class GifArbiter
 {
 public:
     using ProcessPacketFn = std::function<void(const uint8_t *, uint32_t)>;
+    using ProcessSegmentsFn = std::function<void(const GifSegment *, size_t)>;
 
     GifArbiter() = default;
     explicit GifArbiter(ProcessPacketFn processFn);
 
     void setProcessPacketFn(ProcessPacketFn fn) { m_processFn = std::move(fn); }
+    void setProcessSegmentsFn(ProcessSegmentsFn fn) { m_processSegmentsFn = std::move(fn); }
 
     void submit(GifPathId pathId, const uint8_t *data, uint32_t sizeBytes, bool path2DirectHl = false);
     // Takes the bytes without copying them (a DMA chain gathered into a
@@ -40,11 +47,19 @@ public:
     // fresh allocation (and page faults, for large ones) each time.
     std::vector<uint8_t> acquireBuffer();
 
+    // A packet left in guest memory as pieces (a DMA chain): no copy. The
+    // pieces must not change before drain(), which the DMA path guarantees by
+    // draining before it returns to the game.
+    void submitSegments(GifPathId pathId, std::vector<GifSegment> &&segments);
+    std::vector<GifSegment> acquireSegmentList();
+
     void drain();
     bool empty() const { return m_queue.empty(); }
 
 private:
     ProcessPacketFn m_processFn;
+    ProcessSegmentsFn m_processSegmentsFn;
+    std::vector<std::vector<GifSegment>> m_spareSegmentLists;
     std::vector<GifArbiterPacket> m_queue;
     std::vector<std::vector<uint8_t>> m_spare;
 

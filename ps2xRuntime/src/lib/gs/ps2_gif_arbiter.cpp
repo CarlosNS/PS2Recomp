@@ -50,6 +50,44 @@ void GifArbiter::submit(GifPathId pathId, std::vector<uint8_t> &&data, bool path
     m_queue.push_back(std::move(pkt));
 }
 
+void GifArbiter::submitSegments(GifPathId pathId, std::vector<GifSegment> &&segments)
+{
+    uint64_t total = 0u;
+    for (const GifSegment &segment : segments)
+        total += segment.size;
+    if (total < 16u || !m_processFn || segments.empty() || segments.front().size < 16u)
+    {
+        // Too small to hold a tag, or a first piece that would need a tag
+        // split over two pieces: go through a gathered copy.
+        if (total >= 16u && m_processFn)
+        {
+            std::vector<uint8_t> data = acquireBuffer();
+            for (const GifSegment &segment : segments)
+                data.insert(data.end(), segment.data, segment.data + segment.size);
+            submit(pathId, std::move(data));
+        }
+        segments.clear();
+        m_spareSegmentLists.push_back(std::move(segments));
+        return;
+    }
+
+    GifArbiterPacket pkt;
+    pkt.pathId = pathId;
+    pkt.path3Image = (pathId == GifPathId::Path3) && isImagePacket(segments.front().data, segments.front().size);
+    pkt.segments = std::move(segments);
+    m_queue.push_back(std::move(pkt));
+}
+
+std::vector<GifSegment> GifArbiter::acquireSegmentList()
+{
+    if (m_spareSegmentLists.empty())
+        return {};
+    std::vector<GifSegment> list = std::move(m_spareSegmentLists.back());
+    m_spareSegmentLists.pop_back();
+    list.clear();
+    return list;
+}
+
 std::vector<uint8_t> GifArbiter::acquireBuffer()
 {
     if (m_spare.empty())
@@ -82,7 +120,21 @@ void GifArbiter::drain()
     for (size_t i = 0; i < m_queue.size(); ++i)
     {
         auto &pkt = m_queue[i];
-        if (!pkt.data.empty())
+        if (!pkt.segments.empty())
+        {
+            if (m_processSegmentsFn)
+            {
+                m_processSegmentsFn(pkt.segments.data(), pkt.segments.size());
+            }
+            else
+            {
+                std::vector<uint8_t> gathered;
+                for (const GifSegment &segment : pkt.segments)
+                    gathered.insert(gathered.end(), segment.data, segment.data + segment.size);
+                m_processFn(gathered.data(), static_cast<uint32_t>(gathered.size()));
+            }
+        }
+        else if (!pkt.data.empty())
         {
             m_processFn(pkt.data.data(), static_cast<uint32_t>(pkt.data.size()));
         }
@@ -92,9 +144,9 @@ void GifArbiter::drain()
     constexpr size_t kMaxSpare = 8;
     for (GifArbiterPacket &pkt : m_queue)
     {
-        if (m_spare.size() >= kMaxSpare)
-            break;
-        if (pkt.data.capacity() != 0)
+        if (pkt.segments.capacity() != 0 && m_spareSegmentLists.size() < kMaxSpare)
+            m_spareSegmentLists.push_back(std::move(pkt.segments));
+        if (pkt.data.capacity() != 0 && m_spare.size() < kMaxSpare)
             m_spare.push_back(std::move(pkt.data));
     }
     m_queue.clear();

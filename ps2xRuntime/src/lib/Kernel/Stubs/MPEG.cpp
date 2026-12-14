@@ -74,6 +74,30 @@ namespace ps2_stubs
             std::vector<uint8_t> rgba;
         };
 
+        // Decoded frames are ~1 MB each and one is served per movie frame:
+        // reusing their buffers saves an mmap, its page faults and munmap.
+        std::mutex g_spareRgbaMutex;
+        std::vector<std::vector<uint8_t>> g_spareRgba;
+
+        std::vector<uint8_t> takeSpareRgbaBuffer()
+        {
+            std::lock_guard<std::mutex> lock(g_spareRgbaMutex);
+            if (g_spareRgba.empty())
+                return {};
+            std::vector<uint8_t> buffer = std::move(g_spareRgba.back());
+            g_spareRgba.pop_back();
+            return buffer;
+        }
+
+        void recycleRgbaBuffer(std::vector<uint8_t> &&buffer)
+        {
+            if (buffer.capacity() == 0)
+                return;
+            std::lock_guard<std::mutex> lock(g_spareRgbaMutex);
+            if (g_spareRgba.size() < 2)
+                g_spareRgba.push_back(std::move(buffer));
+        }
+
 #if PS2X_HAS_FFMPEG
         std::string ffmpegErrorString(int err)
         {
@@ -452,6 +476,7 @@ namespace ps2_stubs
                 decoded.pts90k = m_frame->best_effort_timestamp != AV_NOPTS_VALUE
                                      ? m_frame->best_effort_timestamp
                                      : -1;
+                decoded.rgba = takeSpareRgbaBuffer();
                 decoded.rgba.resize(static_cast<size_t>(width) * static_cast<size_t>(height) * 4u);
 
                 uint8_t *dstData[4] = {decoded.rgba.data(), nullptr, nullptr, nullptr};
@@ -1931,38 +1956,44 @@ namespace ps2_stubs
             const uint32_t outHeight = align16(height);
             const uint32_t macroblockColumns = outWidth / 16u;
 
-            for (uint32_t mbx = 0u; mbx < macroblockColumns; ++mbx)
+            // The guest wants 16-pixel-wide column strips. Walk the frame in
+            // bands of 16 rows so the source is read sequentially: column by
+            // column it jumped a whole row each read, missing cache and TLB
+            // (8% of the game thread on the A53 even once vectorised).
+            for (uint32_t y0 = 0u; y0 < outHeight; y0 += 16u)
             {
-                const size_t stripOffset =
-                    static_cast<size_t>(mbx) * static_cast<size_t>(outHeight) * 16u * 4u;
-                for (uint32_t y = 0u; y < outHeight; ++y)
+                for (uint32_t mbx = 0u; mbx < macroblockColumns; ++mbx)
                 {
-                    uint8_t *dst = getMemPtr(
-                        rdram,
-                        destAddr + static_cast<uint32_t>(stripOffset + static_cast<size_t>(y) * 16u * 4u));
-                    if (!dst)
-                    {
-                        continue;
-                    }
-
-                    // RGB from the frame, alpha 0x80; black outside it.
-                    // Whole words so the loop vectorises (it ran byte by
-                    // byte at ~12% of the game thread during movies).
+                    const size_t stripOffset =
+                        static_cast<size_t>(mbx) * static_cast<size_t>(outHeight) * 16u * 4u;
                     const uint32_t firstX = mbx * 16u;
-                    const uint32_t count = (y < height && firstX < width) ? std::min(16u, width - firstX) : 0u;
-                    const uint8_t *src = count ? frame.rgba.data() +
-                                                     (static_cast<size_t>(y) * width + firstX) * 4u
-                                               : nullptr;
-                    uint32_t words[16];
-                    for (uint32_t x = 0u; x < count; ++x)
+                    const uint32_t columns = firstX < width ? std::min(16u, width - firstX) : 0u;
+                    for (uint32_t y = y0; y < y0 + 16u; ++y)
                     {
-                        uint32_t v;
-                        std::memcpy(&v, src + x * 4u, 4u);
-                        words[x] = (v & 0x00FFFFFFu) | 0x80000000u;
+                        uint8_t *dst = getMemPtr(
+                            rdram,
+                            destAddr + static_cast<uint32_t>(stripOffset + static_cast<size_t>(y) * 16u * 4u));
+                        if (!dst)
+                        {
+                            continue;
+                        }
+
+                        // RGB from the frame, alpha 0x80; black outside it.
+                        const uint32_t count = y < height ? columns : 0u;
+                        const uint8_t *src = count ? frame.rgba.data() +
+                                                         (static_cast<size_t>(y) * width + firstX) * 4u
+                                                   : nullptr;
+                        uint32_t words[16];
+                        for (uint32_t x = 0u; x < count; ++x)
+                        {
+                            uint32_t v;
+                            std::memcpy(&v, src + x * 4u, 4u);
+                            words[x] = (v & 0x00FFFFFFu) | 0x80000000u;
+                        }
+                        for (uint32_t x = count; x < 16u; ++x)
+                            words[x] = 0x80000000u;
+                        std::memcpy(dst, words, sizeof(words));
                     }
-                    for (uint32_t x = count; x < 16u; ++x)
-                        words[x] = 0x80000000u;
-                    std::memcpy(dst, words, sizeof(words));
                 }
             }
         }
@@ -2710,6 +2741,7 @@ namespace ps2_stubs
         if (haveFrame)
         {
             writeDecodedFrameToGuest(rdram, imageAddr, frame);
+            recycleRgbaBuffer(std::move(frame.rgba));
         }
         else if (frameCount == 0u)
         {

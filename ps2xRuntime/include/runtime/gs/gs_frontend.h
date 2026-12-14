@@ -9,6 +9,7 @@
 #include <vector>
 
 #include "runtime/gs/gs_backend.h"
+#include "runtime/gs/gif_segment.h"
 
 struct GSDebugSnapshot
 {
@@ -107,6 +108,11 @@ public:
     void setRasterBackend(std::unique_ptr<GSRasterBackend> backend);
 
     void processGIFPacket(const uint8_t *data, uint32_t sizeBytes);
+    // The same packet split over several pieces of memory (a DMA chain):
+    // parsed in place, so image data goes to the backend without first
+    // being gathered into one buffer. Same result as processGIFPacket on
+    // the pieces concatenated.
+    void processGIFPacketSegments(const GifSegment *segments, size_t count);
     bool processNativePackedGIFPacket(const uint8_t *data, uint32_t sizeBytes);
     void uploadImageNative(uint64_t bitbltbuf,
                            uint64_t trxpos,

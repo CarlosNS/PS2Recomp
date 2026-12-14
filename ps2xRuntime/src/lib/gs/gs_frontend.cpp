@@ -937,6 +937,218 @@ void GS::processGIFPacket(const uint8_t *data, uint32_t sizeBytes)
     }
 }
 
+namespace
+{
+    // Reads a segmented GIF packet front to back. Segments hold whole
+    // quadwords, so neither a tag nor a register ever straddles two.
+    class GifSegmentCursor
+    {
+    public:
+        GifSegmentCursor(const GifSegment *segments, size_t count)
+            : m_segments(segments), m_count(count)
+        {
+            skipEmpty();
+        }
+
+        uint64_t remaining() const { return m_remaining; }
+
+        void setRemaining(uint64_t total) { m_remaining = total; }
+
+        bool read64(uint64_t &value)
+        {
+            if (m_remaining < 8u || m_index >= m_count)
+                return false;
+            value = loadLE64(m_segments[m_index].data + m_offset);
+            advance(8u);
+            return true;
+        }
+
+        void skip(uint64_t bytes)
+        {
+            while (bytes != 0u && m_index < m_count)
+            {
+                const uint32_t step = static_cast<uint32_t>(
+                    std::min<uint64_t>(bytes, m_segments[m_index].size - m_offset));
+                advance(step);
+                bytes -= step;
+            }
+        }
+
+        // Hands the next bytes to fn piece by piece, without copying.
+        template <typename Fn>
+        void forEachPiece(uint64_t bytes, Fn &&fn)
+        {
+            while (bytes != 0u && m_index < m_count)
+            {
+                const uint32_t step = static_cast<uint32_t>(
+                    std::min<uint64_t>(bytes, m_segments[m_index].size - m_offset));
+                fn(m_segments[m_index].data + m_offset, step);
+                advance(step);
+                bytes -= step;
+            }
+        }
+
+    private:
+        void advance(uint32_t bytes)
+        {
+            m_offset += bytes;
+            m_remaining -= std::min<uint64_t>(m_remaining, bytes);
+            skipEmpty();
+        }
+
+        void skipEmpty()
+        {
+            while (m_index < m_count && m_offset >= m_segments[m_index].size)
+            {
+                ++m_index;
+                m_offset = 0u;
+            }
+        }
+
+        const GifSegment *m_segments;
+        size_t m_count;
+        size_t m_index = 0u;
+        uint32_t m_offset = 0u;
+        uint64_t m_remaining = 0u;
+    };
+}
+
+void GS::processGIFPacketSegments(const GifSegment *segments, size_t count)
+{
+    if (count == 1u)
+    {
+        processGIFPacket(segments[0].data, segments[0].size);
+        return;
+    }
+
+    uint64_t total = 0u;
+    for (size_t i = 0; i < count; ++i)
+        total += segments[i].size;
+    if (total > 0xFFFFFFFFull)
+        total = 0xFFFFFFFFull;
+    const uint32_t sizeBytes = static_cast<uint32_t>(total);
+
+    std::lock_guard<std::recursive_mutex> lock(m_stateMutex);
+    if (!segments || sizeBytes < 16 || !m_backend)
+        return;
+
+    // The packet that tryProcessNativeImageUploadPacket takes as one native
+    // upload: an A+D setup tag with the four transfer registers, then one
+    // IMAGE tag whose data fills the rest of the packet.
+    {
+        constexpr uint32_t kHeadBytes = 16u + 4u * 16u + 16u;
+        if (sizeBytes >= kHeadBytes + 16u)
+        {
+            uint64_t head[kHeadBytes / 8u];
+            GifSegmentCursor peek(segments, count);
+            peek.setRemaining(total);
+            for (uint64_t &word : head)
+                peek.read64(word);
+            uint8_t headBytes[kHeadBytes];
+            std::memcpy(headBytes, head, kHeadBytes);
+            const uint64_t imageNloop = loadLE64(headBytes + 80u) & 0x7FFFull;
+            if (static_cast<uint64_t>(kHeadBytes) + imageNloop * 16ull == total)
+            {
+                // The same checks as the contiguous path.
+                const uint64_t setupTagLo = loadLE64(headBytes);
+                const uint64_t setupTagHi = loadLE64(headBytes + 8u);
+                uint32_t setupNreg = static_cast<uint32_t>((setupTagLo >> 60u) & 0xFu);
+                if (setupNreg == 0u)
+                    setupNreg = 16u;
+                bool native = (setupTagLo & 0x7FFFu) == 4u &&
+                              ((setupTagLo >> 58u) & 0x3u) == GIF_FMT_PACKED &&
+                              setupNreg == 1u && (setupTagHi & 0xFull) == 0x0Eull;
+                constexpr uint8_t expectedRegs[4] = {GS_REG_BITBLTBUF, GS_REG_TRXPOS, GS_REG_TRXREG, GS_REG_TRXDIR};
+                uint64_t regs[4] = {};
+                for (uint32_t i = 0; native && i < 4u; ++i)
+                {
+                    regs[i] = loadLE64(headBytes + 16u + i * 16u);
+                    native = (loadLE64(headBytes + 24u + i * 16u) & 0xFFu) == expectedRegs[i];
+                }
+                const uint32_t rrw = static_cast<uint32_t>(regs[2] & 0xFFFull);
+                const uint32_t rrh = static_cast<uint32_t>((regs[2] >> 32u) & 0xFFFull);
+                native = native && (regs[3] & 0x3ull) == 0u && rrw != 0u && rrh != 0u &&
+                         ((loadLE64(headBytes + 80u) >> 58u) & 0x3u) == GIF_FMT_IMAGE && imageNloop != 0u;
+                if (native)
+                {
+                    writeRegisterUnlocked(GS_REG_BITBLTBUF, regs[0]);
+                    writeRegisterUnlocked(GS_REG_TRXPOS, regs[1]);
+                    writeRegisterUnlocked(GS_REG_TRXREG, regs[2]);
+                    writeRegisterUnlocked(GS_REG_TRXDIR, regs[3]);
+                    peek.forEachPiece(imageNloop * 16ull, [&](const uint8_t *data, uint32_t bytes)
+                                      { processImageData(data, bytes); });
+                    ++m_nativeImageUploadCount;
+                    return;
+                }
+            }
+        }
+    }
+
+    GifSegmentCursor cursor(segments, count);
+    cursor.setRemaining(total);
+    while (cursor.remaining() >= 16u)
+    {
+        uint64_t tagLo = 0, tagHi = 0;
+        cursor.read64(tagLo);
+        cursor.read64(tagHi);
+
+        m_curQ = 1.0f;
+
+        uint32_t nloop = static_cast<uint32_t>(tagLo & 0x7FFF);
+        uint8_t flg = static_cast<uint8_t>((tagLo >> 58) & 0x3);
+        uint32_t nreg = static_cast<uint32_t>((tagLo >> 60) & 0xF);
+        if (nreg == 0)
+            nreg = 16;
+
+        recordGifTagDebugEventUnlocked(sizeBytes, nloop, flg, nreg);
+
+        bool pre = ((tagLo >> 46) & 1) != 0;
+        if (pre)
+            writeRegisterUnlocked(GS_REG_PRIM, (tagLo >> 47) & 0x7FF);
+
+        uint8_t regs[16];
+        for (uint32_t i = 0; i < nreg; ++i)
+            regs[i] = static_cast<uint8_t>((tagHi >> (i * 4)) & 0xF);
+
+        if (flg == GIF_FMT_PACKED)
+        {
+            for (uint32_t loop = 0; loop < nloop; ++loop)
+            {
+                for (uint32_t r = 0; r < nreg; ++r)
+                {
+                    if (cursor.remaining() < 16u)
+                        return;
+                    uint64_t lo = 0, hi = 0;
+                    cursor.read64(lo);
+                    cursor.read64(hi);
+                    writeRegisterPacked(regs[r], lo, hi);
+                }
+            }
+        }
+        else if (flg == GIF_FMT_REGLIST)
+        {
+            for (uint32_t loop = 0; loop < nloop; ++loop)
+            {
+                for (uint32_t r = 0; r < nreg; ++r)
+                {
+                    uint64_t value = 0;
+                    if (!cursor.read64(value))
+                        return;
+                    writeRegisterUnlocked(regs[r], value);
+                }
+            }
+            if ((nloop * nreg) & 1)
+                cursor.skip(8u);
+        }
+        else if (flg == GIF_FMT_IMAGE)
+        {
+            const uint64_t imageBytes = std::min<uint64_t>(static_cast<uint64_t>(nloop) * 16u, cursor.remaining());
+            cursor.forEachPiece(imageBytes, [&](const uint8_t *data, uint32_t bytes)
+                                { processImageData(data, bytes); });
+        }
+    }
+}
+
 bool GS::processNativePackedGIFPacket(const uint8_t *data, uint32_t sizeBytes)
 {
     std::lock_guard<std::recursive_mutex> lock(m_stateMutex);

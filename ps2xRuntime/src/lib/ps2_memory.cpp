@@ -1436,8 +1436,15 @@ bool PS2Memory::writeIORegister(uint32_t address, uint32_t value)
                     uint64_t cyclePower = 1u;
                     uint64_t cycleDistance = 0u;
                     std::vector<uint8_t> chainBuf;
-                    if (channelBase == 0x1000A000u && m_gifArbiter)
-                        chainBuf = m_gifArbiter->acquireBuffer();
+                    // A GIF chain is parsed where it lies: the arbiter is
+                    // drained before this write returns to the game, so the
+                    // memory cannot change underneath it. DQ8 sends ~1 MB a
+                    // frame this way (its full-screen image), which was
+                    // copied into chainBuf first.
+                    const bool gifSegments = channelBase == 0x1000A000u && m_gifArbiter;
+                    std::vector<GifSegment> chainSegments;
+                    if (gifSegments)
+                        chainSegments = m_gifArbiter->acquireSegmentList();
 
                     auto appendData = [&](uint32_t srcAddr, uint32_t qwCount)
                     {
@@ -1468,7 +1475,16 @@ bool PS2Memory::writeIORegister(uint32_t address, uint32_t value)
                                 chunk = maxSz2 - src;
                             if (chunk == 0)
                                 break;
-                            chainBuf.insert(chainBuf.end(), base2 + src, base2 + src + chunk);
+                            if (gifSegments)
+                            {
+                                if (!chainSegments.empty() &&
+                                    chainSegments.back().data + chainSegments.back().size == base2 + src)
+                                    chainSegments.back().size += chunk;
+                                else
+                                    chainSegments.push_back(GifSegment{base2 + src, chunk});
+                            }
+                            else
+                                chainBuf.insert(chainBuf.end(), base2 + src, base2 + src + chunk);
                             bytes -= chunk;
                             src += chunk;
                         }
@@ -1628,6 +1644,12 @@ bool PS2Memory::writeIORegister(uint32_t address, uint32_t value)
                     chcr = (chcr & 0x0000FFFFu) | (lastTagUpper << 16);
                     m_ioRegisters[channelBase + 0x00] = chcr;
 
+                    if (!chainSegments.empty())
+                    {
+                        PendingTransfer pt;
+                        pt.chainSegments = std::move(chainSegments);
+                        m_pendingGifTransfers.push_back(std::move(pt));
+                    }
                     if (!chainBuf.empty())
                     {
                         PendingTransfer pt;
@@ -1690,7 +1712,13 @@ void PS2Memory::processPendingTransfers()
     for (size_t idx = 0; idx < m_pendingGifTransfers.size(); ++idx)
     {
         auto &p = m_pendingGifTransfers[idx];
-        if (!p.chainData.empty())
+        if (!p.chainSegments.empty())
+        {
+            m_seenGifCopy = true;
+            m_gifCopyCount.fetch_add(1, std::memory_order_relaxed);
+            submitGifChainSegments(std::move(p.chainSegments));
+        }
+        else if (!p.chainData.empty())
         {
             m_seenGifCopy = true;
             m_gifCopyCount.fetch_add(1, std::memory_order_relaxed);
@@ -1973,6 +2001,22 @@ void PS2Memory::submitGifPacket(GifPathId pathId, const uint8_t *data, uint32_t 
 
     if (m_gifArbiter && drainImmediately)
         m_gifArbiter->drain();
+}
+
+void PS2Memory::submitGifChainSegments(std::vector<GifSegment> &&segments)
+{
+    if (m_path3Masked)
+    {
+        // Held back until PATH3 is unmasked, by which time the guest may
+        // have reused the memory: keep a copy.
+        std::vector<uint8_t> data;
+        for (const GifSegment &segment : segments)
+            data.insert(data.end(), segment.data, segment.data + segment.size);
+        submitGifPacket(GifPathId::Path3, data.data(), static_cast<uint32_t>(data.size()), false);
+        return;
+    }
+    flushMaskedPath3Packets(false);
+    m_gifArbiter->submitSegments(GifPathId::Path3, std::move(segments));
 }
 
 void PS2Memory::submitGifChain(std::vector<uint8_t> &&data)

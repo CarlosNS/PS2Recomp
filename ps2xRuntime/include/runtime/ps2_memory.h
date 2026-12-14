@@ -341,6 +341,7 @@ public:
     void submitGifPacket(GifPathId pathId, const uint8_t *data, uint32_t sizeBytes, bool drainImmediately = true, bool path2DirectHl = false);
     // PATH3 packet gathered from a DMA chain: handed to the arbiter without a copy.
     void submitGifChain(std::vector<uint8_t> &&data);
+    void submitGifChainSegments(std::vector<GifSegment> &&segments);
     void processGIFPacket(uint32_t srcPhysAddr, uint32_t qwCount);
     void processGIFPacket(const uint8_t *data, uint32_t sizeBytes);
     bool tryProcessNativeGifImageUploadChain(GS &gs, uint32_t tadr, uint32_t chcr);
@@ -424,6 +425,8 @@ public:
         uint32_t srcAddr = 0;
         uint32_t qwc = 0;
         std::vector<uint8_t> chainData;
+        // GIF chain left in guest memory (see GifArbiter::submitSegments).
+        std::vector<GifSegment> chainSegments;
     };
     std::vector<PendingTransfer> m_pendingGifTransfers;
     std::vector<PendingTransfer> m_pendingVif0Transfers;

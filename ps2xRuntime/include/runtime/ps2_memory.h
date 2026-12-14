@@ -458,6 +458,17 @@ public:
     // safe point; without this it walks all four timers each time even when
     // the game never armed one.
     bool m_anyEeTimerCued = false;
+    // advanceEeTimers defers its charges: cycles not yet folded into the
+    // timers, the charge at which the next fold is due (no cued timer can
+    // reach its compare value or wrap before it), and interrupts a fold for a
+    // register access raised early.
+    uint64_t m_eeTimerPendingCycles = 0;
+    uint64_t m_eeTimerFoldCycles = 0;
+    uint32_t m_eeTimerHeldInterrupts = 0;
+    uint32_t foldEeTimers() noexcept;
+    uint32_t stepEeTimers(uint64_t eeCycles) noexcept;
+    uint64_t cyclesUntilEeTimerCrossing() const noexcept;
+    void flushEeTimers() noexcept;
     void refreshEeTimersCued() noexcept;
     void queueCompletedDmacCause(uint32_t cause);
 };

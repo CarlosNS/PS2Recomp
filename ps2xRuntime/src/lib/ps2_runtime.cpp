@@ -1588,6 +1588,10 @@ void PS2Runtime::handleSyscall(uint8_t *rdram, R5900Context *ctx, uint32_t encod
     const uint32_t syscallId = (encodedSyscallId != 0u)
                                    ? encodedSyscallId
                                    : getRegU32(ctx, 3); // $v1 / $3 is the EE kernel syscall number
+    if (m_eeScheduler)
+    {
+        m_eeScheduler->noteSyscall();
+    }
 
     if (ps2_syscalls::dispatchNumericSyscall(syscallId, rdram, ctx, this))
     {
@@ -2409,9 +2413,12 @@ bool PS2Runtime::findEeSyscallOverride(uint32_t syscallNumber, uint32_t &handler
         uint32_t handler = 0u;
         bool found = false;
     };
-    // Polling loops repeatedly call the same syscall with no override.
-    // Cache misses still read the map under its lock; every mutation invalidates.
-    static thread_local CachedOverride cache;
+    // Every syscall asks, and threads alternate between a handful of them
+    // (WaitSema, SignalSema, RotateThreadReadyQueue...), so one cached entry
+    // kept missing. Cache misses still read the map under its lock; every
+    // mutation invalidates.
+    static thread_local std::array<CachedOverride, 16> caches;
+    CachedOverride &cache = caches[syscallNumber & 15u];
     const uint64_t generation = s_syscallOverrideGeneration.load(std::memory_order_acquire);
     if (cache.owner == this && cache.generation == generation && cache.number == syscallNumber)
     {

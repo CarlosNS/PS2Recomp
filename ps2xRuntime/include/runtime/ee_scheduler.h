@@ -131,6 +131,12 @@ struct GuestThread
     // call and must be resumed, not re-entered from the saved pc.
     std::unique_ptr<EeFiber> fiber;
     bool inGuestCall = false;
+    // Idle-loop tracking (see EeScheduler::rotateReadyQueue): where the
+    // current run began, syscalls made since, and how many rotations in a row
+    // came after almost no work.
+    uint64_t runStartCycle = 0;
+    uint32_t syscallsSinceRun = 0;
+    uint32_t idleRotations = 0;
 
     [[nodiscard]] R5900Context &activeContext()
     {
@@ -294,6 +300,13 @@ public:
     [[nodiscard]] bool checkpointDue(uint32_t cycles = kGeneratedCheckpointCycles) noexcept;
     void accountCycles(uint32_t cycles) noexcept;
     [[nodiscard]] bool isExecutingGuest() const noexcept;
+    // Every EE syscall passes here first; a thread that makes one is doing
+    // more than spinning on RotateThreadReadyQueue.
+    void noteSyscall() noexcept;
+    // Blocks the running thread for this many EE cycles while other threads
+    // run, as a blocking call into the IOP does on hardware. Does nothing
+    // where the thread cannot be suspended (interrupt handlers, callbacks).
+    void delayCurrentForIop(uint64_t cycles);
 
     // Kernel object API. All calls except postEvent/requestStop execute on the
     // EE executor and therefore need no host synchronization.
@@ -334,6 +347,7 @@ public:
     [[nodiscard]] bool hasInvocation(GuestInvocationKind kind, uint64_t tag) const;
     [[nodiscard]] uint32_t invocationStackTop();
     void releaseInvocationStacks(int threadId);
+    void releaseInvocationStack(int threadId, size_t depth);
 
     int addIrqHandler(bool dmac,
                       uint32_t cause,
@@ -421,6 +435,7 @@ private:
     void makeRunning(GuestThread &thread);
     void makeDormant(GuestThread &thread);
     void removeFromWaitObject(GuestThread &thread);
+    void skipIdleRotations(GuestThread &self);
     [[noreturn]] void blockCurrent(EeWaitState wait);
     // Suspends the guest stack instead of unwinding it; see the definition for
     // when that is allowed.
@@ -519,6 +534,7 @@ private:
     // Guest code runs on a per-thread fiber so a yield can suspend the stack
     // instead of unwinding it. Null while the executor is on its own stack.
     EeFiber *m_activeFiber = nullptr;
+    uint64_t m_iopDelaySequence = 0;
     // Handed to the fiber for the dispatch it is about to run.
     PS2Runtime::RecompiledFunction m_pendingFunction = nullptr;
     R5900Context *m_pendingContext = nullptr;

@@ -77,6 +77,28 @@ std::atomic<uint64_t> g_eeEnterGuestCount{0};
 
 namespace
 {
+    // DQ8_EE_IDLE_SKIP=0 turns off skipping idle rotation loops.
+    const bool g_eeIdleSkip = [] {
+        const char *value = std::getenv("DQ8_EE_IDLE_SKIP");
+        return !(value && value[0] == '0');
+    }();
+    // A rotation counts as idle when the thread did no more than this much
+    // since it last got the CPU: return from the syscall stub, a load or
+    // two and the branch back. Two in a row mark the thread as parked.
+    constexpr uint64_t kIdleRotationWorkCycles = 96u;
+    constexpr uint32_t kIdleRotationsToPark = 2u;
+    constexpr uint32_t kIopReplyWaitType = 0x494F5052u; // 'IOPR'
+
+    // DQ8_EE_WAIT_STATS also reports where emulated EE time went.
+    struct EeCycleStats
+    {
+        uint64_t switchCycles = 0, switches = 0, idleCycles = 0, skippedCycles = 0, skips = 0, iopDelays = 0;
+    };
+    EeCycleStats g_eeCycleStats;
+}
+
+namespace
+{
     const uint64_t g_eeCycleScale = [] {
         const char *value = std::getenv("DQ8_EE_CYCLE_SCALE");
         const long long parsed = value ? std::atoll(value) : 0;
@@ -315,6 +337,8 @@ void EeScheduler::run()
                 if (next->id != m_lastRunThreadId)
                 {
                     accountCycles(kThreadSwitchCycles);
+                    g_eeCycleStats.switchCycles += kThreadSwitchCycles;
+                    ++g_eeCycleStats.switches;
                     m_lastRunThreadId = next->id;
                 }
                 makeRunning(*next);
@@ -398,6 +422,7 @@ void EeScheduler::run()
             {
                 GuestInvocation completed = std::move(running->invocations.back());
                 running->invocations.pop_back();
+                releaseInvocationStack(running->id, running->invocations.size());
                 if (completed.onComplete)
                 {
                     try
@@ -710,6 +735,34 @@ bool EeScheduler::checkpointDue(uint32_t cycles) noexcept
 
     renewTimeSlice();
     return false;
+}
+
+void EeScheduler::noteSyscall() noexcept
+{
+    if (GuestThread *self = currentThread())
+    {
+        ++self->syscallsSinceRun;
+    }
+}
+
+void EeScheduler::delayCurrentForIop(uint64_t cycles)
+{
+    assertExecutor();
+    GuestThread *self = currentThread();
+    if (cycles == 0u || !self || m_activeFiber == nullptr || m_insideInterrupt || !self->invocations.empty() ||
+        getRegU32(&self->context, 2) != 0u)
+    {
+        return;
+    }
+    const uint64_t token = ++m_iopDelaySequence;
+    ++g_eeCycleStats.iopDelays;
+    // Due on the EE clock alone. The earliest host time point that is not
+    // the "no deadline" value processDueDeadlines uses.
+    scheduleEvent(m_eeCycle + cycles,
+                  std::chrono::steady_clock::time_point{std::chrono::steady_clock::duration{1}},
+                  EeEvent{EeEventType::ExternalWake, kIopReplyWaitType, token});
+    // Wakes with KE_OK in $v0, which is what the call returned.
+    blockCurrentResumable(EeWaitState{EeWaitReason::External, EeExternalWait{kIopReplyWaitType, token}});
 }
 
 void EeScheduler::accountCycles(uint32_t cycles) noexcept
@@ -1109,6 +1162,10 @@ int EeScheduler::rotateReadyQueue(int priority, bool interruptSafe)
     }
 
     GuestThread *self = currentThread();
+    if (self && g_eeIdleSkip)
+    {
+        skipIdleRotations(*self);
+    }
     if (self && self->currentPriority == priority)
     {
         // Rotating a singleton would immediately select this same thread.
@@ -1116,6 +1173,8 @@ int EeScheduler::rotateReadyQueue(int priority, bool interruptSafe)
         const int firstReady = firstReadyPriority();
         if ((firstReady < 0 || firstReady > priority) && !m_rescheduleRequested)
         {
+            self->runStartCycle = m_eeCycle;
+            self->syscallsSinceRun = 0;
             return KE_OK;
         }
         enqueueReady(*self);
@@ -1135,6 +1194,59 @@ int EeScheduler::rotateReadyQueue(int priority, bool interruptSafe)
     (void)interruptSafe;
     publishSnapshot();
     return KE_OK;
+}
+
+// Games park spare threads in loops that only call RotateThreadReadyQueue,
+// some also re-reading a flag: DQ8 keeps three at its lowest priority while
+// the frame waits for vblank. Hardware spends that time rotating; here each
+// rotation is a syscall and a host stack switch for a few hundred emulated
+// cycles, which fills the frame's idle time with host work. When every
+// thread that could run is parked like that and nothing is pending, nothing
+// can change before the next scheduled event, so the clock jumps there, as
+// it does when no thread is ready at all.
+void EeScheduler::skipIdleRotations(GuestThread &self)
+{
+    const bool idleRun = self.syscallsSinceRun <= 1u &&
+                         m_eeCycle - self.runStartCycle <= kIdleRotationWorkCycles;
+    self.idleRotations = idleRun ? self.idleRotations + 1u : 0u;
+    if (self.idleRotations < kIdleRotationsToPark ||
+        !m_pendingInvocations.empty() ||
+        m_checkpointPending.load(std::memory_order_acquire) ||
+        m_pendingEventCount.load(std::memory_order_acquire) != 0u ||
+        m_pendingEeTimerInterrupts != 0u)
+    {
+        return;
+    }
+    for (const auto &queue : m_readyQueues)
+    {
+        for (const int id : queue)
+        {
+            const GuestThread *other = thread(id);
+            if (!other || other->idleRotations < kIdleRotationsToPark || !other->invocations.empty())
+            {
+                return;
+            }
+        }
+    }
+    const uint64_t nextEvent = m_nextDeadlineCycle.load(std::memory_order_acquire);
+    if (nextEvent == 0u || nextEvent <= m_eeCycle)
+    {
+        return;
+    }
+    uint64_t remaining = std::min(nextEvent - m_eeCycle, m_runtime.memory().cyclesUntilNextEeTimerInterrupt());
+    remaining /= g_eeCycleScale;
+    if (remaining == 0u)
+    {
+        return;
+    }
+    g_eeCycleStats.skippedCycles += remaining * g_eeCycleScale;
+    ++g_eeCycleStats.skips;
+    while (remaining > 0u)
+    {
+        const uint32_t step = static_cast<uint32_t>(std::min<uint64_t>(remaining, std::numeric_limits<uint32_t>::max()));
+        accountCycles(step);
+        remaining -= step;
+    }
 }
 
 int EeScheduler::releaseWait(int id, bool interruptSafe)
@@ -1564,6 +1676,22 @@ uint32_t EeScheduler::invocationStackTop()
     }
     m_invocationStackTops.emplace(key, top);
     return top;
+}
+
+// The stack an invocation got at this depth is free again once it retires.
+// Keeping it keyed to the thread instead strands one per thread and depth
+// that ever took an interrupt, and the pool runs dry once the timing spreads
+// interrupts over more threads.
+void EeScheduler::releaseInvocationStack(int threadId, size_t depth)
+{
+    const uint64_t key = (static_cast<uint64_t>(static_cast<uint32_t>(threadId)) << 32u) |
+                         static_cast<uint32_t>(depth);
+    const auto it = m_invocationStackTops.find(key);
+    if (it != m_invocationStackTops.end())
+    {
+        m_freeInvocationStacks.push_back(it->second);
+        m_invocationStackTops.erase(it);
+    }
 }
 
 // Stacks are keyed per (thread, depth) and the pool only bumps down, so without
@@ -2194,6 +2322,8 @@ void EeScheduler::makeRunning(GuestThread &item)
     assert(item.status == EeThreadStatus::Ready);
     item.status = EeThreadStatus::Running;
     m_currentThreadId = item.id;
+    item.runStartCycle = m_eeCycle;
+    item.syscallsSinceRun = 0;
     renewTimeSlice();
 }
 
@@ -2276,6 +2406,7 @@ void EeScheduler::blockCurrentResumable(EeWaitState wait)
 
 void EeScheduler::makeReady(GuestThread &item, int result, bool interruptSafe)
 {
+    item.idleRotations = 0;
     auto completion = std::move(item.wait.completion);
     item.wait = {};
     setReturnS32(&item.activeContext(), result);
@@ -2492,6 +2623,15 @@ void EeScheduler::processEvent(const EeEvent &event)
         requestStop();
         break;
     case EeEventType::VBlankStart:
+        if (s_eeWaitStats.enabled && m_vsyncTick != 0u && (m_vsyncTick % 600u) == 0u)
+        {
+            const EeCycleStats &c = g_eeCycleStats;
+            std::fprintf(stderr, "[ee:cycles] last 600 vsyncs, per vsync: thread switches %.0f (%.0f cycles), idle %.0f cycles, "
+                                 "idle rotations skipped %.0f cycles (%.1f), IOP reply delays %.0f\n",
+                         c.switches / 600.0, c.switchCycles / 600.0, c.idleCycles / 600.0, c.skippedCycles / 600.0,
+                         c.skips / 600.0, c.iopDelays / 600.0);
+            g_eeCycleStats = {};
+        }
         ++m_vsyncTick;
         m_runtime.memory().gs().vsyncTick.store(m_vsyncTick, std::memory_order_release);
         if ((m_vsyncTick & 1u) != 0u)
@@ -2678,6 +2818,7 @@ void EeScheduler::waitForEvent()
     if (!signaled)
     {
         const uint64_t elapsed = deadlineCycle > m_eeCycle ? deadlineCycle - m_eeCycle : 0u;
+        g_eeCycleStats.idleCycles += elapsed;
         lock.unlock();
         uint64_t remaining = elapsed;
         while (remaining > 0u)

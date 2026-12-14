@@ -7,6 +7,7 @@
 #include <cstring>
 #include <limits>
 #include <stdexcept>
+#include <utility>
 #include <algorithm>
 #include <string>
 #include <vector>
@@ -404,6 +405,9 @@ void PS2Memory::resetEeTimers() noexcept
 {
     m_eeTimers = {};
     m_anyEeTimerCued = false;
+    m_eeTimerPendingCycles = 0u;
+    m_eeTimerFoldCycles = 0u;
+    m_eeTimerHeldInterrupts = 0u;
 }
 
 void PS2Memory::refreshEeTimersCued() noexcept
@@ -434,12 +438,62 @@ uint32_t PS2Memory::takePendingVifInterrupts() noexcept
 
 uint32_t PS2Memory::advanceEeTimers(uint64_t eeCycles) noexcept
 {
+    // Runs on every guest safe point. Cycles pile up until one could carry a
+    // cued timer to its compare value or past 0xFFFF; folding them in then is
+    // the same integer arithmetic as folding each charge as it comes, and
+    // nothing visible changes before that point.
     if (eeCycles == 0u || !m_anyEeTimerCued)
     {
         return 0u;
     }
+    m_eeTimerPendingCycles += eeCycles;
+    if (m_eeTimerPendingCycles < m_eeTimerFoldCycles)
+    {
+        return 0u;
+    }
+    return foldEeTimers();
+}
 
-    uint32_t interruptMask = 0u;
+uint32_t PS2Memory::foldEeTimers() noexcept
+{
+    const uint64_t cycles = m_eeTimerPendingCycles;
+    m_eeTimerPendingCycles = 0u;
+    const uint32_t interruptMask = cycles != 0u ? stepEeTimers(cycles) : 0u;
+    m_eeTimerFoldCycles = cyclesUntilEeTimerCrossing();
+    return interruptMask;
+}
+
+uint64_t PS2Memory::cyclesUntilEeTimerCrossing() const noexcept
+{
+    uint64_t nearest = std::numeric_limits<uint64_t>::max();
+    for (const EeTimer &timer : m_eeTimers)
+    {
+        if ((timer.mode & kEeTimerModeCue) == 0u)
+        {
+            continue;
+        }
+        const uint32_t count = timer.count & 0xFFFFu;
+        const uint64_t ticks = std::min<uint64_t>(ticksUntilMatch(count, timer.compare & 0xFFFFu),
+                                                  0x10000ull - count);
+        const uint64_t clockHz = kEeTimerClockHz[timer.mode & kEeTimerModeClksMask];
+        const uint64_t numerator = ticks * kEeClockHz - timer.clockRemainder;
+        nearest = std::min(nearest, (numerator + clockHz - 1u) / clockHz);
+    }
+    return nearest;
+}
+
+void PS2Memory::flushEeTimers() noexcept
+{
+    if (m_eeTimerPendingCycles != 0u)
+    {
+        m_eeTimerHeldInterrupts |= foldEeTimers();
+    }
+    m_eeTimerFoldCycles = 0u;
+}
+
+uint32_t PS2Memory::stepEeTimers(uint64_t eeCycles) noexcept
+{
+    uint32_t interruptMask = std::exchange(m_eeTimerHeldInterrupts, 0u);
     for (size_t index = 0; index < m_eeTimers.size(); ++index)
     {
         EeTimer &timer = m_eeTimers[index];
@@ -527,6 +581,10 @@ uint64_t PS2Memory::cyclesUntilNextEeTimerInterrupt() const noexcept
     {
         return std::numeric_limits<uint64_t>::max();
     }
+    if (m_eeTimerHeldInterrupts != 0u)
+    {
+        return 1u;
+    }
     uint64_t nearest = std::numeric_limits<uint64_t>::max();
     for (const EeTimer &timer : m_eeTimers)
     {
@@ -562,7 +620,9 @@ uint64_t PS2Memory::cyclesUntilNextEeTimerInterrupt() const noexcept
         const uint64_t clockHz = kEeTimerClockHz[timer.mode & kEeTimerModeClksMask];
         const uint64_t numerator = eventTicks * kEeClockHz - timer.clockRemainder;
         const uint64_t cycles = (numerator + clockHz - 1u) / clockHz;
-        nearest = std::min(nearest, std::max<uint64_t>(1u, cycles));
+        // Cycles still waiting to be folded in have already run.
+        const uint64_t left = cycles > m_eeTimerPendingCycles ? cycles - m_eeTimerPendingCycles : 1u;
+        nearest = std::min(nearest, std::max<uint64_t>(1u, left));
     }
     return nearest;
 }
@@ -1158,6 +1218,7 @@ bool PS2Memory::writeIORegister(uint32_t address, uint32_t value)
     uint32_t timerOffset = 0u;
     if (decodeEeTimerRegister(address, timerIndex, timerOffset))
     {
+        flushEeTimers();
         EeTimer &timer = m_eeTimers[timerIndex];
         switch (timerOffset)
         {
@@ -2229,6 +2290,7 @@ uint32_t PS2Memory::readIORegister(uint32_t address)
     uint32_t timerOffset = 0u;
     if (decodeEeTimerRegister(address, timerIndex, timerOffset))
     {
+        flushEeTimers();
         const EeTimer &timer = m_eeTimers[timerIndex];
         switch (timerOffset)
         {

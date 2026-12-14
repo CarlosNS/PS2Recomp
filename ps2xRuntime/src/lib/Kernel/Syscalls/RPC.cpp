@@ -7,6 +7,54 @@ namespace ps2_syscalls
 {
     namespace
     {
+        // DQ8_IOP_STATS: SifCallRpc count and host time every 10 s.
+        struct SifCallStats
+        {
+            bool enabled = std::getenv("DQ8_IOP_STATS") != nullptr;
+            uint64_t calls = 0;
+            double ns = 0;
+            std::chrono::steady_clock::time_point since = std::chrono::steady_clock::now();
+        };
+        SifCallStats s_sifCallStats;
+        struct SifCallTimer
+        {
+            std::chrono::steady_clock::time_point t0;
+            SifCallTimer() : t0(s_sifCallStats.enabled ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{}) {}
+            ~SifCallTimer()
+            {
+                SifCallStats &s = s_sifCallStats;
+                if (!s.enabled)
+                    return;
+                const auto now = std::chrono::steady_clock::now();
+                ++s.calls;
+                s.ns += std::chrono::duration<double, std::nano>(now - t0).count();
+                if (now - s.since >= std::chrono::seconds(10))
+                {
+                    std::fprintf(stderr, "[rpc:stats] last %.1f s: %llu SifCallRpc, %.0f ms\n",
+                                 std::chrono::duration<double>(now - s.since).count(), (unsigned long long)s.calls, s.ns / 1e6);
+                    s.calls = 0;
+                    s.ns = 0;
+                    s.since = now;
+                }
+            }
+        };
+
+        // EE cycles a blocking SifCallRpc waits for the IOP's reply: SIF DMA
+        // both ways, the IOP waking its server thread and running the
+        // handler. The host answers at once; without this charge a thread
+        // polling the IOP in a loop gets far more round trips per frame than
+        // hardware allows. DQ8_RPC_LATENCY_US overrides it.
+        uint64_t rpcReplyLatencyCycles()
+        {
+            static const uint64_t cycles = []
+            {
+                const char *value = std::getenv("DQ8_RPC_LATENCY_US");
+                const long long us = value ? std::atoll(value) : 40;
+                return static_cast<uint64_t>(std::max(0ll, us)) * 294912ull / 1000ull;
+            }();
+            return cycles;
+        }
+
         SifRpcDebugEvent makeRpcDebugEvent(const char *op, R5900Context *ctx, PS2Runtime *runtime)
         {
             SifRpcDebugEvent event{};
@@ -343,8 +391,9 @@ namespace ps2_syscalls
         setReturnS32(ctx, 0);
     }
 
-    void SifCallRpc(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
+    static void callRpc(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
     {
+        SifCallTimer sifCallTimer;
         std::lock_guard<std::recursive_mutex> rpcCallLock(g_sif_call_rpc_mutex);
 
         const uint32_t clientPtr = getRegU32(ctx, 4);
@@ -965,6 +1014,18 @@ namespace ps2_syscalls
         }
 
         setReturnU32(ctx, 0);
+    }
+
+    void SifCallRpc(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
+    {
+        const uint32_t mode = getRegU32(ctx, 6);
+        callRpc(rdram, ctx, runtime);
+        // The host answered at once; a blocking caller waits for the reply
+        // on hardware, and other threads run meanwhile.
+        if ((mode & kSifRpcModeNowait) == 0u)
+        {
+            runtime->eeScheduler().delayCurrentForIop(rpcReplyLatencyCycles());
+        }
     }
 
     void sceSifCallRpc(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)

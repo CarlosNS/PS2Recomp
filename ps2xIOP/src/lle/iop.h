@@ -68,6 +68,7 @@ namespace ps2x::iop::lle
 
         // Run until every ready thread has blocked, without advancing time.
         void settle();
+        uint64_t offClockCycles() const noexcept { return m_offClockCycles; }
         // Advance time by one output sample and produce it.
         void step(int16_t &left, int16_t &right);
 
@@ -193,6 +194,7 @@ namespace ps2x::iop::lle
         Cpu m_cpu;
         Spu2 m_spu2;
         uint64_t m_cycle = 0;
+        uint64_t m_offClockCycles = 0;
 
         std::vector<Handler> m_handlers;
         std::unordered_map<std::string, std::vector<uint32_t>> m_exports;

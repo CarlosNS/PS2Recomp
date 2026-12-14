@@ -376,6 +376,7 @@ namespace ps2x::iop::lle
             deliverRequests();
         }
         m_current = 0;
+        m_offClockCycles += offClock;
         return ran;
     }
 

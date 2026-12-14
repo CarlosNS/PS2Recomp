@@ -1,5 +1,6 @@
 #include "runtime/gs/gs_frontend.h"
 #include "runtime/gs/gs_cpu_backend.h"
+#include "runtime/gs/gs_frame_stats.h"
 #include "ps2_log.h"
 #include "runtime/ps2_memory.h"
 #include "runtime/ps2_pad_host.h"
@@ -19,6 +20,24 @@
 
 namespace
 {
+    std::atomic<uint64_t> g_displayFrames{0u};
+    uint64_t g_lastDisplayDrawTick = std::numeric_limits<uint64_t>::max(); // GS producer thread only
+
+    // Counts the first draw into a displayed buffer in each vsync interval.
+    void noteDisplayedBufferDraw(const GSRegisters &regs, uint32_t fbp)
+    {
+        const uint64_t pmode = regs.pmode;
+        const bool shown = (((pmode & 1u) != 0u) && fbp == static_cast<uint32_t>(regs.dispfb1 & 0x1FFu)) ||
+                           (((pmode & 2u) != 0u) && fbp == static_cast<uint32_t>(regs.dispfb2 & 0x1FFu));
+        if (!shown)
+            return;
+        const uint64_t tick = regs.vsyncTick.load(std::memory_order_relaxed);
+        if (tick == g_lastDisplayDrawTick)
+            return;
+        g_lastDisplayDrawTick = tick;
+        g_displayFrames.fetch_add(1u, std::memory_order_relaxed);
+    }
+
     GSPrimReg decodePrimRegister(uint64_t value)
     {
         GSPrimReg prim{};
@@ -1730,6 +1749,8 @@ void GS::vertexKick(bool drawing)
     {
         GSPrimitiveBatch batch = buildDrawBatch(needed);
         updatePreferredDisplaySourceForDraw(batch);
+        if (m_privRegs)
+            noteDisplayedBufferDraw(*m_privRegs, batch.state.context.frame.fbp);
         m_backend->Submit(batch);
         recordDrawDebugEventUnlocked(needed);
     }
@@ -1886,4 +1907,9 @@ void GS::updatePreferredDisplaySourceForDraw(const GSPrimitiveBatch &batch)
         m_preferredDisplayDestFbp = ctx.frame.fbp;
         m_hasPreferredDisplaySource = true;
     }
+}
+
+uint64_t gsDisplayFrameCount()
+{
+    return g_displayFrames.load(std::memory_order_relaxed);
 }

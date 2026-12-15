@@ -1114,7 +1114,52 @@ namespace
         std::vector<SurfaceRow::Column> frame, z, nibble, tex0, tex1;
         std::vector<int> u0;
         std::vector<uint32_t> wx;
+        // pair[i]: pixels i and i+1 are adjacent 32-bit words in the frame
+        // (and in the texture), so they can be read and written as one.
+        std::vector<uint8_t> pair;
     };
+
+    // Whether every even pixel x of every row of a 32-bit surface's page is
+    // followed by its neighbour x+1 in the next word (true for PSMCT32/24).
+    bool surfacePairsAdjacent(const Surface &surface)
+    {
+        if (!surface.table || (surface.kind != PixelKind::P32 && surface.kind != PixelKind::P24))
+            return false;
+        struct Entry { const u16 *table; uint32_t w, h; bool ok; };
+        thread_local Entry cache[8] = {};
+        thread_local unsigned next = 0;
+        const uint32_t w = 1u << surface.pageWShift, h = 1u << surface.pageHShift;
+        for (const Entry &e : cache)
+            if (e.table == surface.table && e.w == w && e.h == h)
+                return e.ok;
+        bool ok = (w % 2u) == 0u;
+        for (uint32_t y = 0; ok && y < h; ++y)
+            for (uint32_t x = 0; ok && x < w; x += 2u)
+            {
+                const uint32_t a = surface.table[y * w + x], b = surface.table[y * w + x + 1u];
+                ok = (a % 2u) == 0u && b == a + 1u;
+            }
+        cache[next++ % 8u] = {surface.table, w, h, ok};
+        return ok;
+    }
+
+    inline bool columnsPair(const SurfaceRow::Column &a, const SurfaceRow::Column &b)
+    {
+        return a.pageOffset == b.pageOffset && (a.index % 2u) == 0u && b.index == a.index + 1u;
+    }
+
+    // Vertical-only bilinear (wx = 0) for two pixels at once: lerpTexels16
+    // with c10 = c00 and c11 = c01 is ((c00 (16-wy) + c01 wy) * 16 + 128) >> 8
+    // per channel, i.e. (c00 (16-wy) + c01 wy + 8) >> 4 (at most 4088, so
+    // 16-bit lanes hold it).
+    inline uint64_t lerpRows2(uint64_t t0, uint64_t t1, uint32_t wy)
+    {
+        constexpr uint64_t kM = 0x00FF00FF00FF00FFull, kR = 0x0008000800080008ull;
+        const uint64_t iy = 16u - wy;
+        const uint64_t lo = (((t0 & kM) * iy + (t1 & kM) * wy + kR) >> 4) & kM;
+        const uint64_t hi = ((((t0 >> 8) & kM) * iy + ((t1 >> 8) & kM) * wy + kR) >> 4) & kM;
+        return lo | (hi << 8);
+    }
 
     template <bool Tex, bool Linear, bool Indexed, bool Blend, PixelPipe::ZWrite ZW>
     void drawSpriteFast(const SpriteSpan &span, const GSTex0Reg &tex, const PixelPipe &pipe, const TexSampler &sampler,
@@ -1185,6 +1230,42 @@ namespace
             }
         }
 
+        // Two pixels per step where nothing per pixel needs more than the
+        // 32-bit word: no blending, no depth, texels used as they are.
+        bool pairMode = false;
+        // The texel is the pixel: CT32 texture, alpha from the texture, and
+        // DECAL or MODULATE by 128 (both give back t exactly).
+        bool identity = false;
+        if constexpr (Tex && !Indexed)
+            identity = sampler.psm == GS_PSM_CT32 && !texP24 && tex.tcc != 0u &&
+                       (tex.tfx == 1u ||
+                        (tex.tfx == 0u && span.r == 128u && span.g == 128u && span.b == 128u && span.a == 128u));
+        bool zPairs = false;
+        if constexpr (ZW == PixelPipe::ZWriteZ24)
+            zPairs = surfacePairsAdjacent(pipe.zSurface);
+        if constexpr (!Blend && !Indexed)
+        {
+            pairMode = n >= 2u && surfacePairsAdjacent(pipe.frameSurface);
+            if constexpr (Tex)
+            {
+                pairMode = pairMode && identity && surfacePairsAdjacent(sampler.surface);
+                if constexpr (Linear)
+                    for (size_t i = 0; pairMode && i < n; ++i)
+                        pairMode = cols.wx[i] == 0u;
+            }
+            if (pairMode)
+            {
+                cols.pair.assign(n, 0u);
+                for (size_t i = 0; i + 1u < n; ++i)
+                {
+                    bool ok = columnsPair(cols.frame[i], cols.frame[i + 1u]);
+                    if constexpr (Tex)
+                        ok = ok && columnsPair(cols.tex0[i], cols.tex0[i + 1u]);
+                    cols.pair[i] = ok ? 1u : 0u;
+                }
+            }
+        }
+
         auto texel = [&](const SurfaceRow &row, const SurfaceRow::Column &c) -> uint32_t
         {
             const uint32_t pix = row.pixel(c);
@@ -1247,10 +1328,129 @@ namespace
                 }
             }
 
+            auto writeZ = [&](size_t i)
+            {
+                if constexpr (ZW == PixelPipe::ZSurface)
+                {
+                    pipe.zSurface.write(vram, zRow.pixel(cols.z[i]), span.z);
+                }
+                else if constexpr (ZW == PixelPipe::ZWriteZ24)
+                {
+                    uint8_t *const zptr = vram + ((zRow.pixel(cols.z[i]) * 4u) & (kMem - 4u));
+                    uint32_t zold;
+                    std::memcpy(&zold, zptr, 4u);
+                    const uint32_t zvalue = (zold & 0xFF000000u) | (span.z & 0x00FFFFFFu);
+                    std::memcpy(zptr, &zvalue, 4u);
+                    uint8_t &nibble = vram[(nibbleRow.pixel(cols.nibble[i]) * 4u + 3u) & (kMem - 1u)];
+                    nibble = static_cast<uint8_t>((nibble & ~(0x0Fu << 4)) | ((span.z & 0x0Fu) << 4));
+                }
+                else
+                {
+                    (void)i;
+                }
+            };
+            // Byte offset of the 32-bit word pixel i's depth write touches
+            // (the nibble's word for the second write of ZWriteZ24).
+            auto zWord = [&](size_t i, bool nibble) -> uint32_t
+            {
+                if constexpr (ZW == PixelPipe::ZWriteZ24)
+                    if (nibble)
+                        return (nibbleRow.pixel(cols.nibble[i]) * 4u) & (kMem - 4u);
+                if constexpr (ZW != PixelPipe::ZNone)
+                {
+                    const uint32_t pix = zRow.pixel(cols.z[i]);
+                    return pipe.zSurface.kind == PixelKind::P16 ? ((pix * 2u) & (kMem - 4u)) : ((pix * 4u) & (kMem - 4u));
+                }
+                (void)i;
+                (void)nibble;
+                return 0u;
+            };
+
             int cachedU0 = INT_MIN;
             uint32_t c00 = 0u, c10 = 0u, c01 = 0u, c11 = 0u;
             for (size_t i = 0; i < n; ++i)
             {
+                bool pairHere = pairMode && cols.pair[i];
+                uint32_t pairOffset = 0u;
+                if (pairHere)
+                {
+                    pairOffset = (frameRow.pixel(cols.frame[i]) * 4u) & (kMem - 8u);
+                    if constexpr (ZW != PixelPipe::ZNone)
+                    {
+                        // Writing pixel i+1's colour before pixel i's depth
+                        // is only the same where they touch different words.
+                        const uint32_t zi = zWord(i, false) & ~7u;
+                        bool clash = zi == pairOffset;
+                        if constexpr (ZW == PixelPipe::ZWriteZ24)
+                            clash = clash || (zWord(i, true) & ~7u) == pairOffset;
+                        pairHere = !clash;
+                    }
+                }
+                if (pairHere)
+                {
+                    uint64_t pair;
+                    if constexpr (Tex)
+                    {
+                        uint64_t t0;
+                        std::memcpy(&t0, vram + ((row0.pixel(cols.tex0[i]) * 4u) & (kMem - 8u)), 8u);
+                        if constexpr (Linear)
+                        {
+                            if (wy != 0u)
+                            {
+                                uint64_t t1;
+                                std::memcpy(&t1, vram + ((row1.pixel(cols.tex0[i]) * 4u) & (kMem - 8u)), 8u);
+                                t0 = lerpRows2(t0, t1, wy);
+                            }
+                        }
+                        pair = t0;
+                    }
+                    else
+                    {
+                        const uint64_t c = pack32(span.r, span.g, span.b, span.a);
+                        pair = c | (c << 32);
+                    }
+                    uint8_t *const pptr = vram + pairOffset;
+                    if (frameP24)
+                    {
+                        uint64_t old;
+                        std::memcpy(&old, pptr, 8u);
+                        pair = (old & 0xFF000000FF000000ull) | (pair & 0x00FFFFFF00FFFFFFull);
+                    }
+                    std::memcpy(pptr, &pair, 8u);
+                    if constexpr (ZW == PixelPipe::ZWriteZ24)
+                    {
+                        // The 24-bit depth and the nibble write different
+                        // bits, so both depth words may go first.
+                        if (zPairs && columnsPair(cols.z[i], cols.z[i + 1u]))
+                        {
+                            uint8_t *const zptr = vram + ((zRow.pixel(cols.z[i]) * 4u) & (kMem - 8u));
+                            uint64_t zold;
+                            std::memcpy(&zold, zptr, 8u);
+                            const uint64_t z = span.z & 0x00FFFFFFu;
+                            const uint64_t zvalue = (zold & 0xFF000000FF000000ull) | z | (z << 32);
+                            std::memcpy(zptr, &zvalue, 8u);
+                            for (size_t k = i; k <= i + 1u; ++k)
+                            {
+                                uint8_t &nibble = vram[(nibbleRow.pixel(cols.nibble[k]) * 4u + 3u) & (kMem - 1u)];
+                                nibble = static_cast<uint8_t>((nibble & ~(0x0Fu << 4)) | ((span.z & 0x0Fu) << 4));
+                            }
+                        }
+                        else
+                        {
+                            writeZ(i);
+                            writeZ(i + 1u);
+                        }
+                    }
+                    else
+                    {
+                        writeZ(i);
+                        writeZ(i + 1u);
+                    }
+                    cachedU0 = INT_MIN;
+                    ++i;
+                    continue;
+                }
+
                 uint8_t r = span.r, g = span.g, b = span.b, a = span.a;
                 if constexpr (Tex)
                 {
@@ -1282,6 +1482,15 @@ namespace
                     {
                         t = texel(row0, cols.tex0[i]);
                     }
+                    if (identity)
+                    {
+                        r = static_cast<uint8_t>(t & 0xFF);
+                        g = static_cast<uint8_t>((t >> 8) & 0xFF);
+                        b = static_cast<uint8_t>((t >> 16) & 0xFF);
+                        a = static_cast<uint8_t>((t >> 24) & 0xFF);
+                    }
+                    else
+                    {
                     const TextureCombineResult color = combineTexture(tex, span.r, span.g, span.b, span.a,
                                                                       static_cast<uint8_t>(t & 0xFF),
                                                                       static_cast<uint8_t>((t >> 8) & 0xFF),
@@ -1291,6 +1500,7 @@ namespace
                     g = color.g;
                     b = color.b;
                     a = color.a;
+                    }
                 }
 
                 const uint32_t fpix = frameRow.pixel(cols.frame[i]);
@@ -1315,20 +1525,7 @@ namespace
                     pixel = (old & 0xFF000000u) | (pixel & 0x00FFFFFFu);
                 std::memcpy(fptr, &pixel, 4u);
 
-                if constexpr (ZW == PixelPipe::ZSurface)
-                {
-                    pipe.zSurface.write(vram, zRow.pixel(cols.z[i]), span.z);
-                }
-                else if constexpr (ZW == PixelPipe::ZWriteZ24)
-                {
-                    uint8_t *const zptr = vram + ((zRow.pixel(cols.z[i]) * 4u) & (kMem - 4u));
-                    uint32_t zold;
-                    std::memcpy(&zold, zptr, 4u);
-                    const uint32_t zvalue = (zold & 0xFF000000u) | (span.z & 0x00FFFFFFu);
-                    std::memcpy(zptr, &zvalue, 4u);
-                    uint8_t &nibble = vram[(nibbleRow.pixel(cols.nibble[i]) * 4u + 3u) & (kMem - 1u)];
-                    nibble = static_cast<uint8_t>((nibble & ~(0x0Fu << 4)) | ((span.z & 0x0Fu) << 4));
-                }
+                writeZ(i);
             }
         }
     }
@@ -2362,11 +2559,62 @@ namespace
             else
                 fn(vram, dbp, dbw, x, y, value);
         }
+
+        // count 32-bit pixels from src to (x.., y): the same writes as
+        // operator() one by one, with the row part worked out once and
+        // adjacent word pairs copied together.
+        void row32(uint32_t x, uint32_t y, const uint8_t *src, uint32_t count) const
+        {
+            if (!fast || surface.kind != PixelKind::P32)
+            {
+                for (uint32_t i = 0; i < count; ++i)
+                {
+                    uint32_t value;
+                    std::memcpy(&value, src + i * 4u, 4u);
+                    (*this)(x + i, y, value);
+                }
+                return;
+            }
+            constexpr uint32_t kMem = static_cast<uint32_t>(GSMem::MEMORY_SIZE);
+            const SurfaceRow row(surface, y);
+            const bool pairs = surfacePairsAdjacent(surface);
+            uint32_t i = 0;
+            while (i < count)
+            {
+                const uint32_t pix = row.pixel(x + i);
+                if (pairs && ((x + i) % 2u) == 0u && i + 1u < count)
+                {
+                    std::memcpy(vram + ((pix * 4u) & (kMem - 8u)), src + i * 4u, 8u);
+                    i += 2u;
+                }
+                else
+                {
+                    std::memcpy(vram + ((pix * 4u) & (kMem - 4u)), src + i * 4u, 4u);
+                    ++i;
+                }
+            }
+        }
     };
 
     struct AllRows
     {
         bool operator()(uint32_t) const { return true; }
+    };
+
+    // Optional unpackUpload hook for 32-bit row runs.
+    struct NoRow32
+    {
+        static constexpr bool enabled = false;
+        void operator()(uint32_t, uint32_t, const uint8_t *, uint32_t) const {}
+    };
+
+    // UploadWriter::row32 as unpackUpload's 32-bit row hook (rows already
+    // passed keepRow).
+    struct Row32Writer
+    {
+        static constexpr bool enabled = true;
+        const UploadWriter &writer;
+        void operator()(uint32_t x, uint32_t y, const uint8_t *src, uint32_t count) const { writer.row32(x, y, src, count); }
     };
 
     // Unpacks one chunk of a host-to-local transfer, calling write(x, y, value)
@@ -2375,9 +2623,9 @@ namespace
     // keepRow(y) false lets 32-bit row runs be skipped whole (a raster thread
     // writes only the rows it owns); write must still reject those rows, as
     // the other formats go pixel by pixel.
-    template <typename Write, typename KeepRow = AllRows>
+    template <typename Write, typename KeepRow = AllRows, typename Row32 = NoRow32>
     void unpackUpload(const GSTransferCommand &transfer, GSTransferSnapshot &state,
-                      const uint8_t *data, uint32_t sizeBytes, Write &&write, KeepRow keepRow = {})
+                      const uint8_t *data, uint32_t sizeBytes, Write &&write, KeepRow keepRow = {}, Row32 row32 = {})
     {
         const uint8_t dpsm = transfer.bitbltbuf.dpsm;
         const uint32_t rrw = transfer.trxreg.rrw;
@@ -2413,7 +2661,12 @@ namespace
                 // until the row (or the transfer) ends.
                 const uint32_t rowLeft = rrw - (state.copiedPixels % rrw);
                 const uint32_t count = std::min({(sizeBytes - offset) / 4u, rowLeft, state.totalPixels - state.copiedPixels});
-                if (keepRow(state.y))
+                if constexpr (Row32::enabled)
+                {
+                    if (keepRow(state.y))
+                        row32(state.x, state.y, data + offset, count);
+                }
+                else if (keepRow(state.y))
                 {
                     for (uint32_t i = 0; i < count; ++i)
                     {
@@ -2492,7 +2745,7 @@ void GSCpuBackend::UploadImage(const uint8_t *data, uint32_t sizeBytes)
         return;
 
     const UploadWriter write(m_vram, m_writeVramFuncs.data(), m_transfer, m_vramSize);
-    unpackUpload(m_transfer, m_transferState, data, sizeBytes, write);
+    unpackUpload(m_transfer, m_transferState, data, sizeBytes, write, AllRows{}, Row32Writer{write});
 }
 
 void GSCpuBackend::PerformLocalToLocalTransfer()
@@ -3202,7 +3455,8 @@ struct GSCpuBackend::RasterThreads
                              if (ownsRow(static_cast<int>(y), band, bands))
                                  write(x, y, value);
                          },
-                         [&](uint32_t y) { return ownsRow(static_cast<int>(y), band, bands); });
+                         [&](uint32_t y) { return ownsRow(static_cast<int>(y), band, bands); },
+                         Row32Writer{write});
         }
     }
 

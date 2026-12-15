@@ -2962,6 +2962,43 @@ bool GSCpuBackend::CopyFrameToHostRgba(const GSFrameReg &frame,
     {
         const bool p16 = surface.kind == PixelKind::P16;
         const bool opaque = !preserveAlpha || frame.psm == GS_PSM_CT24;
+        if (!p16 && surfacePairsAdjacent(surface))
+        {
+            // 32-bit words: what surface.read gives (P24 drops the top
+            // byte, which opaque then sets), two at a time where x is even.
+            constexpr uint32_t kMem = static_cast<uint32_t>(GSMem::MEMORY_SIZE);
+            const uint32_t keep = surface.kind == PixelKind::P24 ? 0x00FFFFFFu : 0xFFFFFFFFu;
+            const uint32_t set = opaque ? 0xFF000000u : 0u;
+            const uint64_t keep2 = keep | (uint64_t(keep) << 32), set2 = set | (uint64_t(set) << 32);
+            for (uint32_t y = 0; y < height; ++y)
+            {
+                uint8_t *dst = outPixels.data() + y * kHostFrameWidth * 4u;
+                const SurfaceRow row(surface, sourceOriginY + (doubleSourceRows ? (y >> 1u) : y));
+                uint32_t x = 0;
+                while (x < width)
+                {
+                    const uint32_t sx = sourceOriginX + x;
+                    const uint32_t pix = row.pixel(sx);
+                    if ((sx % 2u) == 0u && x + 1u < width)
+                    {
+                        uint64_t v;
+                        std::memcpy(&v, m_vram + ((pix * 4u) & (kMem - 8u)), 8u);
+                        v = (v & keep2) | set2;
+                        std::memcpy(dst + x * 4u, &v, 8u);
+                        x += 2u;
+                    }
+                    else
+                    {
+                        uint32_t v;
+                        std::memcpy(&v, m_vram + ((pix * 4u) & (kMem - 4u)), 4u);
+                        v = (v & keep) | set;
+                        std::memcpy(dst + x * 4u, &v, 4u);
+                        ++x;
+                    }
+                }
+            }
+            return true;
+        }
         for (uint32_t y = 0; y < height; ++y)
         {
             uint8_t *dst = outPixels.data() + y * kHostFrameWidth * 4u;
@@ -3187,6 +3224,62 @@ PresentationFrame GSCpuBackend::PresentFromLocalMemory(const GSPresentationReque
         // fallback looks at the rows it got.
         const bool sameRead = sameReadSource && origin1.y == origin2.y && width1 == width2 &&
                               (height1 == height2 || (height2 < height1 && displayFrame1.fbp != 0u));
+        // Same rows of one buffer (not buffer 0, whose black-frame fallback
+        // may pick a different source per circuit).
+        const bool oneSource = sameReadSource && origin1.y == origin2.y && width1 == width2 && displayFrame1.fbp != 0u;
+        if (oneSource && !pmode.slbg && height2 >= height1)
+        {
+            // Circuit 2 is copied as is and circuit 1 blends equal colours
+            // over it, so the picture is circuit 2's rows (DQ8: 511 and 512).
+            if (copySource(displayFrame2, origin2, width2, height2, false, true, selected2, result.pixels, preferred2))
+            {
+                result.width = width2;
+                result.height = height2;
+                normalizePresentationAlpha(result.pixels, result.width, result.height);
+                result.displayFbp = displayFrame1.fbp;
+                result.sourceFbp = selected2.fbp;
+                return result;
+            }
+            result.pixels.clear();
+        }
+        if (sameRead && !pmode.slbg)
+        {
+            // Rows both circuits show come out as circuit 1's pixels (equal
+            // colours, and either alpha is the same one); rows only circuit
+            // 1 shows are it blended over the background. Straight into the
+            // result, as the merge below would make them.
+            if (copySource(displayFrame1, origin1, width1, height1, false, true, selected1, result.pixels, preferred1))
+            {
+                result.width = width1;
+                result.height = height1;
+                const uint8_t bgR = static_cast<uint8_t>(request.bgcolor);
+                const uint8_t bgG = static_cast<uint8_t>(request.bgcolor >> 8u);
+                const uint8_t bgB = static_cast<uint8_t>(request.bgcolor >> 16u);
+                for (uint32_t y = height2; y < height1; ++y)
+                    for (uint32_t x = 0; x < width1; ++x)
+                    {
+                        uint8_t *dst = result.pixels.data() + (y * kHostFrameWidth + x) * 4u;
+                        const uint8_t src[4] = {dst[0], dst[1], dst[2], dst[3]};
+                        dst[0] = bgR;
+                        dst[1] = bgG;
+                        dst[2] = bgB;
+                        dst[3] = pmode.alp;
+                        if (src[0] != dst[0] || src[1] != dst[1] || src[2] != dst[2])
+                        {
+                            const uint32_t factor = pmode.mmod ? pmode.alp : std::min<uint32_t>(255u, static_cast<uint32_t>(src[3]) * 2u);
+                            dst[0] = blendPresentationChannel(src[0], dst[0], factor);
+                            dst[1] = blendPresentationChannel(src[1], dst[1], factor);
+                            dst[2] = blendPresentationChannel(src[2], dst[2], factor);
+                        }
+                        dst[3] = pmode.amod ? dst[3] : src[3];
+                    }
+                normalizePresentationAlpha(result.pixels, result.width, result.height);
+                result.displayFbp = displayFrame1.fbp;
+                result.sourceFbp = selected1.fbp;
+                return result;
+            }
+            result.pixels.clear();
+        }
         bool copied = copySource(displayFrame1, origin1, width1, height1, false, true, selected1, crt1, preferred1);
         if (copied && sameRead)
         {

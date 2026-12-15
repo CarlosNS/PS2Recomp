@@ -2539,7 +2539,12 @@ void EeScheduler::processDueDeadlines()
         std::chrono::steady_clock::time_point pacingDeadline{};
         {
             std::unique_lock lock(m_eventMutex);
-            const auto now = pacingNow();
+            // Events due on the EE clock alone (IOP reply delays, ~100 a
+            // frame) carry the earliest host time point; when only those are
+            // due, every candidate is due at any wall time and the clock
+            // reads (a lock and clock_gettime each) can be skipped.
+            constexpr std::chrono::steady_clock::time_point kEeClockOnly{std::chrono::steady_clock::duration{1}};
+            bool needWallClock = false;
             for (const ScheduledEvent &item : m_deadlines)
             {
                 if (item.deadlineCycle <= m_eeCycle &&
@@ -2548,7 +2553,10 @@ void EeScheduler::processDueDeadlines()
                 {
                     pacingDeadline = item.hostDeadline;
                 }
+                if (item.deadlineCycle <= m_eeCycle && item.hostDeadline > kEeClockOnly)
+                    needWallClock = true;
             }
+            const auto now = needWallClock ? pacingNow() : std::chrono::steady_clock::time_point::max();
 
             if (pacingDeadline == std::chrono::steady_clock::time_point{})
             {
@@ -2570,7 +2578,7 @@ void EeScheduler::processDueDeadlines()
                 }
             }
 
-            const auto pacedNow = pacingNow();
+            const auto pacedNow = needWallClock ? pacingNow() : std::chrono::steady_clock::time_point::max();
             auto firstFuture = std::partition(m_deadlines.begin(), m_deadlines.end(),
                                               [this, pacedNow](const ScheduledEvent &item)
                                               { return item.deadlineCycle <= m_eeCycle &&

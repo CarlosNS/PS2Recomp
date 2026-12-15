@@ -9,6 +9,7 @@
 #include "runtime/ps2_pad_host.h"
 #include "runtime/ee_scheduler.h"
 #include "ThreadNaming.h"
+#include "ThreadPlacement.h"
 #include "Kernel/Stubs/Audio.h"
 #include "Kernel/Stubs/GS.h"
 #include "Kernel/Stubs/MPEG.h"
@@ -2573,6 +2574,7 @@ void PS2Runtime::run()
     std::thread gameThread([&]()
                            {
         ThreadNaming::SetCurrentThreadName("GameThread");
+        ThreadPlacement::apply(ThreadPlacement::Role::Game);
         try
         {
             m_eeScheduler->reset(m_memory.getRDRAM(), m_cpuContext);

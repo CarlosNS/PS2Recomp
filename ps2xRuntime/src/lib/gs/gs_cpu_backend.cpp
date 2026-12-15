@@ -12,6 +12,7 @@
 #include <climits>
 #include <bitset>
 #include <condition_variable>
+#include "ThreadPlacement.h"
 #include <cstdlib>
 #include <thread>
 #if defined(__linux__)
@@ -2363,12 +2364,20 @@ namespace
         }
     };
 
+    struct AllRows
+    {
+        bool operator()(uint32_t) const { return true; }
+    };
+
     // Unpacks one chunk of a host-to-local transfer, calling write(x, y, value)
     // for each pixel and advancing state. Pure on the transfer, so the
     // producer can advance its state while a raster job does the writing.
-    template <typename Write>
+    // keepRow(y) false lets 32-bit row runs be skipped whole (a raster thread
+    // writes only the rows it owns); write must still reject those rows, as
+    // the other formats go pixel by pixel.
+    template <typename Write, typename KeepRow = AllRows>
     void unpackUpload(const GSTransferCommand &transfer, GSTransferSnapshot &state,
-                      const uint8_t *data, uint32_t sizeBytes, Write &&write)
+                      const uint8_t *data, uint32_t sizeBytes, Write &&write, KeepRow keepRow = {})
     {
         const uint8_t dpsm = transfer.bitbltbuf.dpsm;
         const uint32_t rrw = transfer.trxreg.rrw;
@@ -2404,11 +2413,14 @@ namespace
                 // until the row (or the transfer) ends.
                 const uint32_t rowLeft = rrw - (state.copiedPixels % rrw);
                 const uint32_t count = std::min({(sizeBytes - offset) / 4u, rowLeft, state.totalPixels - state.copiedPixels});
-                for (uint32_t i = 0; i < count; ++i)
+                if (keepRow(state.y))
                 {
-                    uint32_t value = 0u;
-                    std::memcpy(&value, data + offset + i * 4u, sizeof(value));
-                    write(state.x + i, state.y, value);
+                    for (uint32_t i = 0; i < count; ++i)
+                    {
+                        uint32_t value = 0u;
+                        std::memcpy(&value, data + offset + i * 4u, sizeof(value));
+                        write(state.x + i, state.y, value);
+                    }
                 }
                 offset += count * 4u;
                 advancePixel(count);
@@ -3141,6 +3153,7 @@ struct GSCpuBackend::RasterThreads
         std::snprintf(name, sizeof(name), "GSRaster%d", band);
         pthread_setname_np(pthread_self(), name);
 #endif
+        ThreadPlacement::apply(ThreadPlacement::Role::Other);
         uint64_t next = 0u;
         for (;;)
         {
@@ -3188,7 +3201,8 @@ struct GSCpuBackend::RasterThreads
                          {
                              if (ownsRow(static_cast<int>(y), band, bands))
                                  write(x, y, value);
-                         });
+                         },
+                         [&](uint32_t y) { return ownsRow(static_cast<int>(y), band, bands); });
         }
     }
 

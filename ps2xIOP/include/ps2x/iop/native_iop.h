@@ -36,6 +36,11 @@ namespace ps2x::iop
         bool call(uint32_t sid, uint32_t function, uint32_t sendAddress, uint32_t sendSize,
                   uint32_t receiveAddress, uint32_t receiveSize);
 
+        // True when this thread's last call() was answered from the query
+        // cache (PS2X_IOP_QUERY_RPC): the IOP provably had nothing new to say.
+        // Reading clears it.
+        static bool takeLastCallCached() noexcept;
+
         // IOP memory as the EE sees it through SIF DMA and the IOP heap calls.
         bool write(uint32_t address, const void *data, uint32_t size);
         bool read(uint32_t address, void *data, uint32_t size);

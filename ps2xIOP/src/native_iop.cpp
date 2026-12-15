@@ -50,6 +50,7 @@ namespace ps2x::iop
             }
         };
         IopCallStats s_iopCallStats;
+        thread_local bool t_takeLastCallCached = false;
 
         // PS2X_IOP_QUERY_RPC="sid:function,...": RPCs that only read IOP
         // state (a status poll, say). Between two of them with the same
@@ -237,6 +238,7 @@ namespace ps2x::iop
         request->receiveSize = receiveSize;
 
         IopCallStats &stats = s_iopCallStats;
+        t_takeLastCallCached = false;
         const auto t0 = stats.enabled ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
         std::unique_lock lock(m_impl->mutex);
         const auto t1 = stats.enabled ? std::chrono::steady_clock::now() : t0;
@@ -258,6 +260,7 @@ namespace ps2x::iop
             hit = query != nullptr && query->valid && query->generation == m_impl->generation;
             if (hit && !m_impl->queryVerify)
             {
+                t_takeLastCallCached = true;
                 if (receiveSize != 0u && receiveAddress != 0u)
                     m_impl->host.writeGuest(receiveAddress, query->reply.data(), receiveSize);
                 if (stats.enabled)
@@ -345,6 +348,11 @@ namespace ps2x::iop
             stats.report(t3);
         }
         return request->done;
+    }
+
+    bool NativeIop::takeLastCallCached() noexcept
+    {
+        return t_takeLastCallCached;
     }
 
     bool NativeIop::write(uint32_t address, const void *data, uint32_t size)

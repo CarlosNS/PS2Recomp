@@ -436,12 +436,49 @@ namespace
 
     void normalizePresentationAlpha(std::vector<uint8_t> &pixels, uint32_t width, uint32_t height)
     {
+        // Byte 3 of each RGBA word, set word-wise (vectorises).
         for (uint32_t y = 0; y < height; ++y)
         {
             uint8_t *row = pixels.data() + y * kHostFrameWidth * 4u;
             for (uint32_t x = 0; x < width; ++x)
-                row[x * 4u + 3u] = 255u;
+            {
+                uint32_t v;
+                std::memcpy(&v, row + x * 4u, 4u);
+                v |= 0xFF000000u;
+                std::memcpy(row + x * 4u, &v, 4u);
+            }
         }
+    }
+
+    thread_local std::vector<uint8_t> t_spareHostFrame;
+
+    // outPixels as assign(kHostFrameWidth * kHostFrameHeight * 4, 0) would
+    // leave it, except that the rows [0, height) up to width are left for
+    // the caller to write: a recycled buffer when there is one, and only the
+    // parts no pixel is written to cleared.
+    void prepareHostFrame(std::vector<uint8_t> &outPixels, uint32_t width, uint32_t height)
+    {
+        constexpr size_t kBytes = static_cast<size_t>(kHostFrameWidth) * kHostFrameHeight * 4u;
+        if (width > kHostFrameWidth || height > kHostFrameHeight)
+        {
+            outPixels.assign(kBytes, 0u);
+            return;
+        }
+        if (outPixels.size() != kBytes)
+        {
+            if (t_spareHostFrame.size() == kBytes)
+                outPixels.swap(t_spareHostFrame);
+            else
+            {
+                outPixels.assign(kBytes, 0u);
+                return;
+            }
+        }
+        const size_t pitch = static_cast<size_t>(kHostFrameWidth) * 4u;
+        if (width < kHostFrameWidth)
+            for (uint32_t y = 0; y < height; ++y)
+                std::memset(outPixels.data() + y * pitch + width * 4u, 0, pitch - width * 4u);
+        std::memset(outPixels.data() + height * pitch, 0, kBytes - height * pitch);
     }
 
     uint8_t blendPresentationChannel(uint8_t src, uint8_t dst, uint32_t factor)
@@ -3406,7 +3443,8 @@ bool GSCpuBackend::CopyFrameToHostRgba(const GSFrameReg &frame,
     if (!m_vram || m_vramSize == 0u)
         return false;
 
-    outPixels.assign(kHostFrameWidth * kHostFrameHeight * 4u, 0u);
+    // Every path below writes all of rows [0, height) up to width.
+    prepareHostFrame(outPixels, width, height);
     const uint32_t baseBytes = frameBaseIsPages ? frame.fbp * 8192u : frame.fbp * 256u;
     const uint32_t basePtr = frameBaseIsPages ? GSInternal::framePageBaseToBlock(frame.fbp) : frame.fbp;
     const uint32_t fbw = frame.fbw ? frame.fbw : kHostFrameWidth / 64u;
@@ -3541,6 +3579,12 @@ bool GSCpuBackend::CopyFrameToHostRgba(const GSFrameReg &frame,
         }
     }
     return true;
+}
+
+void GSCpuBackend::RecycleHostFrame(std::vector<uint8_t> &&pixels)
+{
+    if (pixels.size() == static_cast<size_t>(kHostFrameWidth) * kHostFrameHeight * 4u)
+        t_spareHostFrame = std::move(pixels);
 }
 
 PresentationFrame GSCpuBackend::Present(const GSPresentationRequest &request)

@@ -148,13 +148,15 @@ public:
     // sourceFbp, usedPreferred) on the latched host frame in place, under
     // the presentation lock, instead of copying it out. False (visit not
     // called) when there is no latched host frame.
+    // minBytes: the buffer must hold at least that many bytes.
     template <typename Visit>
-    bool visitLatchedHostPresentationFrame(Visit &&visit) const
+    bool visitLatchedHostPresentationFrame(Visit &&visit, size_t minBytes = 0u) const
     {
         std::lock_guard<std::mutex> lock(m_presentationMutex);
         if (!m_hasHostPresentationFrame || m_hostPresentationFrame.empty() ||
             static_cast<size_t>(m_hostPresentationRowPitchBytes) * m_hostPresentationHeight >
-                m_hostPresentationFrame.size())
+                m_hostPresentationFrame.size() ||
+            m_hostPresentationFrame.size() < minBytes)
             return false;
         visit(m_hostPresentationFrame.data(), m_hostPresentationWidth, m_hostPresentationHeight,
               m_hostPresentationRowPitchBytes, m_hostPresentationDisplayFbp, m_hostPresentationSourceFbp,

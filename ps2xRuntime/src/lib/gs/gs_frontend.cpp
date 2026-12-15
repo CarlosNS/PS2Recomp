@@ -704,10 +704,12 @@ void GS::latchHostPresentationFrame()
     const bool usedPreferred = frame.usedPreferred;
     {
         std::lock_guard<std::mutex> presentationLock(m_presentationMutex);
+        std::vector<uint8_t> shown = std::move(m_hostPresentationFrame);
         if (hasHostFrame)
             m_hostPresentationFrame = std::move(frame.pixels);
         else
             m_hostPresentationFrame.clear();
+        GSCpuBackend::RecycleHostFrame(std::move(shown));
         m_hostPresentationWidth = hasHostFrame ? width : 0u;
         m_hostPresentationHeight = hasHostFrame ? height : 0u;
         m_hostPresentationRowPitchBytes = hasHostFrame ? rowPitchBytes : 0u;

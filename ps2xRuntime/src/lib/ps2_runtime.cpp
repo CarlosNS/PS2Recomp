@@ -444,19 +444,41 @@ static void UploadFrame(Texture2D &tex, PS2Runtime *rt, uint32_t &outWidth, uint
     }
     s_uploadedGeneration = generation;
 
-    // Same size as the last full upload, rows already the texture's width:
-    // the texture outside the frame is still black from that upload, so
-    // send the frame's rows straight from the latched buffer (no copies).
-    static uint32_t s_fullWidth = 0u, s_fullHeight = 0u;
+    // The latched frame is already the texture's layout: FB_WIDTH-pixel
+    // rows, FB_HEIGHT of them, black (zero) past the frame's width and
+    // height, which is what the copy below would build. Send it as is.
     bool uploadedInPlace = false;
     rt->gs().visitLatchedHostPresentationFrame(
         [&](const uint8_t *pixels, uint32_t width, uint32_t height, uint32_t rowPitchBytes,
             uint32_t displayFbp, uint32_t sourceFbp, bool usedPreferred)
         {
-            if (width != static_cast<uint32_t>(FB_WIDTH) || height == 0u || height > static_cast<uint32_t>(FB_HEIGHT) ||
-                rowPitchBytes != width * 4u || width != s_fullWidth || height != s_fullHeight)
+            constexpr size_t kTextureBytes = static_cast<size_t>(FB_WIDTH) * FB_HEIGHT * 4u;
+            if (width == 0u || height == 0u || width > static_cast<uint32_t>(FB_WIDTH) ||
+                height > static_cast<uint32_t>(FB_HEIGHT) || rowPitchBytes != static_cast<uint32_t>(FB_WIDTH) * 4u ||
+                s_uploadBuffer.size() != kTextureBytes)
                 return;
-            UpdateTextureRec(tex, Rectangle{0.0f, 0.0f, static_cast<float>(width), static_cast<float>(height)}, pixels);
+            static const bool verify = [] {
+                const char *value = std::getenv("PS2X_UPLOAD_VERIFY");
+                return value && value[0] == '1';
+            }();
+            if (verify)
+            {
+                const size_t pitch = static_cast<size_t>(FB_WIDTH) * 4u;
+                for (size_t y = 0; y < static_cast<size_t>(FB_HEIGHT); ++y)
+                    for (size_t b = (y < height ? width * 4u : 0u); b < pitch; ++b)
+                        if (pixels[y * pitch + b] != 0u)
+                        {
+                            std::fprintf(stderr, "[frame:upload] verify: padding byte %zu of row %zu is not black\n", b, y);
+                            return;
+                        }
+            }
+            UpdateTexture(tex, pixels);
+            static bool s_announced = false;
+            if (!s_announced)
+            {
+                s_announced = true;
+                std::fprintf(stderr, "[frame:upload] latched %ux%u frames go to the texture as they are\n", width, height);
+            }
             s_lastDisplayFbp = displayFbp;
             s_lastSourceFbp = sourceFbp;
             s_lastPreferred = usedPreferred;
@@ -465,7 +487,8 @@ static void UploadFrame(Texture2D &tex, PS2Runtime *rt, uint32_t &outWidth, uint
             outWidth = width;
             outHeight = height;
             uploadedInPlace = true;
-        });
+        },
+        static_cast<size_t>(FB_WIDTH) * FB_HEIGHT * 4u);
     if (uploadedInPlace)
     {
         s_hasUploadedFrame = true;
@@ -485,7 +508,6 @@ static void UploadFrame(Texture2D &tex, PS2Runtime *rt, uint32_t &outWidth, uint
                                                    &sourceFbp,
                                                    &usedPreferredDisplaySource))
     {
-        s_fullWidth = s_fullHeight = 0u;
         Image blank = GenImageColor(FB_WIDTH, FB_HEIGHT, MAGENTA);
         UpdateTexture(tex, blank.data);
         UnloadImage(blank);
@@ -551,8 +573,6 @@ static void UploadFrame(Texture2D &tex, PS2Runtime *rt, uint32_t &outWidth, uint
     UpdateTexture(tex, s_uploadBuffer.data());
     outWidth = width;
     outHeight = height;
-    s_fullWidth = (copiedRows != 0u && copiedRows == height) ? width : 0u;
-    s_fullHeight = (copiedRows != 0u && copiedRows == height) ? height : 0u;
     s_hasUploadedFrame = true;
 }
 

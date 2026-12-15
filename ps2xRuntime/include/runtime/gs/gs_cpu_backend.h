@@ -46,6 +46,11 @@ public:
     void SnapshotVram(std::vector<uint8_t> &out) const override;
     GSTransferSnapshot GetTransferSnapshot() const override;
 
+    // Hands a host frame buffer that is no longer shown back for the next
+    // presentation on this thread, so a frame does not allocate (and the
+    // kernel zero) 1.3 MB each time.
+    static void RecycleHostFrame(std::vector<uint8_t> &&pixels);
+
 private:
     void ResetUnlocked();
     void DrainUnlocked() const;

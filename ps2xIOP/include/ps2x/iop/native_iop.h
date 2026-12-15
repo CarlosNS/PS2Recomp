@@ -47,8 +47,18 @@ namespace ps2x::iop
         uint32_t allocate(uint32_t size);
         void release(uint32_t address);
 
-        // Fill interleaved 48 kHz stereo frames, running the IOP in step.
-        void render(int16_t *frames, uint32_t count);
+        // Fill up to count interleaved 48 kHz stereo frames, running the IOP
+        // in step, and return how many were made. Once the EE reports its
+        // clock (setGuestClock), the IOP never runs more than about one frame
+        // ahead of the game: a game that falls behind real time (slow device,
+        // loading stall) would otherwise find its sound buffers played past
+        // the data it had written (dropouts, stale memory played as noise).
+        uint32_t render(int16_t *frames, uint32_t count);
+        // The EE's emulated time in 48 kHz samples, reported at each vblank.
+        void setGuestClock(uint64_t samples);
+        // Samples the IOP has produced so far: how far the game's sound has
+        // actually played. Any thread, no lock.
+        uint64_t samplesProduced() const noexcept;
         // Nanoseconds the last render() on this thread waited for the IOP lock
         // (held by EE-side RPC calls, writes and reads).
         static uint64_t lastRenderLockWaitNs() noexcept;

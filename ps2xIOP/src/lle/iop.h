@@ -6,6 +6,7 @@
 #include "spu2.h"
 
 #include <array>
+#include <cstdio>
 #include <cstdint>
 #include <deque>
 #include <functional>
@@ -188,6 +189,11 @@ namespace ps2x::iop::lle
 #define PS2X_IOP_HANDLER(name) void name(CpuContext &c);
 #include "kernel_handlers.inc"
 #undef PS2X_IOP_HANDLER
+
+        // PS2X_SPU_TRACE=file: a text log of sound DMA and output levels.
+        void traceLine(const char *format, ...);
+        std::FILE *m_trace = nullptr;
+        Spu2::Probe m_probe;
 
         EeLink &m_ee;
         Bus m_bus;

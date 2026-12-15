@@ -2,6 +2,7 @@
 #include "MPEG.h"
 #include "runtime/ee_scheduler.h"
 #include "runtime/video_mode.h"
+#include "runtime/ps2_native_iop.h"
 
 #if !defined(PS2X_HAS_FFMPEG)
 #define PS2X_HAS_FFMPEG 1
@@ -606,7 +607,18 @@ namespace ps2_stubs
             // has played; see mpegDemuxBackpressured.
             int64_t firstAudioPts90k = -1;
             int64_t lastAudioPts90k = -1;
-            std::chrono::steady_clock::time_point firstAudioTime{};
+            // How far sound had played at the first audio packet and now
+            // (beginDemuxCall), in 90 kHz units. Real time overstates it when
+            // the game runs below full speed.
+            int64_t firstAudioSound90k = -1;
+            int64_t soundNow90k = -1;
+            // Bytes at the front of pssBuffer that earlier demux calls already
+            // reported as consumed; the rest came in with the current call.
+            size_t pssOldBytes = 0u;
+            // Set when the current call stopped at an audio packet too far
+            // ahead; the bytes after it go back to the game's ring.
+            bool audioStopped = false;
+            size_t pssGivenBack = 0u;
         };
 
         struct MpegStreamCallbackEvent
@@ -1314,6 +1326,7 @@ namespace ps2_stubs
             }
 
             buffer.erase(buffer.begin(), buffer.begin() + static_cast<std::ptrdiff_t>(clamped));
+            playback.pssOldBytes -= std::min(playback.pssOldBytes, clamped);
             if (guestAddrs.size() >= clamped)
             {
                 guestAddrs.erase(guestAddrs.begin(), guestAddrs.begin() + static_cast<std::ptrdiff_t>(clamped));
@@ -1363,6 +1376,16 @@ namespace ps2_stubs
             {
                 callbackEvents.push_back(std::move(event));
             }
+        }
+
+        // True when audio up to pts would be further ahead of what has played
+        // than the game's buffer allows.
+        bool mpegAudioLeadExceeded(const MpegPlaybackState &playback, int64_t pts90k)
+        {
+            if (playback.firstAudioPts90k < 0 || playback.firstAudioSound90k < 0 || playback.soundNow90k < 0)
+                return false;
+            const int64_t played = playback.firstAudioPts90k + (playback.soundNow90k - playback.firstAudioSound90k);
+            return mpegPtsDelta90k(played, pts90k) > kMaxAudioLead90k;
         }
 
         void processPssBuffer(uint32_t mpegAddr,
@@ -1536,12 +1559,28 @@ namespace ps2_stubs
                 {
                     const MpegPesHeader pes = parsePesHeader(buffer.data(), packetEnd);
                     const size_t payloadStart = pes.payloadOffset;
+                    // One demux call can carry more sound than DQ8's quarter
+                    // second buffer holds; what overflows it breaks its ring
+                    // and plays as noise. Once pictures are showing (before
+                    // that the game is still filling up), stop at a packet too
+                    // far ahead and hand the bytes from here on back to the
+                    // game's ring, as a demux that consumed less.
+                    if (!finalChunk && pes.pts90k >= 0 && playback.firstPresentedPts90k >= 0 &&
+                        mpegAudioLeadExceeded(playback, pes.pts90k))
+                    {
+                        const size_t keep = std::min(playback.pssOldBytes, buffer.size());
+                        playback.pssGivenBack += buffer.size() - keep;
+                        buffer.resize(keep);
+                        playback.pssGuestAddrs.resize(std::min(playback.pssGuestAddrs.size(), keep));
+                        playback.audioStopped = true;
+                        return;
+                    }
                     if (pes.pts90k >= 0)
                     {
                         if (playback.firstAudioPts90k < 0)
                         {
                             playback.firstAudioPts90k = pes.pts90k;
-                            playback.firstAudioTime = std::chrono::steady_clock::now();
+                            playback.firstAudioSound90k = playback.soundNow90k;
                         }
                         playback.lastAudioPts90k = pes.pts90k;
                     }
@@ -1599,6 +1638,29 @@ namespace ps2_stubs
             }
         }
 
+        // Before each demux call: how far sound has played, in 90 kHz units, by
+        // the native IOP's output when there is one (the game passes movie
+        // audio on to it), else by the game's vblanks; and a fresh account of
+        // what this call consumes.
+        void beginDemuxCall(MpegPlaybackState &playback, PS2Runtime *runtime)
+        {
+            uint64_t played = 0u;
+            if (ps2_native_iop::soundPlayed(played))
+            {
+                playback.soundNow90k = static_cast<int64_t>(played * 15u / 8u);
+            }
+            else
+            {
+                const auto &rate = ps2x::videoFieldRate();
+                playback.soundNow90k = static_cast<int64_t>(
+                    runtime->memory().gs().vsyncTick.load(std::memory_order_acquire) * 90000u * rate.denominator /
+                    rate.numerator);
+            }
+            playback.pssOldBytes = playback.pssBuffer.size();
+            playback.audioStopped = false;
+            playback.pssGivenBack = 0u;
+        }
+
         bool mpegDemuxBackpressured(const MpegPlaybackState &playback)
         {
             // Let EOF finalization drain any tail that is already in the guest
@@ -1619,16 +1681,10 @@ namespace ps2_stubs
             // and the old limit would fire on a queue that is nearly always
             // empty.
             // Audio goes to the game as it is demuxed, so stay a short lead ahead
-            // of what has played, by real time rather than by the pictures,
-            // which fall behind whenever decoding does.
-            bool audioAhead = false;
-            if (playback.firstAudioPts90k >= 0)
-            {
-                const auto elapsed = std::chrono::steady_clock::now() - playback.firstAudioTime;
-                const int64_t played = playback.firstAudioPts90k +
-                    std::chrono::duration_cast<std::chrono::microseconds>(elapsed).count() * 9 / 100;
-                audioAhead = mpegPtsDelta90k(played, playback.lastAudioPts90k) > kMaxAudioLead90k;
-            }
+            // of what has played (by the sound actually produced, not by the
+            // pictures, which fall behind whenever decoding does).
+            const bool audioAhead = playback.lastAudioPts90k >= 0 &&
+                                    mpegAudioLeadExceeded(playback, playback.lastAudioPts90k);
             return !g_mpeg_stub_state.currentCdStreamEofSeen &&
                    (audioAhead || playback.pendingEsBytes >= mpegMaxPendingEsBytes() ||
                     playback.decodedFrames.size() >= kMaxDecodedPicturesAhead);
@@ -1656,6 +1712,12 @@ namespace ps2_stubs
         {
             if (!data || size == 0)
             {
+                return;
+            }
+            if (playback.audioStopped)
+            {
+                // Everything after the stop goes back to the game.
+                playback.pssGivenBack += size;
                 return;
             }
 
@@ -2491,11 +2553,13 @@ namespace ps2_stubs
         {
             std::lock_guard<std::mutex> lock(g_mpeg_stub_mutex);
             MpegPlaybackState &playback = getPlaybackState(mpegAddr);
+            beginDemuxCall(playback, runtime);
             decodedBefore = playback.decodedFrames.size();
             backpressured = mpegDemuxBackpressured(playback);
             if (!backpressured)
             {
                 consumed = appendGuestBytes(mpegAddr, playback, rdram, dataAddr, byteCount, callbackEvents);
+                consumed -= std::min(consumed, playback.pssGivenBack);
                 recordCdStreamBytesDemuxedUnlocked(consumed, completedMpegIds, eofChanged);
                 // Enough to wake a consumer parked in sceMpegGetPicture; it
                 // stops as soon as one picture exists, so the decode rate still
@@ -2592,6 +2656,7 @@ namespace ps2_stubs
         {
             std::lock_guard<std::mutex> lock(g_mpeg_stub_mutex);
             MpegPlaybackState &playback = getPlaybackState(mpegAddr);
+            beginDemuxCall(playback, runtime);
             decodedBefore = playback.decodedFrames.size();
             backpressured = mpegDemuxBackpressured(playback);
             if (!backpressured)
@@ -2605,6 +2670,7 @@ namespace ps2_stubs
                     ringBaseAddr,
                     ringSize,
                     callbackEvents);
+                consumed -= std::min(consumed, playback.pssGivenBack);
                 recordCdStreamBytesDemuxedUnlocked(consumed, completedMpegIds, eofChanged);
                 // Same reason as the non-ring variant: keep a parked
                 // sceMpegGetPicture wakeable without decoding ahead.

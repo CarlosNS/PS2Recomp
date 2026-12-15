@@ -43,6 +43,18 @@ namespace ps2x::iop::lle
 
         uint16_t *ram() { return m_ram.data(); }
 
+        // Diagnostics (PS2X_SPU_TRACE): per core, sums over the samples since
+        // the last reset of the voice mix and of the AutoDMA input, squared,
+        // and of the input's sample-to-sample jumps, to tell music from noise.
+        struct Probe
+        {
+            uint32_t samples = 0;
+            int64_t voiceSq[2]{}, inputSq[2]{}, inputJump[2]{};
+            int32_t lastInput[2]{};
+            uint32_t noiseVoices[2]{};
+        };
+        Probe *probe = nullptr;
+
     private:
         struct Envelope
         {

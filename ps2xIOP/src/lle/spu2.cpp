@@ -435,6 +435,19 @@ namespace ps2x::iop::lle
             wet[1] = clamp16(wet[1]);
 
             readInput(core);
+            if (probe)
+            {
+                probe->voiceSq[core] += static_cast<int64_t>(dry[0]) * dry[0] + static_cast<int64_t>(dry[1]) * dry[1];
+                probe->inputSq[core] += static_cast<int64_t>(c.inputL) * c.inputL + static_cast<int64_t>(c.inputR) * c.inputR;
+                probe->inputJump[core] += std::abs(c.inputL - probe->lastInput[core]);
+                probe->lastInput[core] = c.inputL;
+                uint32_t playing = 0;
+                for (int index = 0; index < 24; ++index)
+                    playing |= c.voices[index].envelope.phase != 0u ? 1u << index : 0u;
+                probe->noiseVoices[core] |= c.noise & playing;
+                if (core == 1)
+                    ++probe->samples;
+            }
             const uint32_t volumes = 0x760u + static_cast<uint32_t>(core) * 0x28u;
             const auto vol = [&](uint32_t offset) { return static_cast<int32_t>(static_cast<int16_t>(raw(volumes + offset))); };
             const int32_t input[2] = {scale(c.inputL, vol(kBvolL)), scale(c.inputR, vol(kBvolR))};

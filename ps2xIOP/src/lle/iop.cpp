@@ -1,6 +1,9 @@
 #include "iop.h"
 
 #include <algorithm>
+#include <cstdarg>
+#include <cstdlib>
+#include <cmath>
 #include <cstring>
 
 namespace ps2x::iop::lle
@@ -19,6 +22,12 @@ namespace ps2x::iop::lle
 
     Iop::Iop(EeLink &ee) : m_ee(ee), m_bus(*this), m_cpu(m_bus), m_spu2(*this)
     {
+        if (const char *path = std::getenv("PS2X_SPU_TRACE"); path && *path)
+        {
+            m_trace = std::fopen(path, "w");
+            if (m_trace)
+                m_spu2.probe = &m_probe;
+        }
         installKernel();
         uint8_t *ram = m_bus.ram();
         // Threads and handlers return here; the trap tells the kernel they are done.
@@ -85,10 +94,30 @@ namespace ps2x::iop::lle
             m_allocations.erase(address);
     }
 
+    void Iop::traceLine(const char *format, ...)
+    {
+        if (!m_trace)
+            return;
+        std::fprintf(m_trace, "%llu ", static_cast<unsigned long long>(m_cycle / kCyclesPerSample));
+        va_list args;
+        va_start(args, format);
+        std::vfprintf(m_trace, format, args);
+        va_end(args);
+        std::fputc('\n', m_trace);
+    }
+
     void Iop::writeMemory(uint32_t address, const void *data, uint32_t size)
     {
         address &= Bus::kRamBytes - 1u;
         size = std::min(size, Bus::kRamBytes - address);
+        if (m_trace && size >= 512u)
+        {
+            const auto *pcm = static_cast<const int16_t *>(data);
+            int64_t jump = 0;
+            for (uint32_t i = 1; i < size / 2u; ++i)
+                jump += std::abs(pcm[i] - pcm[i - 1]);
+            traceLine("eewrite %06x %u jump %lld", address, size, static_cast<long long>(jump / (size / 2u)));
+        }
         std::memcpy(m_bus.ram() + address, data, size);
     }
 
@@ -164,6 +193,8 @@ namespace ps2x::iop::lle
         if ((dma.chcr & 1u) != 0u && m_spu2.autoDmaEnabled(channel))
         {
             // AutoDMA: the SPU2 pulls 1 KiB at a time as it plays.
+            if (m_trace)
+                traceLine("autodma start core %d madr %06x bytes %u (left %u)", channel, dma.madr, bytes, dma.remaining);
             dma.remaining = bytes;
             return;
         }
@@ -185,6 +216,13 @@ namespace ps2x::iop::lle
         if ((dma.chcr & 0x01000000u) == 0u || dma.remaining < 1024u)
             return false;
         readMemory(dma.madr, block, 1024u);
+        if (m_trace)
+        {
+            int64_t jump = 0;
+            for (uint32_t i = 1; i < 256u; ++i)
+                jump += std::abs(static_cast<int16_t>(block[i]) - static_cast<int16_t>(block[i - 1]));
+            traceLine("fetch core %d madr %06x jump %lld", core, dma.madr, static_cast<long long>(jump / 255));
+        }
         dma.madr = (dma.madr + 1024u) & 0x00FFFFFFu;
         dma.remaining -= 1024u;
         if (dma.remaining < 1024u)
@@ -395,6 +433,18 @@ namespace ps2x::iop::lle
         runThreads(target > m_cycle ? target - m_cycle : 0u);
         m_cycle = std::max(m_cycle, target);
         m_spu2.tick(left, right);
+        if (m_trace && m_probe.samples >= 1024u)
+        {
+            const double n = 2.0 * m_probe.samples;
+            traceLine("level voices %.0f %.0f input %.0f %.0f jump %lld %lld noise %x %x",
+                      std::sqrt(m_probe.voiceSq[0] / n), std::sqrt(m_probe.voiceSq[1] / n),
+                      std::sqrt(m_probe.inputSq[0] / n), std::sqrt(m_probe.inputSq[1] / n),
+                      static_cast<long long>(m_probe.inputJump[0] / m_probe.samples),
+                      static_cast<long long>(m_probe.inputJump[1] / m_probe.samples), m_probe.noiseVoices[0],
+                      m_probe.noiseVoices[1]);
+            std::fflush(m_trace);
+            m_probe = {};
+        }
         serviceInterrupts();
     }
 

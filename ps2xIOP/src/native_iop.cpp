@@ -1,3 +1,4 @@
+#include <atomic>
 #include "ps2x/iop/native_iop.h"
 
 #include "lle/iop.h"
@@ -155,6 +156,15 @@ namespace ps2x::iop
         std::vector<std::string> modules;
         std::chrono::steady_clock::time_point lastRender{};
         bool rendered = false;
+        // Game clock (setGuestClock): samples rendered so far and the EE's
+        // time at its last vblank, both in 48 kHz samples. Zero guest time
+        // means the EE never reported one; render then runs free. RPCs
+        // waiting for IOP time hold the EE still, so they lift the limit.
+        uint64_t renderedSamples = 0;
+        uint64_t guestSamples = 0;
+        uint32_t rpcWaiting = 0;
+        bool guestAligned = false;
+        std::atomic<uint64_t> producedTotal{0};
         bool loaded = false;
     };
 
@@ -291,6 +301,8 @@ namespace ps2x::iop
             {
                 if (!waited && stats.enabled)
                     t2 = std::chrono::steady_clock::now();
+                if (!waited)
+                    ++m_impl->rpcWaiting;
                 waited = true;
                 if (m_impl->audioRunning())
                     m_impl->progressed.wait_for(lock, std::chrono::milliseconds(20));
@@ -299,6 +311,8 @@ namespace ps2x::iop
                 m_impl->iop.settle();
             }
         }
+        if (waited)
+            --m_impl->rpcWaiting;
         if (!request->done)
             m_impl->host.log(LogLevel::Warning, "[iop] RPC to " + std::to_string(sid) + " timed out");
 
@@ -394,8 +408,20 @@ namespace ps2x::iop
         return t_renderLockWaitNs;
     }
 
-    void NativeIop::render(int16_t *frames, uint32_t count)
+    uint64_t NativeIop::samplesProduced() const noexcept
     {
+        return m_impl->producedTotal.load(std::memory_order_relaxed);
+    }
+
+    void NativeIop::setGuestClock(uint64_t samples)
+    {
+        std::lock_guard lock(m_impl->mutex);
+        m_impl->guestSamples = std::max(m_impl->guestSamples, samples);
+    }
+
+    uint32_t NativeIop::render(int16_t *frames, uint32_t count)
+    {
+        uint32_t made = count;
         {
             std::unique_lock lock(m_impl->mutex, std::try_to_lock);
             t_renderLockWaitNs = 0u;
@@ -406,13 +432,36 @@ namespace ps2x::iop
                 t_renderLockWaitNs = static_cast<uint64_t>(
                     std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - waitStart).count());
             }
-            ++m_impl->generation;
-            for (uint32_t index = 0; index < count; ++index)
-                m_impl->iop.step(frames[index * 2u], frames[index * 2u + 1u]);
-            m_impl->rendered = true;
-            m_impl->lastRender = std::chrono::steady_clock::now();
+            const auto now = std::chrono::steady_clock::now();
+            Impl &impl = *m_impl;
+            if (impl.guestSamples != 0u && !impl.guestAligned)
+            {
+                // Sound starts after the EE has been running for a while.
+                impl.renderedSamples = impl.guestSamples;
+                impl.guestAligned = true;
+            }
+            if (impl.guestSamples != 0u && impl.rpcWaiting == 0u)
+            {
+                // The EE reports at vblanks. Sound may run one PAL frame plus
+                // one audio callback past the last one, no further: a game's
+                // sound thread that feeds the IOP once per frame (DQ8's music
+                // mixer holds two 21 ms halves) must never find it drained.
+                constexpr uint64_t kLeadSamples = 960u + 512u;
+                const uint64_t limit = impl.guestSamples + kLeadSamples;
+                const uint64_t room = limit > impl.renderedSamples ? limit - impl.renderedSamples : 0u;
+                made = static_cast<uint32_t>(std::min<uint64_t>(count, room));
+            }
+            if (made != 0u)
+                ++impl.generation;
+            for (uint32_t index = 0; index < made; ++index)
+                impl.iop.step(frames[index * 2u], frames[index * 2u + 1u]);
+            impl.renderedSamples += made;
+            impl.producedTotal.fetch_add(made, std::memory_order_relaxed);
+            impl.rendered = true;
+            impl.lastRender = now;
         }
         m_impl->progressed.notify_all();
+        return made;
     }
 
     bool NativeIop::active() const

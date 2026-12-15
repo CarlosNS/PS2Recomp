@@ -1,5 +1,6 @@
 #include "runtime/ee_scheduler.h"
 #include "runtime/video_mode.h"
+#include "runtime/ps2_native_iop.h"
 #include "EeHostPacing.h"
 
 #include "ps2_log.h"
@@ -2664,6 +2665,12 @@ void EeScheduler::processEvent(const EeEvent &event)
         }
         ++m_vsyncTick;
         m_runtime.memory().gs().vsyncTick.store(m_vsyncTick, std::memory_order_release);
+        {
+            // The EE cycle counter runs ahead of the fields shown when the game
+            // falls behind, so the sound follows the vblank count.
+            const auto &rate = ps2x::videoFieldRate();
+            ps2_native_iop::reportGuestClock(m_vsyncTick * 48000u * rate.denominator / rate.numerator);
+        }
         if ((m_vsyncTick & 1u) != 0u)
         {
             m_runtime.memory().gs().csr.fetch_or(0x2000ull, std::memory_order_acq_rel);

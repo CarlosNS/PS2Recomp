@@ -2836,6 +2836,20 @@ void PS2Runtime::run()
             DrawRectangle(4, 4, textWidth + 12, fontSize + 8, Color{0, 0, 0, 160});
             DrawText(s_fpsText, 10, 8, fontSize, YELLOW);
         }
+        // DQ8_VERSION_LABEL: a line naming the build, bottom left (the
+        // benchmark sets it from the package, so a run shows which one ran).
+        static const char *kVersionLabel = [] {
+            const char *value = std::getenv("DQ8_VERSION_LABEL");
+            return value && *value ? value : nullptr;
+        }();
+        if (kVersionLabel)
+        {
+            const int fontSize = std::max(14, GetScreenHeight() / 36);
+            const int textWidth = MeasureText(kVersionLabel, fontSize);
+            const int y = GetScreenHeight() - fontSize - 12;
+            DrawRectangle(4, y - 4, textWidth + 12, fontSize + 8, Color{0, 0, 0, 160});
+            DrawText(kVersionLabel, 10, y, fontSize, WHITE);
+        }
         if (m_debugUiInitialized && m_debugUiDrawCallback)
         {
             m_debugUiDrawCallback(*this, m_debugUiUserData);

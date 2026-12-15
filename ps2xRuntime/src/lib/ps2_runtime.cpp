@@ -444,6 +444,34 @@ static void UploadFrame(Texture2D &tex, PS2Runtime *rt, uint32_t &outWidth, uint
     }
     s_uploadedGeneration = generation;
 
+    // Same size as the last full upload, rows already the texture's width:
+    // the texture outside the frame is still black from that upload, so
+    // send the frame's rows straight from the latched buffer (no copies).
+    static uint32_t s_fullWidth = 0u, s_fullHeight = 0u;
+    bool uploadedInPlace = false;
+    rt->gs().visitLatchedHostPresentationFrame(
+        [&](const uint8_t *pixels, uint32_t width, uint32_t height, uint32_t rowPitchBytes,
+            uint32_t displayFbp, uint32_t sourceFbp, bool usedPreferred)
+        {
+            if (width != static_cast<uint32_t>(FB_WIDTH) || height == 0u || height > static_cast<uint32_t>(FB_HEIGHT) ||
+                rowPitchBytes != width * 4u || width != s_fullWidth || height != s_fullHeight)
+                return;
+            UpdateTextureRec(tex, Rectangle{0.0f, 0.0f, static_cast<float>(width), static_cast<float>(height)}, pixels);
+            s_lastDisplayFbp = displayFbp;
+            s_lastSourceFbp = sourceFbp;
+            s_lastPreferred = usedPreferred;
+            s_lastWidth = width;
+            s_lastHeight = height;
+            outWidth = width;
+            outHeight = height;
+            uploadedInPlace = true;
+        });
+    if (uploadedInPlace)
+    {
+        s_hasUploadedFrame = true;
+        return;
+    }
+
     s_scratch.clear();
     uint32_t width = 0u;
     uint32_t height = 0u;
@@ -457,6 +485,7 @@ static void UploadFrame(Texture2D &tex, PS2Runtime *rt, uint32_t &outWidth, uint
                                                    &sourceFbp,
                                                    &usedPreferredDisplaySource))
     {
+        s_fullWidth = s_fullHeight = 0u;
         Image blank = GenImageColor(FB_WIDTH, FB_HEIGHT, MAGENTA);
         UpdateTexture(tex, blank.data);
         UnloadImage(blank);
@@ -522,6 +551,8 @@ static void UploadFrame(Texture2D &tex, PS2Runtime *rt, uint32_t &outWidth, uint
     UpdateTexture(tex, s_uploadBuffer.data());
     outWidth = width;
     outHeight = height;
+    s_fullWidth = (copiedRows != 0u && copiedRows == height) ? width : 0u;
+    s_fullHeight = (copiedRows != 0u && copiedRows == height) ? height : 0u;
     s_hasUploadedFrame = true;
 }
 

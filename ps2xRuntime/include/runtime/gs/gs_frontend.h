@@ -144,6 +144,23 @@ public:
                                           uint32_t *outDisplayFbp = nullptr,
                                           uint32_t *outSourceFbp = nullptr,
                                           bool *outUsedPreferred = nullptr) const;
+    // Calls visit(pixels, width, height, rowPitchBytes, displayFbp,
+    // sourceFbp, usedPreferred) on the latched host frame in place, under
+    // the presentation lock, instead of copying it out. False (visit not
+    // called) when there is no latched host frame.
+    template <typename Visit>
+    bool visitLatchedHostPresentationFrame(Visit &&visit) const
+    {
+        std::lock_guard<std::mutex> lock(m_presentationMutex);
+        if (!m_hasHostPresentationFrame || m_hostPresentationFrame.empty() ||
+            static_cast<size_t>(m_hostPresentationRowPitchBytes) * m_hostPresentationHeight >
+                m_hostPresentationFrame.size())
+            return false;
+        visit(m_hostPresentationFrame.data(), m_hostPresentationWidth, m_hostPresentationHeight,
+              m_hostPresentationRowPitchBytes, m_hostPresentationDisplayFbp, m_hostPresentationSourceFbp,
+              m_hostPresentationUsedPreferred);
+        return true;
+    }
     bool clearFramebufferContext(uint32_t contextIndex, uint32_t rgba);
     bool clearActiveFramebuffer(uint32_t rgba);
     uint64_t nativeImageUploadCount() const { return m_nativeImageUploadCount; }

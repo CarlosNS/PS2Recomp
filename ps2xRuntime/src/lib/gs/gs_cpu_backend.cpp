@@ -1120,6 +1120,10 @@ namespace
         // pair[i]: pixels i and i+1 are adjacent 32-bit words in the frame
         // (and in the texture), so they can be read and written as one.
         std::vector<uint8_t> pair;
+        // run[i]: an 8-pixel run starts at i (surfaceRuns8 frame): 1 with
+        // the texels a run too, 2 with them one pixel on (the last one the
+        // first of the next texel run).
+        std::vector<uint8_t> run;
     };
 
     // Whether every even pixel x of every row of a 32-bit surface's page is
@@ -1144,6 +1148,48 @@ namespace
             }
         cache[next++ % 8u] = {surface.table, w, h, ok};
         return ok;
+    }
+
+    // Whether, in every row of a page of a 32-bit surface, the 8 pixels at
+    // x a multiple of 8 are four word pairs 16 bytes apart: pixel x+2k(+1)
+    // at word w+4k(+1), w = the word of x, and all eight inside one aligned
+    // 16-word block (true for PSMCT32/24: a row of an 8x2 column).
+    bool surfaceRuns8(const Surface &surface)
+    {
+        if (!surface.table || (surface.kind != PixelKind::P32 && surface.kind != PixelKind::P24))
+            return false;
+        struct Entry { const u16 *table; uint32_t w, h; bool ok; };
+        thread_local Entry cache[8] = {};
+        thread_local unsigned next = 0;
+        const uint32_t w = 1u << surface.pageWShift, h = 1u << surface.pageHShift;
+        for (const Entry &e : cache)
+            if (e.table == surface.table && e.w == w && e.h == h)
+                return e.ok;
+        bool ok = (w % 8u) == 0u;
+        for (uint32_t y = 0; ok && y < h; ++y)
+            for (uint32_t x = 0; ok && x < w; x += 8u)
+            {
+                const uint32_t base = surface.table[y * w + x];
+                ok = (base % 16u) <= 2u;
+                for (uint32_t k = 0; ok && k < 4u; ++k)
+                    ok = surface.table[y * w + x + 2u * k] == base + 4u * k &&
+                         surface.table[y * w + x + 2u * k + 1u] == base + 4u * k + 1u;
+            }
+        cache[next++ % 8u] = {surface.table, w, h, ok};
+        return ok;
+    }
+
+    // Columns i..i+7 of a sprite start an 8-pixel run (surfaceRuns8): x a
+    // multiple of 8 and the next seven in order in the same page.
+    inline bool columnsRun8(const std::vector<SurfaceRow::Column> &c, size_t i)
+    {
+        const SurfaceRow::Column &a = c[i];
+        if ((a.index % 8u) != 0u)
+            return false;
+        for (uint32_t k = 1; k < 8u; ++k)
+            if (c[i + k].pageOffset != a.pageOffset || c[i + k].index != a.index + k)
+                return false;
+        return true;
     }
 
     // Whether, in every page of a 32-bit surface, the 8x2 pixels at x a
@@ -1212,6 +1258,65 @@ namespace
         const uint64_t lo = (((t0 & kM) * iy + (t1 & kM) * wy + kR) >> 4) & kM;
         const uint64_t hi = ((((t0 >> 8) & kM) * iy + ((t1 >> 8) & kM) * wy + kR) >> 4) & kM;
         return lo | (hi << 8);
+    }
+
+    // One 8-pixel run (surfaceRuns8) of an identity-textured sprite: four
+    // word pairs 16 bytes apart in the frame, from four 16 bytes apart in
+    // the texel row(s). t1 is the second texel row for a vertical-only
+    // bilinear step (weight wy), or null. Same bytes as four pair steps when
+    // the frame block is none of the texel blocks.
+    inline void runPairs4(uint8_t *dst, const uint8_t *t0, const uint8_t *t1, uint32_t wy, bool p24)
+    {
+#if defined(__aarch64__)
+        const uint8x8_t iy8 = vdup_n_u8(static_cast<uint8_t>(16u - wy));
+        const uint8x8_t wy8 = vdup_n_u8(static_cast<uint8_t>(wy));
+        const uint8x16_t keep = vreinterpretq_u8_u32(vdupq_n_u32(0xFF000000u));
+        for (uint32_t h = 0; h < 2u; ++h)
+        {
+            const uint32_t o = h * 32u;
+            uint8x16_t out = vcombine_u8(vld1_u8(t0 + o), vld1_u8(t0 + o + 16u));
+            if (t1)
+            {
+                const uint8x16_t b = vcombine_u8(vld1_u8(t1 + o), vld1_u8(t1 + o + 16u));
+                uint16x8_t lo = vmull_u8(vget_low_u8(out), iy8);
+                lo = vmlal_u8(lo, vget_low_u8(b), wy8);
+                uint16x8_t hi = vmull_u8(vget_high_u8(out), iy8);
+                hi = vmlal_u8(hi, vget_high_u8(b), wy8);
+                out = vcombine_u8(vrshrn_n_u16(lo, 4), vrshrn_n_u16(hi, 4));
+            }
+            if (p24)
+                out = vbslq_u8(keep, vcombine_u8(vld1_u8(dst + o), vld1_u8(dst + o + 16u)), out);
+            vst1_u8(dst + o, vget_low_u8(out));
+            vst1_u8(dst + o + 16u, vget_high_u8(out));
+        }
+#else
+        for (uint32_t k = 0; k < 4u; ++k)
+        {
+            uint64_t t;
+            std::memcpy(&t, t0 + k * 16u, 8u);
+            if (t1)
+            {
+                uint64_t b;
+                std::memcpy(&b, t1 + k * 16u, 8u);
+                t = lerpRows2(t, b, wy);
+            }
+            if (p24)
+            {
+                uint64_t old;
+                std::memcpy(&old, dst + k * 16u, 8u);
+                t = (old & 0xFF000000FF000000ull) | (t & 0x00FFFFFF00FFFFFFull);
+            }
+            std::memcpy(dst + k * 16u, &t, 8u);
+        }
+#endif
+    }
+
+    // Byte offset of a run's first word (surfaceRuns8 keeps all eight in
+    // the 64-byte block of that word, so the block never wraps).
+    inline uint32_t runOffset(uint32_t pix)
+    {
+        constexpr uint32_t kMem = static_cast<uint32_t>(GSMem::MEMORY_SIZE);
+        return ((pix * 4u) & (kMem - 64u)) + (pix % 16u) * 4u;
     }
 
     template <bool Tex, bool Linear, bool Indexed, bool Blend, PixelPipe::ZWrite ZW>
@@ -1322,6 +1427,29 @@ namespace
             }
         }
 
+        // Whole 8-pixel runs where frame and texture rows are both PSMCT32
+        // style (four word pairs per run).
+        bool runMode = false;
+        if constexpr (Tex && !Blend && !Indexed && ZW == PixelPipe::ZNone)
+            runMode = pairMode && n >= 8u && surfaceRuns8(pipe.frameSurface) && surfaceRuns8(sampler.surface);
+        if (runMode)
+        {
+            cols.run.assign(n, 0u);
+            for (size_t i = 0; i + 8u <= n; ++i)
+            {
+                if ((cols.frame[i].index % 8u) != 0u || !columnsRun8(cols.frame, i))
+                    continue;
+                const SurfaceRow::Column &t = cols.tex0[i];
+                bool consecutive = true;
+                for (uint32_t k = 1; consecutive && k < 8u; ++k)
+                    consecutive = cols.tex0[i + k].pageOffset == t.pageOffset && cols.tex0[i + k].index == t.index + k;
+                if (consecutive && (t.index % 8u) == 0u)
+                    cols.run[i] = 1u;
+                else if (consecutive && (t.index % 8u) == 1u)
+                    cols.run[i] = 2u;
+            }
+        }
+
         auto texel = [&](const SurfaceRow &row, const SurfaceRow::Column &c) -> uint32_t
         {
             const uint32_t pix = row.pixel(c);
@@ -1415,15 +1543,41 @@ namespace
                         const int x = span.drawX0 + static_cast<int>(i);
                         if ((x % 8) == 0 && i + 8u <= n)
                         {
+                            // The column is one aligned 64-byte block
+                            // (surfaceColumns16): fill it as 16 words.
+                            // The depth word keeps its top byte and the
+                            // nibble write touches only that byte's top
+                            // half, so the two orders give the same bytes.
                             const uint32_t fbase = fr[0].pixel(cols.frame[i]);
-                            for (uint32_t k = 0; k < 16u; ++k)
-                                putFrame(fbase + k);
+                            uint8_t *const fp = vram + ((fbase * 4u) & (kMem - 4u));
+                            uint32_t words[16];
+                            if (frameP24)
+                            {
+                                std::memcpy(words, fp, sizeof(words));
+                                for (uint32_t k = 0; k < 16u; ++k)
+                                    words[k] = (words[k] & 0xFF000000u) | (color & 0x00FFFFFFu);
+                            }
+                            else
+                            {
+                                for (uint32_t k = 0; k < 16u; ++k)
+                                    words[k] = color;
+                            }
+                            std::memcpy(fp, words, sizeof(words));
                             if constexpr (ZW == PixelPipe::ZWriteZ24)
                             {
                                 const uint32_t zbase = zr[0].pixel(cols.z[i]);
                                 const uint32_t nbase = nr[0].pixel(cols.nibble[i]);
+                                uint8_t *const zp = vram + ((zbase * 4u) & (kMem - 4u));
+                                std::memcpy(words, zp, sizeof(words));
                                 for (uint32_t k = 0; k < 16u; ++k)
-                                    putZ(zbase + k, nbase + k);
+                                    words[k] = (words[k] & 0xFF000000u) | zval;
+                                std::memcpy(zp, words, sizeof(words));
+                                uint8_t *const np = vram + ((nbase * 4u) & (kMem - 4u));
+                                std::memcpy(words, np, sizeof(words));
+                                const uint32_t nibWord = static_cast<uint32_t>(nib) << 24;
+                                for (uint32_t k = 0; k < 16u; ++k)
+                                    words[k] = (words[k] & 0x0FFFFFFFu) | nibWord;
+                                std::memcpy(np, words, sizeof(words));
                             }
                             i += 8u;
                         }
@@ -1522,6 +1676,85 @@ namespace
             uint32_t c00 = 0u, c10 = 0u, c01 = 0u, c11 = 0u;
             for (size_t i = 0; i < n; ++i)
             {
+                if constexpr (Tex && !Blend && !Indexed && ZW == PixelPipe::ZNone)
+                {
+                    const uint8_t runKind = runMode ? cols.run[i] : 0u;
+                    if (runKind == 1u)
+                    {
+                        const uint32_t f = runOffset(frameRow.pixel(cols.frame[i]));
+                        const uint32_t a = runOffset(row0.pixel(cols.tex0[i]));
+                        uint32_t b = a;
+                        bool two = false;
+                        if constexpr (Linear)
+                        {
+                            two = wy != 0u;
+                            if (two)
+                                b = runOffset(row1.pixel(cols.tex0[i]));
+                        }
+                        if ((f & ~63u) != (a & ~63u) && (f & ~63u) != (b & ~63u))
+                        {
+                            runPairs4(vram + f, vram + a, two ? vram + b : nullptr, wy, frameP24);
+                            cachedU0 = INT_MIN;
+                            i += 7u;
+                            continue;
+                        }
+                    }
+                    else if (runKind == 2u)
+                    {
+                        // Texels x+1..x+7 of one run, then the first of the
+                        // next: words 1, 4, 5, 8, 9, 12, 13 of the first
+                        // run's pattern, then word 0 of the next.
+                        const uint32_t f = runOffset(frameRow.pixel(cols.frame[i]));
+                        auto gather = [&](const SurfaceRow &row, uint64_t (&p)[4], uint32_t &blockA, uint32_t &blockB)
+                        {
+                            const uint32_t a = runOffset(row.pixel(cols.tex0[i])) - 4u;
+                            const uint32_t b = runOffset(row.pixel(cols.tex0[i + 7u]));
+                            blockA = a & ~63u;
+                            blockB = b & ~63u;
+                            auto w = [&](uint32_t off) -> uint64_t
+                            {
+                                uint32_t v;
+                                std::memcpy(&v, vram + off, 4u);
+                                return v;
+                            };
+                            p[0] = w(a + 4u) | (w(a + 16u) << 32);
+                            p[1] = w(a + 20u) | (w(a + 32u) << 32);
+                            p[2] = w(a + 36u) | (w(a + 48u) << 32);
+                            p[3] = w(a + 52u) | (w(b) << 32);
+                        };
+                        uint64_t p0[4], p1[4];
+                        uint32_t a0, b0, a1 = 0u, b1 = 0u;
+                        gather(row0, p0, a0, b0);
+                        bool two = false;
+                        if constexpr (Linear)
+                        {
+                            two = wy != 0u;
+                            if (two)
+                                gather(row1, p1, a1, b1);
+                        }
+                        const uint32_t fb = f & ~63u;
+                        if (fb != a0 && fb != b0 && (!two || (fb != a1 && fb != b1)))
+                        {
+                            for (uint32_t k = 0; k < 4u; ++k)
+                            {
+                                uint64_t t = p0[k];
+                                if (two)
+                                    t = lerpRows2(t, p1[k], wy);
+                                uint8_t *const d = vram + f + k * 16u;
+                                if (frameP24)
+                                {
+                                    uint64_t old;
+                                    std::memcpy(&old, d, 8u);
+                                    t = (old & 0xFF000000FF000000ull) | (t & 0x00FFFFFF00FFFFFFull);
+                                }
+                                std::memcpy(d, &t, 8u);
+                            }
+                            cachedU0 = INT_MIN;
+                            i += 7u;
+                            continue;
+                        }
+                    }
+                }
                 bool pairHere = pairMode && cols.pair[i];
                 uint32_t pairOffset = 0u;
                 if (pairHere)
@@ -2752,6 +2985,9 @@ namespace
         uint32_t dbp, dbw;
         Surface surface;
         bool fast = false;
+        // surfacePairsAdjacent / surfaceRuns8 of a fast P32 surface, looked
+        // up once per writer instead of once per row.
+        bool pairs = false, runs = false;
 
         UploadWriter(uint8_t *vram_, const Fn *fns, const GSTransferCommand &transfer, uint32_t vramSize)
             : vram(vram_), fn(fns[transfer.bitbltbuf.dpsm & 0x3Fu]), dbp(transfer.bitbltbuf.dbp),
@@ -2760,6 +2996,11 @@ namespace
             const uint8_t psm = transfer.bitbltbuf.dpsm;
             fast = psm != GS_PSM_Z24 && vramSize == GSMem::MEMORY_SIZE && writableKind(pixelKindOf(psm)) &&
                    surface.setup(psm, dbp, dbw);
+            if (fast && surface.kind == PixelKind::P32)
+            {
+                pairs = surfacePairsAdjacent(surface);
+                runs = surfaceRuns8(surface);
+            }
         }
 
         inline void operator()(uint32_t x, uint32_t y, uint32_t value) const
@@ -2787,11 +3028,19 @@ namespace
             }
             constexpr uint32_t kMem = static_cast<uint32_t>(GSMem::MEMORY_SIZE);
             const SurfaceRow row(surface, y);
-            const bool pairs = surfacePairsAdjacent(surface);
+            const bool runs = count >= 8u && this->runs;
             uint32_t i = 0;
             while (i < count)
             {
                 const uint32_t pix = row.pixel(x + i);
+                if (runs && ((x + i) % 8u) == 0u && i + 8u <= count)
+                {
+                    uint8_t *const dst = vram + ((pix * 4u) & (kMem - 64u)) + (pix % 16u) * 4u;
+                    for (uint32_t k = 0; k < 4u; ++k)
+                        std::memcpy(dst + k * 16u, src + (i + 2u * k) * 4u, 8u);
+                    i += 8u;
+                    continue;
+                }
                 if (pairs && ((x + i) % 2u) == 0u && i + 1u < count)
                 {
                     std::memcpy(vram + ((pix * 4u) & (kMem - 8u)), src + i * 4u, 8u);

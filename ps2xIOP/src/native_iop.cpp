@@ -384,10 +384,28 @@ namespace ps2x::iop
         m_impl->iop.release(address);
     }
 
+    namespace
+    {
+        thread_local uint64_t t_renderLockWaitNs = 0u;
+    }
+
+    uint64_t NativeIop::lastRenderLockWaitNs() noexcept
+    {
+        return t_renderLockWaitNs;
+    }
+
     void NativeIop::render(int16_t *frames, uint32_t count)
     {
         {
-            std::lock_guard lock(m_impl->mutex);
+            std::unique_lock lock(m_impl->mutex, std::try_to_lock);
+            t_renderLockWaitNs = 0u;
+            if (!lock.owns_lock())
+            {
+                const auto waitStart = std::chrono::steady_clock::now();
+                lock.lock();
+                t_renderLockWaitNs = static_cast<uint64_t>(
+                    std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - waitStart).count());
+            }
             ++m_impl->generation;
             for (uint32_t index = 0; index < count; ++index)
                 m_impl->iop.step(frames[index * 2u], frames[index * 2u + 1u]);

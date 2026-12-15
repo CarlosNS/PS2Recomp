@@ -49,6 +49,9 @@ namespace ps2x::iop
 
         // Fill interleaved 48 kHz stereo frames, running the IOP in step.
         void render(int16_t *frames, uint32_t count);
+        // Nanoseconds the last render() on this thread waited for the IOP lock
+        // (held by EE-side RPC calls, writes and reads).
+        static uint64_t lastRenderLockWaitNs() noexcept;
         bool active() const;
 
     private:

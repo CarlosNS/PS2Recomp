@@ -2384,9 +2384,37 @@ void PS2Runtime::postEeEvent(EeEvent event)
     m_eeScheduler->postEvent(event);
 }
 
-bool PS2Runtime::eeCheckpointDue(uint32_t cycles) noexcept
+// eeCheckpointDue's way out when its charge reaches an EE timer fold: the
+// rest of EeScheduler::accountCycles, then the checks in checkpointDue.
+bool PS2Runtime::eeCheckpointDueTimerFold(uint64_t elapsed) noexcept
 {
-    return m_eeScheduler->checkpointDue(cycles);
+    EeCheckpointClock &clock = m_eeClock;
+    clock.pendingTimerInterrupts |= m_memory.advanceEeTimers(elapsed);
+    if (clock.pendingTimerInterrupts != 0u)
+    {
+        clock.checkpointPending.store(true, std::memory_order_release);
+    }
+    if (clock.checkpointPending.load(std::memory_order_acquire) ||
+        clock.stopRequested.load(std::memory_order_acquire))
+    {
+        return true;
+    }
+    const uint64_t nextEventCycle = clock.nextDeadlineCycle.load(std::memory_order_acquire);
+    if (nextEventCycle != 0u && clock.cycle >= nextEventCycle)
+    {
+        clock.checkpointPending.store(true, std::memory_order_release);
+        return true;
+    }
+    if (clock.cycle < clock.sliceEndCycle)
+    {
+        return false;
+    }
+    return eeCheckpointDueSliceEnd();
+}
+
+bool PS2Runtime::eeCheckpointDueSliceEnd() noexcept
+{
+    return m_eeScheduler->checkpointSliceEnd();
 }
 
 [[noreturn]] void PS2Runtime::eeWaitVSyncTicks(uint32_t ticks, uint32_t resumePc)

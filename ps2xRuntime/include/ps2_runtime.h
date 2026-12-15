@@ -42,6 +42,21 @@ class PS2IopTransport;
 class EeScheduler;
 struct EeEvent;
 
+// The EE scheduler's safe-point state, kept where generated code can reach it
+// inline. EeScheduler binds its m_eeCycle, m_sliceEndCycle, m_checkpointPending,
+// m_stopRequested, m_nextDeadlineCycle and m_pendingEeTimerInterrupts to these
+// fields; PS2Runtime::eeCheckpointDue reads them without leaving the caller.
+struct EeCheckpointClock
+{
+    uint64_t cycle = 0;
+    uint64_t sliceEndCycle = 0;
+    uint64_t cycleScale = 1;
+    uint32_t pendingTimerInterrupts = 0;
+    std::atomic<bool> checkpointPending{false};
+    std::atomic<bool> stopRequested{false};
+    std::atomic<uint64_t> nextDeadlineCycle{0};
+};
+
 enum PS2Exception
 {
     EXCEPTION_TLB_REFILL = 0x02,          // TLB refill/load exception
@@ -460,7 +475,9 @@ public:
     EeScheduler &eeScheduler();
     const EeScheduler &eeScheduler() const;
     void postEeEvent(EeEvent event);
-    bool eeCheckpointDue(uint32_t cycles = 32u) noexcept;
+    inline bool eeCheckpointDue(uint32_t cycles = 32u) noexcept;
+    bool eeCheckpointDueTimerFold(uint64_t elapsed) noexcept;
+    bool eeCheckpointDueSliceEnd() noexcept;
     [[noreturn]] void eeWaitVSyncTicks(uint32_t ticks, uint32_t resumePc);
 
     struct EeExitHandlerRegistration
@@ -549,6 +566,7 @@ private:
     friend class EeScheduler;
 
 private:
+    EeCheckpointClock m_eeClock;
     PS2Memory m_memory;
     GifArbiter m_gifArbiter;
     GS m_gs;
@@ -612,6 +630,43 @@ extern const uint32_t g_ps2RecompiledFunctionTableBase;
 extern const uint32_t g_ps2RecompiledFunctionTableEnd;
 extern const uint32_t g_ps2RecompiledFunctionTableSlotCount;
 extern PS2Runtime::RecompiledFunction g_ps2RecompiledFunctionTable[];
+
+// EeScheduler::checkpointDue, inline: charge the cycles, then the same checks
+// in the same order. A charge that would fold the EE timers and a slice that
+// has run out leave through the scheduler.
+#if defined(__GNUC__) || defined(__clang__)
+__attribute__((always_inline))
+#endif
+inline bool PS2Runtime::eeCheckpointDue(uint32_t cycles) noexcept
+{
+    EeCheckpointClock &clock = m_eeClock;
+    const uint64_t elapsed = static_cast<uint64_t>(cycles > 1u ? cycles : 1u) * clock.cycleScale;
+    clock.cycle += elapsed;
+    if (__builtin_expect(!m_memory.tryChargeEeTimers(elapsed), 0))
+    {
+        return eeCheckpointDueTimerFold(elapsed);
+    }
+    if (__builtin_expect(clock.pendingTimerInterrupts != 0u, 0))
+    {
+        clock.checkpointPending.store(true, std::memory_order_release);
+    }
+    if (clock.checkpointPending.load(std::memory_order_acquire) ||
+        clock.stopRequested.load(std::memory_order_acquire))
+    {
+        return true;
+    }
+    const uint64_t nextEventCycle = clock.nextDeadlineCycle.load(std::memory_order_acquire);
+    if (nextEventCycle != 0u && clock.cycle >= nextEventCycle)
+    {
+        clock.checkpointPending.store(true, std::memory_order_release);
+        return true;
+    }
+    if (__builtin_expect(clock.cycle < clock.sliceEndCycle, 1))
+    {
+        return false;
+    }
+    return eeCheckpointDueSliceEnd();
+}
 
 // Same steps as dispatchGuestBranchSlow takes for a direct call whose target
 // is in the table: safe point, call, then the return checks. (The slow path

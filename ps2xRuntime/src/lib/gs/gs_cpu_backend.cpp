@@ -15,6 +15,9 @@
 #include "ThreadPlacement.h"
 #include <cstdlib>
 #include <thread>
+#if defined(__aarch64__)
+#include <arm_neon.h>
+#endif
 #if defined(__linux__)
 #include <pthread.h>
 #endif
@@ -1198,6 +1201,12 @@ namespace
     // 16-bit lanes hold it).
     inline uint64_t lerpRows2(uint64_t t0, uint64_t t1, uint32_t wy)
     {
+#if defined(__aarch64__)
+        // umull/umlal per byte, then vrshrn #4 is (x + 8) >> 4.
+        uint16x8_t acc = vmull_u8(vcreate_u8(t0), vdup_n_u8(static_cast<uint8_t>(16u - wy)));
+        acc = vmlal_u8(acc, vcreate_u8(t1), vdup_n_u8(static_cast<uint8_t>(wy)));
+        return vget_lane_u64(vreinterpret_u64_u8(vrshrn_n_u16(acc, 4)), 0);
+#endif
         constexpr uint64_t kM = 0x00FF00FF00FF00FFull, kR = 0x0008000800080008ull;
         const uint64_t iy = 16u - wy;
         const uint64_t lo = (((t0 & kM) * iy + (t1 & kM) * wy + kR) >> 4) & kM;
@@ -1529,6 +1538,50 @@ namespace
                         pairHere = !clash;
                     }
                 }
+#if defined(__aarch64__)
+                // Two pairs (four pixels) per step for the vertical-only
+                // bilinear stretch: same bytes as two single pair steps, as
+                // long as the first pair's frame words are not texels or the
+                // frame words of the second.
+                if constexpr (Tex && Linear && ZW == PixelPipe::ZNone)
+                {
+                    if (pairHere && wy != 0u && cols.pair[i] == 1u && i + 3u < n && cols.pair[i + 2u] == 1u)
+                    {
+                        const uint32_t pairOffset2 = (frameRow.pixel(cols.frame[i + 2u]) * 4u) & (kMem - 8u);
+                        const uint32_t a0 = (row0.pixel(cols.tex0[i]) * 4u) & (kMem - 8u);
+                        const uint32_t a1 = (row0.pixel(cols.tex0[i + 2u]) * 4u) & (kMem - 8u);
+                        const uint32_t b0 = (row1.pixel(cols.tex0[i]) * 4u) & (kMem - 8u);
+                        const uint32_t b1 = (row1.pixel(cols.tex0[i + 2u]) * 4u) & (kMem - 8u);
+                        if (pairOffset2 != pairOffset && a1 != pairOffset && b1 != pairOffset)
+                        {
+                            const uint8x16_t ta = vcombine_u8(vld1_u8(vram + a0), vld1_u8(vram + a1));
+                            const uint8x16_t tb = vcombine_u8(vld1_u8(vram + b0), vld1_u8(vram + b1));
+                            const uint8x8_t iy8 = vdup_n_u8(static_cast<uint8_t>(16u - wy));
+                            const uint8x8_t wy8 = vdup_n_u8(static_cast<uint8_t>(wy));
+                            const uint8x16_t iy16 = vdupq_n_u8(static_cast<uint8_t>(16u - wy));
+                            const uint8x16_t wy16 = vdupq_n_u8(static_cast<uint8_t>(wy));
+                            uint16x8_t lo = vmull_u8(vget_low_u8(ta), iy8);
+                            lo = vmlal_u8(lo, vget_low_u8(tb), wy8);
+                            uint16x8_t hi = vmull_high_u8(ta, iy16);
+                            hi = vmlal_high_u8(hi, tb, wy16);
+                            uint8x16_t out = vrshrn_high_n_u16(vrshrn_n_u16(lo, 4), hi, 4);
+                            uint8_t *const p0 = vram + pairOffset;
+                            uint8_t *const p1 = vram + pairOffset2;
+                            if (frameP24)
+                            {
+                                const uint8x16_t old = vcombine_u8(vld1_u8(p0), vld1_u8(p1));
+                                const uint8x16_t keep = vreinterpretq_u8_u32(vdupq_n_u32(0xFF000000u));
+                                out = vbslq_u8(keep, old, out);
+                            }
+                            vst1_u8(p0, vget_low_u8(out));
+                            vst1_u8(p1, vget_high_u8(out));
+                            cachedU0 = INT_MIN;
+                            i += 3u;
+                            continue;
+                        }
+                    }
+                }
+#endif
                 if (pairHere)
                 {
                     uint64_t pair;
@@ -3740,6 +3793,10 @@ struct GSCpuBackend::RasterThreads
     {
         ++s_threadStats.drains;
         waitFor(published);
+        // Writes outside the jobs (synchronous draws, transfers, resets)
+        // only happen after a drain: page counters no longer tell what a
+        // presentation snapshot may have missed.
+        ++drainEpoch;
     }
 
     // The jobs to wait for before reading / writing these pages.
@@ -3840,6 +3897,14 @@ struct GSCpuBackend::RasterThreads
     // the job count after the last job that writes / reads it.
     uint64_t published = 0u;
     std::array<uint64_t, 512> lastWrite{}, lastRead{};
+    uint64_t drainEpoch = 0u;
+    // Tells a presentation snapshot taken from another RasterThreads apart.
+    const uint64_t instance = nextInstance();
+    static uint64_t nextInstance()
+    {
+        static std::atomic<uint64_t> counter{0u};
+        return counter.fetch_add(1u, std::memory_order_relaxed) + 1u;
+    }
 };
 
 GSCpuBackend::~GSCpuBackend() = default;
@@ -4059,11 +4124,34 @@ bool GSCpuBackend::SnapshotForPresentation(const GSPresentationRequest &request,
         lastPages.reset();
         return false;
     }
+    // A page no job has written since the last snapshot into out (and no
+    // drain since, after which anything may have written it) still holds
+    // what out holds: skip it instead of comparing 8 KB.
+    thread_local const GSCpuBackend *lastBackend = nullptr;
+    thread_local uint64_t lastInstance = 0u, lastPublished = 0u, lastEpoch = 0u;
+    static const bool verify = [] {
+        const char *value = std::getenv("PS2X_PRESENT_VERIFY");
+        return value && value[0] == '1';
+    }();
+    const bool tracked = lastBackend == this && lastInstance == m_threads->instance &&
+                         lastEpoch == m_threads->drainEpoch;
     bool same = pages == lastPages;
     for (size_t p = pages._Find_first(); p < pages.size(); p = pages._Find_next(p))
     {
         uint8_t *const dst = out.data() + p * kPageBytes;
         const uint8_t *const src = m_vram + p * kPageBytes;
+        if (tracked && lastPages[p] && m_threads->lastWrite[p] <= lastPublished)
+        {
+            if (verify && std::memcmp(dst, src, kPageBytes) != 0)
+            {
+                static std::atomic<uint64_t> mismatches{0u};
+                std::fprintf(stderr, "[gs] present verify: page %zu changed without a writer (%llu)\n", p,
+                             static_cast<unsigned long long>(mismatches.fetch_add(1u) + 1u));
+                std::memcpy(dst, src, kPageBytes);
+                same = false;
+            }
+            continue;
+        }
         if (std::memcmp(dst, src, kPageBytes) != 0)
         {
             std::memcpy(dst, src, kPageBytes);
@@ -4071,5 +4159,9 @@ bool GSCpuBackend::SnapshotForPresentation(const GSPresentationRequest &request,
         }
     }
     lastPages = pages;
+    lastBackend = this;
+    lastInstance = m_threads->instance;
+    lastPublished = m_threads->published;
+    lastEpoch = m_threads->drainEpoch;
     return same;
 }

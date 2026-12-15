@@ -334,6 +334,21 @@ static inline void Ps2FastWrite128(uint8_t *rdram, uint32_t addr, __m128i value)
 // case: one compare and a plain host access. Everything else keeps the old
 // path (special ranges, kseg/uncached mirrors, wrap at the top of RAM).
 #define PS2_DIRECT_RAM(_addr, _bytes) __builtin_expect((_addr) <= (PS2_RAM_SIZE - (_bytes)), 1)
+// The uncached mirror (0x20000000) and kseg0/kseg1 (0x80000000, 0xA0000000)
+// views of main RAM: segments 1, 4 and 5 have bit 30 clear, and none of them
+// holds a special range below 32 MB into the segment. Same bytes as
+// FAST_READ/FAST_WRITE, without the out-of-line special-range check that GIF
+// packet builders writing through uncached pointers used to pay per store.
+#define PS2_MIRROR_RAM(_addr, _bytes) \
+    (((_addr) & 0x40000000u) == 0u && ((_addr) & 0x1FFFFFFFu) <= (PS2_RAM_SIZE - (_bytes)))
+static_assert(PS2_BIOS_BASE + PS2_BIOS_SIZE <= PS2_EE_UNCACHED_RAM_MIRROR_BASE &&
+                  PS2_SCRATCHPAD_BASE >= PS2_EE_UNCACHED_RAM_MIRROR_BASE + PS2_EE_UNCACHED_RAM_MIRROR_SIZE &&
+                  PS2_IO_BASE + PS2_IO_SIZE <= PS2_EE_UNCACHED_RAM_MIRROR_BASE &&
+                  PS2_GS_PRIV_REG_BASE + PS2_GS_PRIV_REG_SIZE <= PS2_EE_UNCACHED_RAM_MIRROR_BASE &&
+                  PS2_VU1_CODE_BASE + PS2_VU1_CODE_SIZE <= PS2_EE_UNCACHED_RAM_MIRROR_BASE &&
+                  !Ps2IsSpecialAddress(0x20000000u) && !Ps2IsSpecialAddress(0x21FFFFFFu) &&
+                  !Ps2IsSpecialAddress(0x80000000u) && !Ps2IsSpecialAddress(0xA1FFFFFFu),
+              "PS2_MIRROR_RAM assumes no special range in the RAM mirrors");
 
 template <typename T>
 static inline T Ps2DirectRead(const uint8_t *rdram, uint32_t addr)
@@ -353,6 +368,8 @@ static inline void Ps2DirectWrite(uint8_t *rdram, uint32_t addr, T value)
     uint32_t _addr = (uint32_t)(addr);                            \
     if (PS2_DIRECT_RAM(_addr, sizeof(T)))                         \
         return Ps2DirectRead<T>(rdram, _addr);                    \
+    if (PS2_MIRROR_RAM(_addr, sizeof(T)))                         \
+        return Ps2DirectRead<T>(rdram, _addr & 0x1FFFFFFFu);      \
     return PS2Runtime::isSpecialAddress(_addr)                    \
         ? runtime->Load##N(rdram, ctx, _addr)                     \
         : FAST_READ##N(_addr); }())
@@ -370,6 +387,8 @@ static inline void Ps2DirectWrite(uint8_t *rdram, uint32_t addr, T value)
         T _value = (T)(val);                                              \
         if (PS2_DIRECT_RAM(_addr, sizeof(T)))                             \
             Ps2DirectWrite<T>(rdram, _addr, _value);                      \
+        else if (PS2_MIRROR_RAM(_addr, sizeof(T)))                        \
+            Ps2DirectWrite<T>(rdram, _addr & 0x1FFFFFFFu, _value);        \
         else if (PS2Runtime::isSpecialAddress(_addr))                     \
             runtime->Store##N(rdram, ctx, _addr, _value);                 \
         else                                                              \

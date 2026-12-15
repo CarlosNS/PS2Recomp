@@ -221,6 +221,14 @@ namespace
 EeScheduler::EeScheduler(PS2Runtime &runtime)
     : m_runtime(runtime)
 {
+    EeCheckpointClock &clock = m_runtime.m_eeClock;
+    clock.cycle = 0;
+    clock.sliceEndCycle = kDefaultTimeSliceCycles;
+    clock.cycleScale = g_eeCycleScale;
+    clock.pendingTimerInterrupts = 0;
+    clock.checkpointPending.store(false, std::memory_order_relaxed);
+    clock.stopRequested.store(false, std::memory_order_relaxed);
+    clock.nextDeadlineCycle.store(0, std::memory_order_relaxed);
 }
 
 EeScheduler::~EeScheduler()
@@ -734,6 +742,11 @@ bool EeScheduler::checkpointDue(uint32_t cycles) noexcept
         return false;
     }
 
+    return checkpointSliceEnd();
+}
+
+bool EeScheduler::checkpointSliceEnd() noexcept
+{
     const GuestThread *running = currentThread();
     if (running != nullptr && hasReadyAtOrAbovePriority(running->currentPriority))
     {

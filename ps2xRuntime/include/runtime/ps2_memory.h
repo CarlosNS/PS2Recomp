@@ -310,6 +310,23 @@ public:
     // EE timers advance from the scheduler's emulated EE-cycle clock. The
     // returned mask uses bits 0..3 for newly raised TIM0..TIM3 interrupts.
     uint32_t advanceEeTimers(uint64_t eeCycles) noexcept;
+    // advanceEeTimers for a charge that folds nothing: takes it and returns
+    // true, or leaves everything as it was and returns false when the charge
+    // would reach a fold (advanceEeTimers must then take it).
+    bool tryChargeEeTimers(uint64_t eeCycles) noexcept
+    {
+        if (!m_anyEeTimerCued)
+        {
+            return true;
+        }
+        const uint64_t pending = m_eeTimerPendingCycles + eeCycles;
+        if (pending >= m_eeTimerFoldCycles)
+        {
+            return false;
+        }
+        m_eeTimerPendingCycles = pending;
+        return true;
+    }
     [[nodiscard]] uint64_t cyclesUntilNextEeTimerInterrupt() const noexcept;
     void resetEeTimers() noexcept;
 

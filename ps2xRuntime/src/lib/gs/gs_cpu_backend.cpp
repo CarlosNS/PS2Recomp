@@ -1143,6 +1143,50 @@ namespace
         return ok;
     }
 
+    // Whether, in every page of a 32-bit surface, the 8x2 pixels at x a
+    // multiple of 8 and y even are 16 consecutive words starting (16-word
+    // aligned) at the word of (x, y): the PSMCT32/Z32 column.
+    bool surfaceColumns16(const Surface &surface)
+    {
+        // The H formats address 32-bit words too (their pixel is a byte or
+        // nibble of the word).
+        const bool wordPixels = surface.kind == PixelKind::P32 || surface.kind == PixelKind::P24 ||
+                                surface.kind == PixelKind::P8H || surface.kind == PixelKind::P4HL || surface.kind == PixelKind::P4HH;
+        if (!surface.table || !wordPixels)
+            return false;
+        struct Entry { const u16 *table; uint32_t w, h; bool ok; };
+        thread_local Entry cache[8] = {};
+        thread_local unsigned next = 0;
+        const uint32_t w = 1u << surface.pageWShift, h = 1u << surface.pageHShift;
+        for (const Entry &e : cache)
+            if (e.table == surface.table && e.w == w && e.h == h)
+                return e.ok;
+        bool ok = (w % 8u) == 0u && (h % 2u) == 0u;
+        for (uint32_t y = 0; ok && y < h; y += 2u)
+            for (uint32_t x = 0; ok && x < w; x += 8u)
+            {
+                const uint32_t first = surface.table[y * w + x];
+                uint32_t seen = 0u;
+                ok = (first % 16u) == 0u;
+                for (uint32_t j = 0; ok && j < 2u; ++j)
+                    for (uint32_t i = 0; ok && i < 8u; ++i)
+                    {
+                        const uint32_t v = surface.table[(y + j) * w + x + i];
+                        ok = v >= first && v < first + 16u && !(seen & (1u << (v - first)));
+                        seen |= 1u << (v - first);
+                    }
+            }
+        cache[next++ % 8u] = {surface.table, w, h, ok};
+        return ok;
+    }
+
+    // Linear page span [lo, hi] holding rectangle (x0..x1, y0..y1) of a surface.
+    inline void surfacePageSpan(const Surface &s, int x0, int y0, int x1, int y1, uint32_t &lo, uint32_t &hi)
+    {
+        lo = s.basePage + (static_cast<uint32_t>(y0) >> s.pageHShift) * s.pagesPerRow + (static_cast<uint32_t>(x0) >> s.pageWShift);
+        hi = s.basePage + (static_cast<uint32_t>(y1) >> s.pageHShift) * s.pagesPerRow + (static_cast<uint32_t>(x1) >> s.pageWShift);
+    }
+
     inline bool columnsPair(const SurfaceRow::Column &a, const SurfaceRow::Column &b)
     {
         return a.pageOffset == b.pageOffset && (a.index % 2u) == 0u && b.index == a.index + 1u;
@@ -1258,10 +1302,13 @@ namespace
                 cols.pair.assign(n, 0u);
                 for (size_t i = 0; i + 1u < n; ++i)
                 {
-                    bool ok = columnsPair(cols.frame[i], cols.frame[i + 1u]);
+                    // 1: frame and texel pairs both adjacent; 2: frame only
+                    // (the two texels are read one by one).
+                    uint8_t kind = columnsPair(cols.frame[i], cols.frame[i + 1u]) ? 1u : 0u;
                     if constexpr (Tex)
-                        ok = ok && columnsPair(cols.tex0[i], cols.tex0[i + 1u]);
-                    cols.pair[i] = ok ? 1u : 0u;
+                        if (kind && !columnsPair(cols.tex0[i], cols.tex0[i + 1u]))
+                            kind = 2u;
+                    cols.pair[i] = kind;
                 }
             }
         }
@@ -1286,10 +1333,106 @@ namespace
             return SurfaceRow(sampler.surface, static_cast<uint32_t>(v));
         };
 
+        // Untextured, unblended fills (clears): whole 8x2 columns of a row
+        // pair at once. Pixels may then be written in another order, which
+        // is the same only where colour and depth never share a page.
+        bool colFill = false;
+        if constexpr (!Tex && !Blend)
+        {
+            colFill = n >= 8u && surfaceColumns16(pipe.frameSurface);
+            if constexpr (ZW == PixelPipe::ZSurface)
+                colFill = false;
+            if constexpr (ZW == PixelPipe::ZWriteZ24)
+            {
+                colFill = colFill && surfaceColumns16(pipe.zSurface) && surfaceColumns16(pipe.zNibbleSurface);
+                if (colFill)
+                {
+                    uint32_t flo, fhi, zlo, zhi, nlo, nhi;
+                    surfacePageSpan(pipe.frameSurface, span.drawX0, span.drawY0, span.drawX1, span.drawY1, flo, fhi);
+                    surfacePageSpan(pipe.zSurface, span.drawX0, span.drawY0, span.drawX1, span.drawY1, zlo, zhi);
+                    surfacePageSpan(pipe.zNibbleSurface, span.drawX0, span.drawY0, span.drawX1, span.drawY1, nlo, nhi);
+                    colFill = !pageRangesOverlap(flo, fhi, zlo, zhi) && !pageRangesOverlap(flo, fhi, nlo, nhi);
+                }
+            }
+        }
+        const int lastRow = std::min(span.drawY1, yMax);
+
         for (int y = firstRow; y <= span.drawY1; ++y)
         {
             if (y < yMin || y > yMax || !ownsRow(y, band, bands))
                 continue;
+            if constexpr (!Tex && !Blend)
+            {
+                if (colFill && (y % 2) == 0 && y + 1 <= lastRow && ownsRow(y + 1, band, bands))
+                {
+                    const uint32_t color = pack32(span.r, span.g, span.b, span.a);
+                    const uint32_t zval = span.z & 0x00FFFFFFu;
+                    const uint8_t nib = static_cast<uint8_t>((span.z & 0x0Fu) << 4);
+                    SurfaceRow fr[2], zr[2], nr[2];
+                    for (int j = 0; j < 2; ++j)
+                    {
+                        fr[j] = SurfaceRow(pipe.frameSurface, static_cast<uint32_t>(y + j));
+                        if constexpr (ZW == PixelPipe::ZWriteZ24)
+                        {
+                            zr[j] = SurfaceRow(pipe.zSurface, static_cast<uint32_t>(y + j));
+                            nr[j] = SurfaceRow(pipe.zNibbleSurface, static_cast<uint32_t>(y + j));
+                        }
+                    }
+                    auto putFrame = [&](uint32_t pix)
+                    {
+                        uint8_t *const p = vram + ((pix * 4u) & (kMem - 4u));
+                        uint32_t v = color;
+                        if (frameP24)
+                        {
+                            uint32_t old;
+                            std::memcpy(&old, p, 4u);
+                            v = (old & 0xFF000000u) | (v & 0x00FFFFFFu);
+                        }
+                        std::memcpy(p, &v, 4u);
+                    };
+                    auto putZ = [&](uint32_t zpix, uint32_t npix)
+                    {
+                        uint8_t *const zp = vram + ((zpix * 4u) & (kMem - 4u));
+                        uint32_t zold;
+                        std::memcpy(&zold, zp, 4u);
+                        const uint32_t zv = (zold & 0xFF000000u) | zval;
+                        std::memcpy(zp, &zv, 4u);
+                        uint8_t &nibble = vram[(npix * 4u + 3u) & (kMem - 1u)];
+                        nibble = static_cast<uint8_t>((nibble & 0x0Fu) | nib);
+                    };
+                    size_t i = 0;
+                    while (i < n)
+                    {
+                        const int x = span.drawX0 + static_cast<int>(i);
+                        if ((x % 8) == 0 && i + 8u <= n)
+                        {
+                            const uint32_t fbase = fr[0].pixel(cols.frame[i]);
+                            for (uint32_t k = 0; k < 16u; ++k)
+                                putFrame(fbase + k);
+                            if constexpr (ZW == PixelPipe::ZWriteZ24)
+                            {
+                                const uint32_t zbase = zr[0].pixel(cols.z[i]);
+                                const uint32_t nbase = nr[0].pixel(cols.nibble[i]);
+                                for (uint32_t k = 0; k < 16u; ++k)
+                                    putZ(zbase + k, nbase + k);
+                            }
+                            i += 8u;
+                        }
+                        else
+                        {
+                            for (int j = 0; j < 2; ++j)
+                            {
+                                putFrame(fr[j].pixel(cols.frame[i]));
+                                if constexpr (ZW == PixelPipe::ZWriteZ24)
+                                    putZ(zr[j].pixel(cols.z[i]), nr[j].pixel(cols.nibble[i]));
+                            }
+                            ++i;
+                        }
+                    }
+                    ++y;
+                    continue;
+                }
+            }
             const SurfaceRow frameRow(pipe.frameSurface, static_cast<uint32_t>(y));
             SurfaceRow zRow, nibbleRow;
             if constexpr (ZW != PixelPipe::ZNone)
@@ -1392,13 +1535,27 @@ namespace
                     if constexpr (Tex)
                     {
                         uint64_t t0;
-                        std::memcpy(&t0, vram + ((row0.pixel(cols.tex0[i]) * 4u) & (kMem - 8u)), 8u);
+                        auto texels2 = [&](const SurfaceRow &row) -> uint64_t
+                        {
+                            uint64_t v;
+                            if (cols.pair[i] == 1u)
+                                std::memcpy(&v, vram + ((row.pixel(cols.tex0[i]) * 4u) & (kMem - 8u)), 8u);
+                            else
+                            {
+                                uint32_t lo, hi;
+                                std::memcpy(&lo, vram + ((row.pixel(cols.tex0[i]) * 4u) & (kMem - 4u)), 4u);
+                                std::memcpy(&hi, vram + ((row.pixel(cols.tex0[i + 1u]) * 4u) & (kMem - 4u)), 4u);
+                                v = lo | (uint64_t(hi) << 32);
+                            }
+                            return v;
+                        };
+                        t0 = texels2(row0);
                         if constexpr (Linear)
                         {
                             if (wy != 0u)
                             {
                                 uint64_t t1;
-                                std::memcpy(&t1, vram + ((row1.pixel(cols.tex0[i]) * 4u) & (kMem - 8u)), 8u);
+                                t1 = texels2(row1);
                                 t0 = lerpRows2(t0, t1, wy);
                             }
                         }

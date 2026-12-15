@@ -1,4 +1,12 @@
 #include <algorithm>
+#include <cerrno>
+#include <mutex>
+#include <string>
+#include <unordered_map>
+#if defined(__unix__) || defined(__APPLE__)
+#include <fcntl.h>
+#include <unistd.h>
+#endif
 #include <cctype>
 
 namespace
@@ -560,6 +568,45 @@ namespace
         }
 
         std::memset(dst, 0, byteCount);
+#if defined(__unix__) || defined(__APPLE__)
+        // Disc reads come in thousands per second (streamed movies and
+        // audio): keep the files open and read with pread instead of
+        // building an ifstream (open, locale, close) for each one.
+        // Same result: bytes past the end stay zero.
+        {
+            static std::mutex fdMutex;
+            static std::unordered_map<std::string, int> fds;
+            int fd = -1;
+            {
+                std::lock_guard<std::mutex> lock(fdMutex);
+                const std::string key = path.string();
+                auto it = fds.find(key);
+                if (it == fds.end())
+                {
+                    const int opened = ::open(key.c_str(), O_RDONLY | O_CLOEXEC);
+                    if (opened < 0)
+                    {
+                        g_lastCdError = -1;
+                        return false;
+                    }
+                    it = fds.emplace(key, opened).first;
+                }
+                fd = it->second;
+            }
+            size_t done = 0;
+            while (done < byteCount)
+            {
+                const ssize_t got = ::pread(fd, dst + done, byteCount - done, static_cast<off_t>(offsetBytes + done));
+                if (got < 0 && errno == EINTR)
+                    continue;
+                if (got <= 0)
+                    break;
+                done += static_cast<size_t>(got);
+            }
+            g_lastCdError = 0;
+            return true;
+        }
+#else
         std::ifstream file(path, std::ios::binary);
         if (!file.is_open())
         {
@@ -577,6 +624,7 @@ namespace
         file.read(reinterpret_cast<char *>(dst), static_cast<std::streamsize>(byteCount));
         g_lastCdError = 0;
         return true;
+#endif
     }
 
     bool readCdSectors(uint32_t lbn, uint32_t sectors, uint8_t *dst, size_t byteCount)

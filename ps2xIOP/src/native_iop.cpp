@@ -22,7 +22,7 @@ namespace ps2x::iop
         struct IopCallStats
         {
             bool enabled = std::getenv("DQ8_IOP_STATS") != nullptr;
-            uint64_t calls = 0, waited = 0;
+            uint64_t calls = 0, waited = 0, cached = 0, mismatched = 0;
             double totalNs = 0, lockNs = 0, waitNs = 0;
             uint64_t settleCycles = 0, settleBase = 0;
             std::map<uint64_t, uint64_t> bySidFn;
@@ -33,8 +33,9 @@ namespace ps2x::iop
                 if (now - since < std::chrono::seconds(10))
                     return;
                 const double secs = std::chrono::duration<double>(now - since).count();
-                std::fprintf(stderr, "[iop:stats] last %.1f s: %llu RPCs, %.0f ms inside (lock %.0f ms, waiting for IOP time %.0f ms in %llu), settle %llu IOP cycles; top:",
-                             secs, (unsigned long long)calls, totalNs / 1e6, lockNs / 1e6, waitNs / 1e6,
+                std::fprintf(stderr, "[iop:stats] last %.1f s: %llu RPCs (%llu answered from the query cache, %llu verify mismatches), %.0f ms inside (lock %.0f ms, waiting for IOP time %.0f ms in %llu), settle %llu IOP cycles; top:",
+                             secs, (unsigned long long)calls, (unsigned long long)cached, (unsigned long long)mismatched,
+                             totalNs / 1e6, lockNs / 1e6, waitNs / 1e6,
                              (unsigned long long)waited, (unsigned long long)settleCycles);
                 std::vector<std::pair<uint64_t, uint64_t>> top(bySidFn.begin(), bySidFn.end());
                 std::sort(top.begin(), top.end(), [](auto &a, auto &b) { return a.second > b.second; });
@@ -49,6 +50,39 @@ namespace ps2x::iop
             }
         };
         IopCallStats s_iopCallStats;
+
+        // PS2X_IOP_QUERY_RPC="sid:function,...": RPCs that only read IOP
+        // state (a status poll, say). Between two of them with the same
+        // arguments, if the IOP neither advanced time nor saw any other
+        // request, DMA or heap call, it is in the same state and answers the
+        // same; the cached reply is written instead of running the server
+        // again. PS2X_IOP_QUERY_VERIFY=1 runs every call and counts replies
+        // that differ from the cache.
+        std::vector<uint64_t> parseQueryRpcs()
+        {
+            std::vector<uint64_t> keys;
+            const char *text = std::getenv("PS2X_IOP_QUERY_RPC");
+            if (text == nullptr)
+                return keys;
+            std::string list(text);
+            size_t start = 0;
+            while (start < list.size())
+            {
+                size_t end = list.find(',', start);
+                if (end == std::string::npos)
+                    end = list.size();
+                const std::string item = list.substr(start, end - start);
+                const size_t colon = item.find(':');
+                if (colon != std::string::npos)
+                {
+                    const uint64_t sid = std::strtoull(item.substr(0, colon).c_str(), nullptr, 16);
+                    const uint64_t function = std::strtoull(item.substr(colon + 1).c_str(), nullptr, 16);
+                    keys.push_back((sid << 32) | (function & 0xFFFFFFFFu));
+                }
+                start = end + 1;
+            }
+            return keys;
+        }
 
         std::string moduleName(std::string_view guestPath)
         {
@@ -82,6 +116,7 @@ namespace ps2x::iop
         void stepSilently(uint32_t frames)
         {
             int16_t left, right;
+            ++generation;
             for (uint32_t index = 0; index < frames; ++index)
                 iop.step(left, right);
         }
@@ -91,8 +126,29 @@ namespace ps2x::iop
             return rendered && std::chrono::steady_clock::now() - lastRender < std::chrono::milliseconds(250);
         }
 
+        struct CachedQuery
+        {
+            uint64_t key = 0;
+            uint64_t generation = 0;
+            std::vector<uint8_t> send;
+            uint32_t receiveAddress = 0;
+            std::vector<uint8_t> reply;
+            bool valid = false;
+        };
+
+        bool isQuery(uint64_t key) const
+        {
+            return std::find(queryKeys.begin(), queryKeys.end(), key) != queryKeys.end();
+        }
+
         IopHost &host;
         lle::Iop iop;
+        // Bumped by anything that can change IOP state: time passing (samples
+        // rendered), EE DMA, heap calls and every RPC that is not a cached query.
+        uint64_t generation = 1;
+        std::vector<uint64_t> queryKeys = parseQueryRpcs();
+        bool queryVerify = std::getenv("PS2X_IOP_QUERY_VERIFY") != nullptr;
+        std::vector<CachedQuery> queryCache;
         mutable std::mutex mutex;
         std::condition_variable progressed;
         std::vector<std::string> modules;
@@ -154,6 +210,7 @@ namespace ps2x::iop
         }
 
         std::lock_guard lock(m_impl->mutex);
+        ++m_impl->generation;
         const int32_t id = m_impl->iop.loadModule(file, std::string(guestPath), argv);
         if (id > 0)
             m_impl->loaded = true;
@@ -183,27 +240,95 @@ namespace ps2x::iop
         const auto t0 = stats.enabled ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
         std::unique_lock lock(m_impl->mutex);
         const auto t1 = stats.enabled ? std::chrono::steady_clock::now() : t0;
+        const uint64_t key = (static_cast<uint64_t>(sid) << 32) | function;
+
+        Impl::CachedQuery *query = nullptr;
+        bool hit = false;
+        if (!m_impl->queryKeys.empty() && m_impl->isQuery(key))
+        {
+            for (Impl::CachedQuery &entry : m_impl->queryCache)
+            {
+                if (entry.key == key && entry.send == request->send && entry.receiveAddress == receiveAddress &&
+                    entry.reply.size() == receiveSize)
+                {
+                    query = &entry;
+                    break;
+                }
+            }
+            hit = query != nullptr && query->valid && query->generation == m_impl->generation;
+            if (hit && !m_impl->queryVerify)
+            {
+                if (receiveSize != 0u && receiveAddress != 0u)
+                    m_impl->host.writeGuest(receiveAddress, query->reply.data(), receiveSize);
+                if (stats.enabled)
+                {
+                    const auto t3 = std::chrono::steady_clock::now();
+                    ++stats.calls;
+                    ++stats.cached;
+                    stats.totalNs += std::chrono::duration<double, std::nano>(t3 - t0).count();
+                    stats.lockNs += std::chrono::duration<double, std::nano>(t1 - t0).count();
+                    ++stats.bySidFn[key];
+                    stats.report(t3);
+                }
+                return true;
+            }
+        }
+
         if (!m_impl->iop.hasServer(sid))
             return false;
         m_impl->iop.submit(request);
         m_impl->iop.settle();
         std::chrono::steady_clock::time_point t2{};
         bool waited = false;
-        // Most commands finish at once; the rest wait for IOP time to pass.
-        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
-        while (!request->done && std::chrono::steady_clock::now() < deadline)
+        if (!request->done)
         {
-            if (!waited && stats.enabled)
-                t2 = std::chrono::steady_clock::now();
-            waited = true;
-            if (m_impl->audioRunning())
-                m_impl->progressed.wait_for(lock, std::chrono::milliseconds(20));
-            else
-                m_impl->stepSilently(480u);
-            m_impl->iop.settle();
+            // Most commands finish at once; the rest wait for IOP time to pass.
+            const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+            while (!request->done && std::chrono::steady_clock::now() < deadline)
+            {
+                if (!waited && stats.enabled)
+                    t2 = std::chrono::steady_clock::now();
+                waited = true;
+                if (m_impl->audioRunning())
+                    m_impl->progressed.wait_for(lock, std::chrono::milliseconds(20));
+                else
+                    m_impl->stepSilently(480u);
+                m_impl->iop.settle();
+            }
         }
         if (!request->done)
             m_impl->host.log(LogLevel::Warning, "[iop] RPC to " + std::to_string(sid) + " timed out");
+
+        if (!m_impl->queryKeys.empty() && m_impl->isQuery(key))
+        {
+            std::vector<uint8_t> reply(receiveSize);
+            if (receiveSize != 0u && receiveAddress != 0u)
+                m_impl->host.readGuest(receiveAddress, reply.data(), receiveSize);
+            if (hit && query->reply != reply)
+                ++stats.mismatched;
+            if (query == nullptr)
+            {
+                if (m_impl->queryCache.size() >= 16u)
+                    m_impl->queryCache.clear();
+                m_impl->queryCache.emplace_back();
+                query = &m_impl->queryCache.back();
+                query->key = key;
+                query->send = request->send;
+                query->receiveAddress = receiveAddress;
+            }
+            query->reply = std::move(reply);
+            query->valid = request->done;
+            // A query that had to wait saw time pass; the answer is still
+            // the state as of now.
+            query->generation = m_impl->generation;
+            if (hit)
+                ++stats.cached;
+        }
+        else
+        {
+            ++m_impl->generation;
+        }
+
         if (stats.enabled)
         {
             const auto t3 = std::chrono::steady_clock::now();
@@ -216,7 +341,7 @@ namespace ps2x::iop
                 stats.waitNs += std::chrono::duration<double, std::nano>(t3 - t2).count();
             }
             stats.settleCycles = m_impl->iop.offClockCycles() - stats.settleBase;
-            ++stats.bySidFn[(static_cast<uint64_t>(sid) << 32) | function];
+            ++stats.bySidFn[key];
             stats.report(t3);
         }
         return request->done;
@@ -225,6 +350,7 @@ namespace ps2x::iop
     bool NativeIop::write(uint32_t address, const void *data, uint32_t size)
     {
         std::lock_guard lock(m_impl->mutex);
+        ++m_impl->generation;
         m_impl->iop.writeMemory(address, data, size);
         return true;
     }
@@ -239,12 +365,14 @@ namespace ps2x::iop
     uint32_t NativeIop::allocate(uint32_t size)
     {
         std::lock_guard lock(m_impl->mutex);
+        ++m_impl->generation;
         return m_impl->iop.allocate(size);
     }
 
     void NativeIop::release(uint32_t address)
     {
         std::lock_guard lock(m_impl->mutex);
+        ++m_impl->generation;
         m_impl->iop.release(address);
     }
 
@@ -252,6 +380,7 @@ namespace ps2x::iop
     {
         {
             std::lock_guard lock(m_impl->mutex);
+            ++m_impl->generation;
             for (uint32_t index = 0; index < count; ++index)
                 m_impl->iop.step(frames[index * 2u], frames[index * 2u + 1u]);
             m_impl->rendered = true;

@@ -733,10 +733,35 @@ inline __m128i ps2_qfsrv(__m128i rs, __m128i rt, uint32_t sa)
 #define PS2_VSQRT(x) sqrtf(x)
 #define PS2_VRSQRT(x) (1.0f / sqrtf(x))
 
-#define GPR_U32(ctx_ptr, reg_idx) ((reg_idx == 0) ? 0U : static_cast<uint32_t>(PS2_EXTRACT_EPI32_0(ctx_ptr->r[reg_idx])))
-#define GPR_S32(ctx_ptr, reg_idx) ((reg_idx == 0) ? 0 : PS2_EXTRACT_EPI32_0(ctx_ptr->r[reg_idx]))
-#define GPR_U64(ctx_ptr, reg_idx) ((reg_idx == 0) ? 0ULL : static_cast<uint64_t>(PS2_EXTRACT_EPI64_0(ctx_ptr->r[reg_idx])))
-#define GPR_S64(ctx_ptr, reg_idx) ((reg_idx == 0) ? 0LL : PS2_EXTRACT_EPI64_0(ctx_ptr->r[reg_idx]))
+// Scalar GPR access. A guest register is a 128-bit slot, but nearly every
+// instruction reads or writes only its low 32/64 bits; going through a vector
+// register for that costs a 128-bit load, a lane insert and a 128-bit store
+// (and slow vector<->integer moves on in-order ARM cores). These read and
+// write the low bytes in place, which is the same value on a little-endian
+// host, and leave the upper 64 bits untouched as before.
+static inline uint32_t Ps2GprLoad32(const R5900Context *ctx, int reg)
+{
+    uint32_t value;
+    std::memcpy(&value, &ctx->r[reg], sizeof(value));
+    return value;
+}
+
+static inline uint64_t Ps2GprLoad64(const R5900Context *ctx, int reg)
+{
+    uint64_t value;
+    std::memcpy(&value, &ctx->r[reg], sizeof(value));
+    return value;
+}
+
+static inline void Ps2GprStore64(R5900Context *ctx, int reg, uint64_t value)
+{
+    std::memcpy(&ctx->r[reg], &value, sizeof(value));
+}
+
+#define GPR_U32(ctx_ptr, reg_idx) ((reg_idx == 0) ? 0U : Ps2GprLoad32(ctx_ptr, reg_idx))
+#define GPR_S32(ctx_ptr, reg_idx) ((reg_idx == 0) ? 0 : static_cast<int32_t>(Ps2GprLoad32(ctx_ptr, reg_idx)))
+#define GPR_U64(ctx_ptr, reg_idx) ((reg_idx == 0) ? 0ULL : Ps2GprLoad64(ctx_ptr, reg_idx))
+#define GPR_S64(ctx_ptr, reg_idx) ((reg_idx == 0) ? 0LL : static_cast<int64_t>(Ps2GprLoad64(ctx_ptr, reg_idx)))
 #define GPR_VEC(ctx_ptr, reg_idx) ((reg_idx == 0) ? _mm_setzero_si128() : ctx_ptr->r[reg_idx])
 
 static inline void Ps2SetGprLow64(R5900Context *ctx, int reg, __m128i new_low)
@@ -752,9 +777,7 @@ static inline void Ps2SetGprLow64(R5900Context *ctx, int reg, __m128i new_low)
     {                                                                     \
         if ((reg_idx) != 0)                                               \
         {                                                                 \
-            __m128i _newVal = _mm_cvtsi64_si128((int64_t)(int32_t)(val)); \
-                                                                          \
-            Ps2SetGprLow64(ctx_ptr, reg_idx, _newVal);                    \
+            Ps2GprStore64(ctx_ptr, reg_idx, (uint64_t)(int64_t)(int32_t)(val)); \
         }                                                                 \
     } while (0)
 
@@ -763,8 +786,7 @@ static inline void Ps2SetGprLow64(R5900Context *ctx, int reg, __m128i new_low)
     {                                                                     \
         if ((reg_idx) != 0)                                               \
         {                                                                 \
-            __m128i _newVal = _mm_cvtsi64_si128((int64_t)(int32_t)(val)); \
-            Ps2SetGprLow64(ctx_ptr, reg_idx, _newVal);                    \
+            Ps2GprStore64(ctx_ptr, reg_idx, (uint64_t)(int64_t)(int32_t)(val)); \
         }                                                                 \
     } while (0)
 
@@ -773,8 +795,7 @@ static inline void Ps2SetGprLow64(R5900Context *ctx, int reg, __m128i new_low)
     {                                                            \
         if ((reg_idx) != 0)                                      \
         {                                                        \
-            __m128i _newVal = _mm_cvtsi64_si128((int64_t)(val)); \
-            Ps2SetGprLow64(ctx_ptr, reg_idx, _newVal);           \
+            Ps2GprStore64(ctx_ptr, reg_idx, (uint64_t)(int64_t)(val)); \
         }                                                        \
     } while (0)
 

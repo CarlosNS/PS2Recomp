@@ -90,13 +90,21 @@ namespace ps2recomp
         ss << "\n";
         if (!resumeTargets.empty())
         {
-            ss << "    switch (ctx->pc) {\n";
+            // Plain calls enter at the function start: skip the resume search.
+            ss << "    if (__builtin_expect(ctx->pc != 0x" << std::hex << function.start << "u, 0)) {\n"
+               << std::dec;
+            // Opaque copy: keeps the compiler from folding the start check
+            // back into the switch's compare tree.
+            ss << "    uint32_t resumePc = ctx->pc;\n";
+            ss << "    PS2_OPAQUE_U32(resumePc);\n";
+            ss << "    switch (resumePc) {\n";
             for (uint32_t target : resumeTargets)
             {
                 ss << "        case 0x" << std::hex << target << "u: goto label_" << target << ";\n"
                    << std::dec;
             }
             ss << "        default: break;\n";
+            ss << "    }\n";
             ss << "    }\n\n";
         }
         ss << "    ctx->pc = 0x" << std::hex << function.start << "u;\n"

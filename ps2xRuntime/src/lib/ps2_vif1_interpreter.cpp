@@ -43,6 +43,96 @@ namespace
 
         return static_cast<uint32_t>(tagLo & 0x7FFFu);
     }
+
+    // One UNPACK vector of format (VL, components) from src into the four
+    // lanes at dst: what the generic loop writes with no mask, no row
+    // addition and every source vector read. Lanes past the components keep
+    // their old value; a single component fills all four.
+    template <uint32_t VL, uint32_t Components>
+    inline void unpackVector(uint8_t *dst, const uint8_t *src, bool zeroExtend)
+    {
+        uint32_t lanes[4];
+        if constexpr (VL == 3u)
+        {
+            // V4-5: packed colour in one 16-bit value.
+            uint16_t packed;
+            std::memcpy(&packed, src, sizeof(packed));
+            lanes[0] = packed & 0x1Fu;
+            lanes[1] = (packed >> 5) & 0x1Fu;
+            lanes[2] = (packed >> 10) & 0x1Fu;
+            lanes[3] = (packed >> 15) & 0x01u;
+            std::memcpy(dst, lanes, sizeof(lanes));
+            return;
+        }
+        else if constexpr (VL == 0u && Components > 1u)
+        {
+            std::memcpy(dst, src, Components * 4u);
+            return;
+        }
+        else
+        {
+            const auto component = [&](uint32_t c) -> uint32_t {
+                if constexpr (VL == 0u)
+                {
+                    uint32_t v;
+                    std::memcpy(&v, src + c * 4u, 4u);
+                    return v;
+                }
+                else if constexpr (VL == 1u)
+                {
+                    uint16_t raw;
+                    std::memcpy(&raw, src + c * 2u, 2u);
+                    return zeroExtend ? raw : static_cast<uint32_t>(static_cast<int32_t>(static_cast<int16_t>(raw)));
+                }
+                else
+                {
+                    const uint8_t raw = src[c];
+                    return zeroExtend ? raw : static_cast<uint32_t>(static_cast<int32_t>(static_cast<int8_t>(raw)));
+                }
+            };
+            if constexpr (Components == 1u)
+            {
+                const uint32_t v = component(0u);
+                lanes[0] = lanes[1] = lanes[2] = lanes[3] = v;
+                std::memcpy(dst, lanes, sizeof(lanes));
+            }
+            else
+            {
+                for (uint32_t c = 0; c < Components; ++c)
+                    lanes[c] = component(c);
+                std::memcpy(dst, lanes, Components * 4u);
+            }
+        }
+    }
+
+    // A whole plain UNPACK (cl >= wl: every write reads a source vector).
+    template <uint32_t VL, uint32_t Components>
+    void unpackRun(uint8_t *vu1Data, const uint8_t *src, uint32_t bytesPerVector, uint32_t count,
+                   uint32_t vuAddr, uint32_t cl, uint32_t wl, bool zeroExtend)
+    {
+        uint32_t cyclePos = 0u, blockBase = vuAddr;
+        for (uint32_t i = 0; i < count; ++i, src += bytesPerVector)
+        {
+            const uint32_t destVec = (blockBase + cyclePos) & 0x3FFu;
+            unpackVector<VL, Components>(vu1Data + destVec * 16u, src, zeroExtend);
+            if (++cyclePos == wl)
+            {
+                cyclePos = 0u;
+                blockBase += cl;
+            }
+        }
+    }
+
+    using UnpackRunFn = void (*)(uint8_t *, const uint8_t *, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, bool);
+
+    // Indexed by vn * 4 + vl; null where the generic loop has to run (V2-5,
+    // V3-5 and V1-5 are not decoded there either).
+    constexpr UnpackRunFn kUnpackRuns[16] = {
+        unpackRun<0u, 1u>, unpackRun<1u, 1u>, unpackRun<2u, 1u>, nullptr,
+        unpackRun<0u, 2u>, unpackRun<1u, 2u>, unpackRun<2u, 2u>, nullptr,
+        unpackRun<0u, 3u>, unpackRun<1u, 3u>, unpackRun<2u, 3u>, nullptr,
+        unpackRun<0u, 4u>, unpackRun<1u, 4u>, unpackRun<2u, 4u>, unpackRun<3u, 4u>,
+    };
 }
 
 void PS2Memory::processVIF0Data(uint32_t srcPhys, uint32_t sizeBytes)
@@ -542,7 +632,16 @@ void PS2Memory::processVIF1Data(const uint8_t *data, uint32_t sizeBytes)
 
             const bool zeroExtend = (imm & 0x4000u) != 0u;
 
-            if (m_vu1Data && totalBytes > 0 && pos + totalBytes <= sizeBytes)
+            const uint32_t unpackMode = vif1_regs.mode & 3u;
+            const UnpackRunFn fastRun = kUnpackRuns[vn * 4u + vl];
+            if (m_vu1Data && totalBytes > 0 && pos + totalBytes <= sizeBytes && fastRun && !maskEnable &&
+                cl >= wl && (unpackMode == 0u || unpackMode == 3u))
+            {
+                // The usual case: no mask, no row addition, every write reads
+                // a source vector. Same writes as the loop below.
+                fastRun(m_vu1Data, data + pos, bytesPerVector, writeVectorCount, vuAddr, cl, wl, zeroExtend);
+            }
+            else if (m_vu1Data && totalBytes > 0 && pos + totalBytes <= sizeBytes)
             {
                 const uint8_t *srcBase = data + pos;
                 uint32_t srcIndex = 0u;

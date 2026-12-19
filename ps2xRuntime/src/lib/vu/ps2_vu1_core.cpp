@@ -225,7 +225,55 @@ bool VU1Interpreter::pipelinesPending() const
 void VU1Interpreter::flushPipelines()
 {
     while (pipelinesPending())
+    {
+        if (m_xgkick.active && !m_fdiv.valid && !m_efu[0].valid && !m_efu[1].valid &&
+            (m_activeFlags | m_activeStores | m_activeVfWrites | m_activeViWrites | m_activeAccWrites) == 0u &&
+            m_activeVuData && m_activeVuDataSize != 0u)
+        {
+            drainXgkick();
+            continue;
+        }
         advanceOneCycle();
+    }
+}
+
+void VU1Interpreter::drainXgkick()
+{
+    // Only PATH1 is left, so nothing else changes VU memory or the clock's
+    // meaning: a GIFtag's data goes in one copy and the clock jumps by the
+    // two cycles a qword the per-cycle loop would take, ending on the same
+    // cycle (credit back to 0). GIFtags still go through progressXgkick.
+    while (m_xgkick.active)
+    {
+        const uint32_t end = m_xgkick.currentTagEnd;
+        if (end != 0u && m_xgkick.copiedBytes < end && m_xgkick.cycleCredit < 2u)
+        {
+            const uint32_t bytes = end - m_xgkick.copiedBytes; // whole qwords
+            uint32_t copied = 0u;
+            while (copied < bytes)
+            {
+                const uint32_t source = (m_xgkick.sourceAddress + m_xgkick.copiedBytes + copied) % m_activeVuDataSize;
+                const uint32_t piece = std::min(bytes - copied, m_activeVuDataSize - source);
+                std::memcpy(m_xgkick.packet.data() + m_xgkick.copiedBytes + copied, m_activeVuData + source, piece);
+                copied += piece;
+            }
+            m_xgkick.copiedBytes = end;
+            m_cycle += 2ull * (bytes / 16u) - m_xgkick.cycleCredit;
+            m_state.cycles = m_cycle;
+            m_xgkick.cycleCredit = 0u;
+            if (m_xgkick.currentTagEop)
+                finishXgkick();
+            else
+            {
+                m_xgkick.currentTagEnd = 0u;
+                m_xgkick.currentTagEop = false;
+            }
+            continue;
+        }
+        ++m_cycle;
+        m_state.cycles = m_cycle;
+        progressXgkick();
+    }
 }
 
 uint64_t VU1Interpreter::calculatePairReadyCycle(const DecodedInstructionPair &decoded) const

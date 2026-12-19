@@ -274,6 +274,40 @@ Run::PendingFlags *Run::commitFlags(PendingFlags *head, PendingFlags *tail, uint
     if (end == head)
         return head;
 
+    if (m_fssetQueued == 0u)
+    {
+        // No FSSET queued, so the sticky bits fold once at the end, and MAC,
+        // the current status bits and CLIP each keep the last result that
+        // writes them. FMAC results (writes 3) mixed with CLIP's (8) are the
+        // common case: one pass that vectorizes collects the sticky
+        // conditions and which kinds were written, then short scans back
+        // from the end find the last writer of each.
+        uint32_t conditions = 0u, written = 0u;
+        for (const PendingFlags *entry = head; entry != end; ++entry)
+        {
+            const uint32_t writes = entry->writes;
+            conditions |= (entry->value | entry->sticky) & (0u - ((writes >> 1u) & 1u));
+            written |= writes;
+        }
+        const auto lastValue = [&](uint32_t bit) {
+            const PendingFlags *entry = end;
+            do
+                --entry;
+            while ((entry->writes & bit) == 0u);
+            return entry->value;
+        };
+        if ((written & 1u) != 0u)
+            m_state.mac = lastValue(1u);
+        if ((written & 8u) != 0u)
+            m_state.clip = lastValue(8u);
+        if ((written & 2u) != 0u)
+        {
+            const uint32_t now = statusOf(lastValue(2u));
+            m_state.status = (m_state.status & 0xFF0u) | now | ((now | statusOf(conditions)) << 6u);
+        }
+        return end;
+    }
+
     // Usually every one is an FMAC result: the last sets MAC and the current
     // status bits, and all of them add to the sticky bits. That loop vectorizes.
     uint32_t conditions = 0u, other = 0u;

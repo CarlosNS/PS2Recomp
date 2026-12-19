@@ -1303,9 +1303,13 @@ namespace
     // x a multiple of 8 are four word pairs 16 bytes apart: pixel x+2k(+1)
     // at word w+4k(+1), w = the word of x, and all eight inside one aligned
     // 16-word block (true for PSMCT32/24: a row of an 8x2 column).
-    bool surfaceRuns8(const Surface &surface)
+    // alphaKinds: also T8H/T4HL/T4HH, which live in the alpha byte of the
+    // CT32 layout (only the upload writer handles those as runs).
+    bool surfaceRuns8(const Surface &surface, bool alphaKinds = false)
     {
-        if (!surface.table || (surface.kind != PixelKind::P32 && surface.kind != PixelKind::P24))
+        const bool alpha = surface.kind == PixelKind::P8H || surface.kind == PixelKind::P4HL ||
+                           surface.kind == PixelKind::P4HH;
+        if (!surface.table || (surface.kind != PixelKind::P32 && surface.kind != PixelKind::P24 && !(alphaKinds && alpha)))
             return false;
         struct Entry { const u16 *table; uint32_t w, h; bool ok; };
         thread_local Entry cache[8] = {};
@@ -3579,18 +3583,105 @@ namespace
         // surfacePairsAdjacent / surfaceRuns8 of a fast P32 surface, looked
         // up once per writer instead of once per row.
         bool pairs = false, runs = false;
+        // The 8- and 4-bit kinds (T8, T4, T8H, T4HL, T4HH) addressed through
+        // surface by rowSmall; operator() keeps the GSMem function for them.
+        bool small = false;
+        uint8_t pixelKindPsm = 0u;
 
         UploadWriter(uint8_t *vram_, const Fn *fns, const GSTransferCommand &transfer, uint32_t vramSize)
             : vram(vram_), fn(fns[transfer.bitbltbuf.dpsm & 0x3Fu]), dbp(transfer.bitbltbuf.dbp),
               dbw(std::max<uint32_t>(transfer.bitbltbuf.dbw, 1u))
         {
             const uint8_t psm = transfer.bitbltbuf.dpsm;
+            pixelKindPsm = psm;
             fast = psm != GS_PSM_Z24 && vramSize == GSMem::MEMORY_SIZE && writableKind(pixelKindOf(psm)) &&
                    surface.setup(psm, dbp, dbw);
             if (fast && surface.kind == PixelKind::P32)
             {
                 pairs = surfacePairsAdjacent(surface);
                 runs = surfaceRuns8(surface);
+            }
+            else if (!fast && vramSize == GSMem::MEMORY_SIZE && smallKind(pixelKindOf(psm)))
+            {
+                small = surface.setup(psm, dbp, dbw);
+                runs = small && surface.kind == PixelKind::P8H && surfaceRuns8(surface, true);
+            }
+        }
+
+        static bool smallKind(PixelKind kind)
+        {
+            return kind == PixelKind::P8 || kind == PixelKind::P4 || kind == PixelKind::P8H ||
+                   kind == PixelKind::P4HL || kind == PixelKind::P4HH;
+        }
+
+        // count 8- or 4-bit pixels to (x.., y): the same writes as operator()
+        // one by one (GSMem's byte address and nibble shift per kind). Pixel
+        // i is src[i] for T8/T8H, else nibble first + i of src, low first.
+        void rowSmall(uint32_t x, uint32_t y, const uint8_t *src, uint32_t first, uint32_t count) const
+        {
+            const auto nibble = [&](uint32_t i) { return (src[(first + i) >> 1] >> (((first + i) & 1u) * 4u)) & 0x0Fu; };
+            if (!small)
+            {
+                const uint8_t psm = pixelKindPsm;
+                const bool eight = psm == GS_PSM_T8 || psm == GS_PSM_T8H;
+                for (uint32_t i = 0; i < count; ++i)
+                    (*this)(x + i, y, eight ? src[i] : nibble(i));
+                return;
+            }
+            constexpr uint32_t kMem = static_cast<uint32_t>(GSMem::MEMORY_SIZE);
+            const SurfaceRow row(surface, y);
+            switch (surface.kind)
+            {
+            case PixelKind::P8:
+                for (uint32_t i = 0; i < count; ++i)
+                    vram[row.pixel(x + i) & (kMem - 1u)] = src[i];
+                break;
+            case PixelKind::P8H:
+                for (uint32_t i = 0; i < count;)
+                {
+                    const uint32_t pix = row.pixel(x + i);
+                    if (runs && ((x + i) % 8u) == 0u && i + 8u <= count)
+                    {
+                        // 8 pixels = 4 word pairs 16 bytes apart in one
+                        // 64-byte block (surfaceRuns8); alpha byte of each.
+                        uint8_t *const dst = vram + ((pix * 4u) & (kMem - 64u)) + (pix % 16u) * 4u + 3u;
+                        for (uint32_t k = 0; k < 4u; ++k)
+                        {
+                            dst[k * 16u] = src[i + 2u * k];
+                            dst[k * 16u + 4u] = src[i + 2u * k + 1u];
+                        }
+                        i += 8u;
+                        continue;
+                    }
+                    vram[(pix * 4u + 3u) & (kMem - 1u)] = src[i];
+                    ++i;
+                }
+                break;
+            case PixelKind::P4:
+                for (uint32_t i = 0; i < count; ++i)
+                {
+                    const uint32_t pix = row.pixel(x + i);
+                    uint8_t &b = vram[(pix >> 1) & (kMem - 1u)];
+                    const uint32_t shift = (pix & 1u) * 4u;
+                    b = static_cast<uint8_t>((b & ~(0x0Fu << shift)) | (nibble(i) << shift));
+                }
+                break;
+            case PixelKind::P4HL:
+                for (uint32_t i = 0; i < count; ++i)
+                {
+                    uint8_t &b = vram[(row.pixel(x + i) * 4u + 3u) & (kMem - 1u)];
+                    b = static_cast<uint8_t>((b & 0xF0u) | nibble(i));
+                }
+                break;
+            case PixelKind::P4HH:
+                for (uint32_t i = 0; i < count; ++i)
+                {
+                    uint8_t &b = vram[(row.pixel(x + i) * 4u + 3u) & (kMem - 1u)];
+                    b = static_cast<uint8_t>((b & 0x0Fu) | (nibble(i) << 4u));
+                }
+                break;
+            default:
+                break;
             }
         }
 
@@ -3656,6 +3747,7 @@ namespace
     {
         static constexpr bool enabled = false;
         void operator()(uint32_t, uint32_t, const uint8_t *, uint32_t) const {}
+        void small(uint32_t, uint32_t, const uint8_t *, uint32_t, uint32_t) const {}
     };
 
     // UploadWriter::row32 as unpackUpload's 32-bit row hook (rows already
@@ -3665,6 +3757,10 @@ namespace
         static constexpr bool enabled = true;
         const UploadWriter &writer;
         void operator()(uint32_t x, uint32_t y, const uint8_t *src, uint32_t count) const { writer.row32(x, y, src, count); }
+        void small(uint32_t x, uint32_t y, const uint8_t *src, uint32_t first, uint32_t count) const
+        {
+            writer.rowSmall(x, y, src, first, count);
+        }
     };
 
     // Unpacks one chunk of a host-to-local transfer, calling write(x, y, value)
@@ -3681,6 +3777,7 @@ namespace
         const uint32_t rrw = transfer.trxreg.rrw;
         const uint32_t dsax = transfer.trxpos.dsax;
         uint32_t offset = 0u;
+        uint32_t nibble = 0u; // 4-bit formats: the half byte at offset already written
 
         auto advancePixel = [&](uint32_t count)
         {
@@ -3758,23 +3855,40 @@ namespace
             }
             case GS_PSM_T8:
             case GS_PSM_T8H:
-                write(state.x, state.y, data[offset++]);
-                advancePixel(1u);
-                break;
             case GS_PSM_T4:
             case GS_PSM_T4HL:
             case GS_PSM_T4HH:
             {
-                const uint8_t packed = data[offset++];
-                const uint32_t firstPixel = state.copiedPixels;
-                write(dsax + (firstPixel % rrw), transfer.trxpos.dsay + (firstPixel / rrw), packed & 0x0Fu);
-                if (firstPixel + 1u < state.totalPixels)
+                // The rest of the current row in one go, like CT32. A 4-bit
+                // byte holds two pixels, low nibble first; with an odd row
+                // width its high nibble starts the next row (nibble carries
+                // the half byte over). Chunks start on a byte: copiedPixels
+                // only goes odd when the transfer ends.
+                const bool four = dpsm != GS_PSM_T8 && dpsm != GS_PSM_T8H;
+                const uint32_t avail = four ? (sizeBytes - offset) * 2u - nibble : sizeBytes - offset;
+                const uint32_t rowLeft = rrw - (state.copiedPixels % rrw);
+                const uint32_t count = std::min({avail, rowLeft, state.totalPixels - state.copiedPixels});
+                if (keepRow(state.y))
                 {
-                    const uint32_t secondPixel = firstPixel + 1u;
-                    write(dsax + (secondPixel % rrw), transfer.trxpos.dsay + (secondPixel / rrw),
-                          (packed >> 4u) & 0x0Fu);
+                    if constexpr (Row32::enabled)
+                        row32.small(state.x, state.y, data + offset, four ? nibble : 0u, count);
+                    else
+                        for (uint32_t i = 0; i < count; ++i)
+                        {
+                            const uint32_t n = nibble + i;
+                            write(state.x + i, state.y,
+                                  four ? (data[offset + (n >> 1)] >> ((n & 1u) * 4u)) & 0x0Fu : data[offset + i]);
+                        }
                 }
-                advancePixel(std::min<uint32_t>(2u, state.totalPixels - firstPixel));
+                if (four)
+                {
+                    nibble += count;
+                    offset += nibble >> 1;
+                    nibble &= 1u;
+                }
+                else
+                    offset += count;
+                advancePixel(count);
                 break;
             }
             default:

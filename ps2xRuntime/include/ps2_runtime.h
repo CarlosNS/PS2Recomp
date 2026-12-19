@@ -345,6 +345,13 @@ public:
     void setExternalPresenter(FramePumpCallback pump, void *userData);
     [[nodiscard]] bool hasExternalPresenter() const { return m_framePump != nullptr; }
 
+    // The aspect the built-in window shows each frame at, asked once per frame
+    // so a host can follow a game setting (e.g. a 4:3 / 16:9 option). A value
+    // <= 0.1 falls back to PS2X_DISPLAY_ASPECT, or square pixels without it.
+    // Called on the presenting thread. Set before run().
+    using DisplayAspectQuery = float (*)();
+    void setDisplayAspectQuery(DisplayAspectQuery query) { m_displayAspectQuery = query; }
+
     using RecompiledFunction = void (*)(uint8_t *, R5900Context *, PS2Runtime *);
 
     enum class GuestBranchKind
@@ -598,6 +605,7 @@ private:
     std::atomic<bool> m_missingFunctionReported{false};
     std::atomic<bool> m_stopRequested{false};
     FramePumpCallback m_framePump = nullptr;
+    DisplayAspectQuery m_displayAspectQuery = nullptr;
     void *m_framePumpUserData = nullptr;
     DebugUiCallback m_debugUiInitCallback = nullptr;
     DebugUiCallback m_debugUiDrawCallback = nullptr;

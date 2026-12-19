@@ -2779,11 +2779,14 @@ void PS2Runtime::run()
         const float screenHeight = static_cast<float>(GetScreenHeight());
         // PS2X_DISPLAY_ASPECT (e.g. 1.3333) shows the frame at a TV aspect instead of
         // square pixels: PAL discs often render 512x512 that a TV stretches to 4:3.
-        static const float kDisplayAspect = [] {
+        static const float kEnvDisplayAspect = [] {
             const char *value = std::getenv("PS2X_DISPLAY_ASPECT");
             return value ? static_cast<float>(std::atof(value)) : 0.0f;
         }();
-        const bool tvAspect = kDisplayAspect > 0.1f;
+        // A host query (the game's own screen-size option) wins when it answers.
+        const float queriedAspect = m_displayAspectQuery ? m_displayAspectQuery() : 0.0f;
+        const float displayAspect = queriedAspect > 0.1f ? queriedAspect : kEnvDisplayAspect;
+        const bool tvAspect = displayAspect > 0.1f;
         const float fitScale = std::min(screenWidth / srcWidth, screenHeight / srcHeight);
         // Snap upscales to an integer multiple: a fractional nearest-neighbour scale
         // duplicates some pixel columns and not others, which shreds 1px font stems.
@@ -2795,8 +2798,8 @@ void PS2Runtime::run()
             SetTextureFilter(frameTex, wantedFilter);
             frameTexFilter = wantedFilter;
         }
-        const float tvHeight = std::min(screenHeight, screenWidth / std::max(kDisplayAspect, 0.1f));
-        const float dstWidth = tvAspect ? tvHeight * kDisplayAspect : srcWidth * scale;
+        const float tvHeight = std::min(screenHeight, screenWidth / std::max(displayAspect, 0.1f));
+        const float dstWidth = tvAspect ? tvHeight * displayAspect : srcWidth * scale;
         const float dstHeight = tvAspect ? tvHeight : srcHeight * scale;
         const Rectangle srcRect{0.0f, 0.0f, srcWidth, srcHeight};
         // Whole-pixel origin, else centring can land the quad on a half pixel.

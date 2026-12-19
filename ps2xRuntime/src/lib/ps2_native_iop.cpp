@@ -110,61 +110,65 @@ namespace ps2_native_iop
             return value && value[0] == '1';
         }();
 
+        // Plays the sound the IOP makes at the game's pace without changing
+        // its pitch. Below full speed the IOP makes less than 48000 samples a
+        // second; resampling that slower would play it lower, like a record
+        // slowing down. Instead WSOLA time-stretching: 40 ms Hann grains, 50%
+        // overlap, each grain taken where it best continues the previous one
+        // (within 5 ms of where the playback rate puts it), so tempo follows
+        // the game and pitch stays. At rate 1 the grains line up exactly and
+        // the sound passes through unchanged.
         class GuestClockedOutput
         {
         public:
+            GuestClockedOutput()
+            {
+                for (uint32_t index = 0; index < kGrain; ++index)
+                    m_window[index] = static_cast<float>(
+                        0.5 - 0.5 * std::cos(2.0 * 3.14159265358979323846 * index / kGrain));
+            }
+
             uint32_t fill(ps2x::iop::NativeIop &source, int16_t *out, uint32_t frames)
             {
-                // Top the queue up to the target plus this callback.
-                const uint32_t want = frames + kTarget > m_count ? frames + kTarget - m_count : 0u;
-                const uint32_t room = kCapacity - m_count;
-                const uint32_t ask = std::min(want, room);
+                // Keep about twice the target queued; the IOP gives no more
+                // than the game's clock allows anyway.
+                const uint32_t level = unread();
                 uint32_t made = 0u;
-                if (ask != 0u)
+                if (level < 2u * kTarget)
                 {
-                    m_scratch.resize(static_cast<size_t>(ask) * 2u);
-                    made = source.render(m_scratch.data(), ask);
-                    for (uint32_t index = 0; index < made; ++index)
+                    const uint32_t ask = std::min(2u * kTarget - level, kCapacity - inputFrames());
+                    if (ask != 0u)
                     {
-                        const uint32_t slot = (m_head + m_count) % kCapacity;
-                        m_queue[slot * 2u] = m_scratch[index * 2u];
-                        m_queue[slot * 2u + 1u] = m_scratch[index * 2u + 1u];
-                        ++m_count;
+                        m_scratch.resize(static_cast<size_t>(ask) * 2u);
+                        made = source.render(m_scratch.data(), ask);
+                        compact();
+                        for (uint32_t index = 0; index < made * 2u; ++index)
+                            m_in.push_back(static_cast<float>(m_scratch[index]));
                     }
                 }
-                // Full speed keeps the queue at target + frames: rate 1.
-                const double level = static_cast<double>(m_count) / static_cast<double>(kTarget + frames);
-                const double target = std::clamp(level, kMinRate, kMaxRate);
-                m_rate += 0.05 * (target - m_rate);
+                // Rate = how fast the IOP has been making sound lately (per
+                // 100 ms, smoothed over about half a second), nudged by how far
+                // the queue is from its target, so tempo drifts with the game
+                // instead of wobbling.
+                m_madeWindow += made;
+                m_playedWindow += frames;
+                if (m_playedWindow >= 4800u)
+                {
+                    const double pace = static_cast<double>(m_madeWindow) / static_cast<double>(m_playedWindow);
+                    m_pace += 0.2 * (std::min(pace, 1.1) - m_pace);
+                    m_madeWindow = m_playedWindow = 0u;
+                }
+                const double error = (static_cast<double>(unread()) - kTarget) / static_cast<double>(kTarget);
+                const double target = std::clamp(m_pace * (1.0 + 0.5 * error), kMinRate, kMaxRate);
+                m_rate += 0.1 * (target - m_rate);
+
                 for (uint32_t index = 0; index < frames; ++index)
                 {
-                    if (m_count >= 2u)
-                    {
-                        const uint32_t a = m_head, b = (m_head + 1u) % kCapacity;
-                        for (int channel = 0; channel < 2; ++channel)
-                        {
-                            const double x0 = m_queue[a * 2u + channel], x1 = m_queue[b * 2u + channel];
-                            m_last[channel] = static_cast<float>(x0 + (x1 - x0) * m_pos);
-                        }
-                        m_pos += m_rate;
-                        while (m_pos >= 1.0 && m_count >= 2u)
-                        {
-                            m_pos -= 1.0;
-                            m_head = (m_head + 1u) % kCapacity;
-                            --m_count;
-                        }
-                        if (m_pos >= 1.0)
-                            m_pos = 0.0;
-                    }
-                    else
-                    {
-                        // Out of sound: fade what was playing instead of a click.
-                        m_last[0] *= 0.97f;
-                        m_last[1] *= 0.97f;
-                        ++m_starvedFrames;
-                    }
-                    out[index * 2u] = static_cast<int16_t>(std::lrint(m_last[0]));
-                    out[index * 2u + 1u] = static_cast<int16_t>(std::lrint(m_last[1]));
+                    if (m_outPos == kHop)
+                        makeGrain();
+                    out[index * 2u] = clip(m_ola[m_outPos * 2u]);
+                    out[index * 2u + 1u] = clip(m_ola[m_outPos * 2u + 1u]);
+                    ++m_outPos;
                 }
                 m_rateSum += m_rate;
                 m_minRate = std::min(m_minRate, m_rate);
@@ -185,14 +189,120 @@ namespace ps2_native_iop
             }
 
         private:
-            static constexpr uint32_t kCapacity = 16384u;
-            static constexpr uint32_t kTarget = 2048u; // 43 ms
-            static constexpr double kMinRate = 0.6, kMaxRate = 1.02;
-            std::vector<int16_t> m_queue = std::vector<int16_t>(kCapacity * 2u);
+            static constexpr uint32_t kGrain = 1920u;          // 40 ms
+            static constexpr uint32_t kHop = kGrain / 2u;      // output step, 20 ms
+            static constexpr uint32_t kSeek = 240u;            // +-5 ms search
+            static constexpr uint32_t kTarget = 4096u;         // ~85 ms queued past the play position
+            static constexpr uint32_t kCapacity = 32768u;
+            static constexpr double kMinRate = 0.5, kMaxRate = 1.03;
+
+            uint32_t inputFrames() const { return static_cast<uint32_t>(m_in.size() / 2u - m_start); }
+            // Input not yet played: from the nominal next grain position on.
+            uint32_t unread() const
+            {
+                const double rest = static_cast<double>(inputFrames()) - m_next;
+                return rest > 0.0 ? static_cast<uint32_t>(rest) : 0u;
+            }
+            const float *frame(uint32_t index) const { return m_in.data() + (m_start + index) * 2u; }
+            static int16_t clip(float value)
+            {
+                return static_cast<int16_t>(std::lrint(std::clamp(value, -32768.0f, 32767.0f)));
+            }
+            void compact()
+            {
+                if (m_start > kCapacity / 2u)
+                {
+                    m_in.erase(m_in.begin(), m_in.begin() + static_cast<std::ptrdiff_t>(m_start) * 2);
+                    m_start = 0u;
+                }
+            }
+            void drop(uint32_t count)
+            {
+                count = std::min(count, inputFrames());
+                m_start += count;
+                m_next -= count;
+                m_reference -= static_cast<int64_t>(count);
+            }
+
+            // Where in [lo, hi] a grain best continues the previous one.
+            uint32_t bestStart(uint32_t lo, uint32_t hi, uint32_t reference) const
+            {
+                uint32_t best = lo;
+                double bestScore = -1e300;
+                for (uint32_t start = lo; start <= hi; ++start)
+                {
+                    double dot = 0.0, energy = 1.0;
+                    for (uint32_t index = 0; index < kHop; index += 4u)
+                    {
+                        const float *candidate = frame(start + index);
+                        const float *wanted = frame(reference + index);
+                        const double x = candidate[0] + candidate[1];
+                        dot += x * (wanted[0] + wanted[1]);
+                        energy += x * x;
+                    }
+                    const double score = dot / std::sqrt(energy);
+                    if (score > bestScore)
+                    {
+                        bestScore = score;
+                        best = start;
+                    }
+                }
+                return best;
+            }
+
+            void makeGrain()
+            {
+                // Shift the overlap-add buffer by one hop.
+                std::copy(m_ola.begin() + kHop * 2u, m_ola.end(), m_ola.begin());
+                std::fill(m_ola.begin() + kHop * 2u, m_ola.end(), 0.0f);
+                m_outPos = 0u;
+
+                const uint32_t have = inputFrames();
+                const uint32_t nominal = static_cast<uint32_t>(std::max(0.0, m_next));
+                // Wait, once out of sound, until there is some to spare again;
+                // the grain windows fade out and back in on their own.
+                const uint32_t needed = nominal + kSeek + kGrain + (m_playing ? 0u : kHop);
+                if (have < needed)
+                {
+                    m_playing = false;
+                    m_reference = -1;
+                    m_starvedFrames += kHop;
+                    return;
+                }
+                uint32_t start = nominal;
+                if (m_reference >= 0 && m_playing)
+                {
+                    const uint32_t reference = static_cast<uint32_t>(m_reference);
+                    const uint32_t lo = nominal > kSeek ? nominal - kSeek : 0u;
+                    if (reference + kHop <= have)
+                        start = bestStart(lo, nominal + kSeek, reference);
+                }
+                m_playing = true;
+                for (uint32_t index = 0; index < kGrain; ++index)
+                {
+                    const float *source = frame(start + index);
+                    m_ola[index * 2u] += source[0] * m_window[index];
+                    m_ola[index * 2u + 1u] += source[1] * m_window[index];
+                }
+                m_reference = start + kHop;
+                m_next += kHop * m_rate;
+                // Nothing before the next search window or the next reference is needed.
+                const double keepFrom = std::min(m_next - kSeek, static_cast<double>(start + kHop));
+                if (keepFrom > 1.0)
+                    drop(static_cast<uint32_t>(keepFrom) - 1u);
+            }
+
+            std::vector<float> m_in;
+            uint32_t m_start = 0u;
             std::vector<int16_t> m_scratch;
-            uint32_t m_head = 0u, m_count = 0u;
-            double m_pos = 0.0, m_rate = 1.0;
-            float m_last[2]{};
+            std::vector<float> m_window = std::vector<float>(kGrain);
+            std::vector<float> m_ola = std::vector<float>(kGrain * 2u);
+            uint32_t m_outPos = kHop;
+            double m_next = 0.0; // nominal start of the next grain, in queued frames
+            int64_t m_reference = -1; // where the last grain would naturally go on, -1 after a gap
+            bool m_playing = false;
+            double m_rate = 1.0, m_pace = 1.0;
+            uint32_t m_madeWindow = 0u, m_playedWindow = 0u;
             double m_rateSum = 0.0, m_minRate = 10.0;
             uint64_t m_calls = 0u, m_starvedFrames = 0u;
         };

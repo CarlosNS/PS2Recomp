@@ -19,6 +19,7 @@ extern "C"
 }
 #endif
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <deque>
@@ -619,6 +620,10 @@ namespace ps2_stubs
             // ahead; the bytes after it go back to the game's ring.
             bool audioStopped = false;
             size_t pssGivenBack = 0u;
+            // PTS of the audio packet the last stop happened at. Until it is
+            // due the stream is backpressured, so the game's next calls cost
+            // nothing instead of copying and handing back the same bytes.
+            int64_t heldAudioPts90k = -1;
         };
 
         struct MpegStreamCallbackEvent
@@ -1573,8 +1578,10 @@ namespace ps2_stubs
                         buffer.resize(keep);
                         playback.pssGuestAddrs.resize(std::min(playback.pssGuestAddrs.size(), keep));
                         playback.audioStopped = true;
+                        playback.heldAudioPts90k = pes.pts90k;
                         return;
                     }
+                    playback.heldAudioPts90k = -1;
                     if (pes.pts90k >= 0)
                     {
                         if (playback.firstAudioPts90k < 0)
@@ -1683,8 +1690,10 @@ namespace ps2_stubs
             // Audio goes to the game as it is demuxed, so stay a short lead ahead
             // of what has played (by the sound actually produced, not by the
             // pictures, which fall behind whenever decoding does).
-            const bool audioAhead = playback.lastAudioPts90k >= 0 &&
-                                    mpegAudioLeadExceeded(playback, playback.lastAudioPts90k);
+            const bool audioAhead = (playback.lastAudioPts90k >= 0 &&
+                                     mpegAudioLeadExceeded(playback, playback.lastAudioPts90k)) ||
+                                    (playback.heldAudioPts90k >= 0 &&
+                                     mpegAudioLeadExceeded(playback, playback.heldAudioPts90k));
             return !g_mpeg_stub_state.currentCdStreamEofSeen &&
                    (audioAhead || playback.pendingEsBytes >= mpegMaxPendingEsBytes() ||
                     playback.decodedFrames.size() >= kMaxDecodedPicturesAhead);
@@ -1744,10 +1753,12 @@ namespace ps2_stubs
             playback.sawInput = true;
 
             playback.pssBuffer.insert(playback.pssBuffer.end(), data, data + size);
-            playback.pssGuestAddrs.reserve(playback.pssGuestAddrs.size() + size);
+            const size_t addrBase = playback.pssGuestAddrs.size();
+            playback.pssGuestAddrs.resize(addrBase + size);
+            uint32_t *addrs = playback.pssGuestAddrs.data() + addrBase;
             for (size_t i = 0; i < size; ++i)
             {
-                playback.pssGuestAddrs.push_back(guestAddr + static_cast<uint32_t>(i));
+                addrs[i] = guestAddr + static_cast<uint32_t>(i);
             }
             processPssBuffer(mpegAddr, playback, callbackEvents);
         }
@@ -1764,7 +1775,9 @@ namespace ps2_stubs
             {
                 const uint32_t curAddr = addr + static_cast<uint32_t>(copied);
                 const uint32_t offset = curAddr & PS2_RAM_MASK;
-                size_t chunk = std::min<size_t>(size - copied, PS2_RAM_SIZE - offset);
+                // Pieces of at most 16 KB: once a piece stops at an audio
+                // packet too far ahead, the rest is only counted, not copied.
+                size_t chunk = std::min<size_t>({size - copied, PS2_RAM_SIZE - offset, size_t{16384}});
                 if (chunk == 0u)
                 {
                     break;

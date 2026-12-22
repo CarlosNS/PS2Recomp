@@ -1,5 +1,6 @@
 #include "ps2_vu1_exec.inl"
 #include "ps2_vu1_program.h"
+#include "ps2_vu1_static.h"
 #include "runtime/ps2_vu1.h"
 #include "runtime/gs/ps2_gif_arbiter.h"
 #include "runtime/gs/gs_frontend.h"
@@ -19,6 +20,7 @@
 #include <limits>
 #include <map>
 #include <mutex>
+#include <optional>
 #include <set>
 #include <tuple>
 #include <ps2_log.h>
@@ -104,7 +106,10 @@ void VU1Interpreter::reset()
     resetScheduler();
     // VU0 resets for every micro call; VU1 only at startup, and in tests.
     if (m_unit == Unit::VU1)
+    {
         ps2_vu_program::forgetRoutines();
+        ps2_vu_static::forgetPrograms();
+    }
 }
 
 void VU1Interpreter::progressXgkick()
@@ -187,6 +192,12 @@ void VU1Interpreter::finishXgkick()
     if (!m_xgkick.active)
         return;
 
+    if (auto *const packets = ps2_vu_static::Check::capture(); packets && m_unit == Unit::VU1)
+    {
+        const auto *const size = reinterpret_cast<const uint8_t *>(&m_xgkick.totalBytes);
+        packets->insert(packets->end(), size, size + sizeof(m_xgkick.totalBytes));
+        packets->insert(packets->end(), m_xgkick.packet.data(), m_xgkick.packet.data() + m_xgkick.totalBytes);
+    }
     if (m_activeMemory)
         m_activeMemory->submitGifPacket(GifPathId::Path1, m_xgkick.packet.data(), m_xgkick.totalBytes);
     else if (m_activeGs)
@@ -454,15 +465,40 @@ void VU1Interpreter::run(uint8_t *vuCode, uint32_t codeSize,
         rebuildDecodedCodeCache(vuCode, codeSize, memory,
             m_unit == Unit::VU1 ? memory->getVU1CodeGeneration() : memory->getVU0CodeGeneration());
     commitReadyPipelines();
+    std::optional<ps2_vu_static::Check> check;
     // A drained VU1 at the entry of a compiled program runs it whole.
     if (trackedCode && m_unit == Unit::VU1 && m_useCompiledExecution &&
         budgetEnd - m_cycle >= ps2_vu_program::kMinimumBudget && ps2_vu_program::Access::drained(*this))
     {
         const uint64_t generation = memory->getVU1CodeGeneration();
-        if (const auto routine = ps2_vu_program::find(vuCode, codeSize, m_state.pc, generation))
-            programEnded = ps2_vu_program::run(*this, vuCode, codeSize, budgetEnd, routine);
-        else
-            ps2_vu_program::recordMissing(vuCode, codeSize, m_state.pc);
+        // With its timing resolved at compile time if there is such a version of
+        // it, and otherwise with the routines that keep track of it as they run.
+        const ps2_vu_static::Mode staticMode = ps2_vu_static::mode();
+        if (staticMode != ps2_vu_static::Mode::Off && !m_viBranchBackupValid)
+        {
+            const ps2_vu_static::Lookup program = ps2_vu_static::find(vuCode, codeSize, m_state.pc, generation);
+            if (!program.run)
+            {
+                ps2_vu_static::countMissing();
+                if (ps2_vu_static::available())
+                    ps2_vu_program::recordMissing(vuCode, codeSize, m_state.pc);
+            }
+            else if (staticMode == ps2_vu_static::Mode::Verify)
+                check.emplace(program, m_state, m_workingClip, vuData);
+            else
+            {
+                programEnded = ps2_vu_static::run(program, m_state, m_workingClip, vuData, memory);
+                if (!programEnded)
+                    ps2_vu_program::recordMissing(vuCode, codeSize, m_state.pc);
+            }
+        }
+        if (!programEnded)
+        {
+            if (const auto routine = ps2_vu_program::find(vuCode, codeSize, m_state.pc, generation))
+                programEnded = ps2_vu_program::run(*this, vuCode, codeSize, budgetEnd, routine);
+            else
+                ps2_vu_program::recordMissing(vuCode, codeSize, m_state.pc);
+        }
     }
     while (!programEnded && m_cycle < budgetEnd && !m_stopRequested)
     {
@@ -508,6 +544,8 @@ void VU1Interpreter::run(uint8_t *vuCode, uint32_t codeSize,
         m_state.haltAfterDelaySlot = false;
         m_pendingHaltD = false;
         m_pendingHaltT = false;
+        if (check)
+            check->compare(m_state, vuData);
     }
     m_state.cycles = m_cycle;
     if (useVuRounding && previousRoundingMode != -1)

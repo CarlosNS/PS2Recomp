@@ -726,7 +726,7 @@ void register_code_generator_tests()
         std::string generated = gen.generateFunction(func, instructions, false);
         printGeneratedCode("resume entry targets emit a top-level pc switch in the owner wrapper", generated);
 
-        t.IsTrue(generated.find("switch (ctx->pc)") != std::string::npos,
+        t.IsTrue(generated.find("switch (resumePc)") != std::string::npos,
                  "owner wrapper should dispatch resumable pcs with a switch");
         t.IsTrue(generated.find("case 0x6008u: goto label_6008;") != std::string::npos,
                  "resume pc should jump directly to the internal label");
@@ -1644,7 +1644,7 @@ void register_code_generator_tests()
             printGeneratedCode("backward BEQ returns to the dispatcher through a resumable loop head", generated);
 
             t.IsTrue(generated.find("label_1104:") != std::string::npos, "target should emit a label");
-            t.IsTrue(generated.find("switch (ctx->pc)") != std::string::npos,
+            t.IsTrue(generated.find("switch (resumePc)") != std::string::npos,
                      "resumable backward loop heads should emit a wrapper resume switch");
             t.IsTrue(generated.find("case 0x1104u: goto label_1104;") != std::string::npos,
                      "mid-function backward loop head should be re-enterable after returning to the dispatcher");
@@ -1789,7 +1789,7 @@ void register_code_generator_tests()
 
             t.IsFalse(generated.find("switch (jumpTarget)") != std::string::npos,
                       "unresolved JR via non-RA register should not emit a broad local switch over internal labels");
-            t.IsTrue(generated.find("switch (ctx->pc)") != std::string::npos,
+            t.IsTrue(generated.find("switch (resumePc)") != std::string::npos,
                      "JR fallback labels should be promoted to dispatcher resume sites");
             t.IsTrue(generated.find("case 0x140cu: goto label_140c;") != std::string::npos,
                      "owner resume switch should include internal fallback labels");
@@ -1882,7 +1882,7 @@ void register_code_generator_tests()
                      "configured table target 0x1620 should be emitted");
             t.IsTrue(generated.find("case 0x1630u: goto label_1630;") != std::string::npos,
                      "configured table target 0x1630 should be emitted");
-            t.IsTrue(generated.find("switch (ctx->pc)") == std::string::npos,
+            t.IsTrue(generated.find("switch (resumePc)") == std::string::npos,
                      "configured JR table labels should not emit a top-level dispatcher resume switch");
             t.IsTrue(generated.find("case 0x1600u: goto label_1600;") == std::string::npos,
                      "configured table should avoid broad JR fallback labels");

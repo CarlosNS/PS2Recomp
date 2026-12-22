@@ -330,15 +330,13 @@ static inline void Ps2FastWrite128(uint8_t *rdram, uint32_t addr, __m128i value)
 #define PS2_OPAQUE_U32(v) ((void)0)
 #endif
 
-// Main RAM below 32 MB (kuseg, unmapped mirror base) is by far the common
-// case: one compare and a plain host access. Everything else keeps the old
-// path (special ranges, kseg/uncached mirrors, wrap at the top of RAM).
+// Main RAM below 32 MB (kuseg, unmapped mirror base).
 #define PS2_DIRECT_RAM(_addr, _bytes) __builtin_expect((_addr) <= (PS2_RAM_SIZE - (_bytes)), 1)
 // The uncached mirror (0x20000000) and kseg0/kseg1 (0x80000000, 0xA0000000)
 // views of main RAM: segments 1, 4 and 5 have bit 30 clear, and none of them
 // holds a special range below 32 MB into the segment. Same bytes as
-// FAST_READ/FAST_WRITE, without the out-of-line special-range check that GIF
-// packet builders writing through uncached pointers used to pay per store.
+// FAST_READ/FAST_WRITE. Common too: GIF packet builders write through uncached
+// pointers.
 #define PS2_MIRROR_RAM(_addr, _bytes) \
     (((_addr) & 0x40000000u) == 0u && ((_addr) & 0x1FFFFFFFu) <= (PS2_RAM_SIZE - (_bytes)))
 static_assert(PS2_BIOS_BASE + PS2_BIOS_SIZE <= PS2_EE_UNCACHED_RAM_MIRROR_BASE &&
@@ -364,42 +362,53 @@ static inline void Ps2DirectWrite(uint8_t *rdram, uint32_t addr, T value)
     std::memcpy(rdram + addr, &value, sizeof(T));
 }
 
-#define PS2_READ_IMPL(T, N, addr) ([&]() -> T {                    \
-    uint32_t _addr = (uint32_t)(addr);                            \
-    if (PS2_DIRECT_RAM(_addr, sizeof(T)))                         \
-        return Ps2DirectRead<T>(rdram, _addr);                    \
-    if (PS2_MIRROR_RAM(_addr, sizeof(T)))                         \
-        return Ps2DirectRead<T>(rdram, _addr & 0x1FFFFFFFu);      \
-    return PS2Runtime::isSpecialAddress(_addr)                    \
-        ? runtime->Load##N(rdram, ctx, _addr)                     \
-        : FAST_READ##N(_addr); }())
+// Any view of main RAM in one test: with bit 30 kept, the masked address of
+// everything else (scratchpad, registers, the wrap at the top) is out of range.
+#define PS2_RAM_OFFSET(_addr) ((_addr) & 0x5FFFFFFFu)
 
-#define READ8(addr) PS2_READ_IMPL(uint8_t, 8, addr)
-#define READ16(addr) PS2_READ_IMPL(uint16_t, 16, addr)
-#define READ32(addr) PS2_READ_IMPL(uint32_t, 32, addr)
-#define READ64(addr) PS2_READ_IMPL(uint64_t, 64, addr)
-#define READ128(addr) PS2_READ_IMPL(__m128i, 128, addr)
+// Guest memory for generated code. Two things keep the guest's registers in
+// the host's across an access, instead of reloaded from ctx after each one:
+// the access is part of the function, never a call of a closure, and the way
+// out for everything that is not RAM does not take ctx. Generated functions
+// declare ctx __restrict and calls that take it do not keep it (PS2_NOESCAPE),
+// so the compiler knows that Ps2Slow* cannot change it.
+#define PS2_ACCESS_FN(T, N)                                                                     \
+    T Ps2SlowRead##N(PS2Runtime *runtime, uint8_t *rdram, uint32_t addr) noexcept;              \
+    void Ps2SlowWrite##N(PS2Runtime *runtime, uint8_t *rdram, uint32_t addr, T value) noexcept; \
+    PS2_ALWAYS_INLINE T Ps2Read##N(uint8_t *rdram, PS2Runtime *runtime, uint32_t addr)          \
+    {                                                                                           \
+        const uint32_t offset = PS2_RAM_OFFSET(addr);                                           \
+        if (PS2_DIRECT_RAM(offset, sizeof(T)))                                                  \
+            return Ps2DirectRead<T>(rdram, offset);                                             \
+        return Ps2SlowRead##N(runtime, rdram, addr);                                            \
+    }                                                                                           \
+    PS2_ALWAYS_INLINE void Ps2Write##N(uint8_t *rdram, PS2Runtime *runtime, uint32_t addr,      \
+                                       T value)                                                 \
+    {                                                                                           \
+        const uint32_t offset = PS2_RAM_OFFSET(addr);                                           \
+        if (PS2_DIRECT_RAM(offset, sizeof(T)))                                                  \
+            Ps2DirectWrite<T>(rdram, offset, value);                                            \
+        else                                                                                    \
+            Ps2SlowWrite##N(runtime, rdram, addr, value);                                       \
+    }
+PS2_ACCESS_FN(uint8_t, 8)
+PS2_ACCESS_FN(uint16_t, 16)
+PS2_ACCESS_FN(uint32_t, 32)
+PS2_ACCESS_FN(uint64_t, 64)
+PS2_ACCESS_FN(__m128i, 128)
+#undef PS2_ACCESS_FN
 
-#define PS2_WRITE_IMPL(T, N, addr, val)                                   \
-    do                                                                    \
-    {                                                                     \
-        uint32_t _addr = (uint32_t)(addr);                                \
-        T _value = (T)(val);                                              \
-        if (PS2_DIRECT_RAM(_addr, sizeof(T)))                             \
-            Ps2DirectWrite<T>(rdram, _addr, _value);                      \
-        else if (PS2_MIRROR_RAM(_addr, sizeof(T)))                        \
-            Ps2DirectWrite<T>(rdram, _addr & 0x1FFFFFFFu, _value);        \
-        else if (PS2Runtime::isSpecialAddress(_addr))                     \
-            runtime->Store##N(rdram, ctx, _addr, _value);                 \
-        else                                                              \
-            FAST_WRITE##N(_addr, _value);                                 \
-    } while (0)
+#define READ8(addr) Ps2Read8(rdram, runtime, (uint32_t)(addr))
+#define READ16(addr) Ps2Read16(rdram, runtime, (uint32_t)(addr))
+#define READ32(addr) Ps2Read32(rdram, runtime, (uint32_t)(addr))
+#define READ64(addr) Ps2Read64(rdram, runtime, (uint32_t)(addr))
+#define READ128(addr) Ps2Read128(rdram, runtime, (uint32_t)(addr))
 
-#define WRITE8(addr, val) PS2_WRITE_IMPL(uint8_t, 8, addr, val)
-#define WRITE16(addr, val) PS2_WRITE_IMPL(uint16_t, 16, addr, val)
-#define WRITE32(addr, val) PS2_WRITE_IMPL(uint32_t, 32, addr, val)
-#define WRITE64(addr, val) PS2_WRITE_IMPL(uint64_t, 64, addr, val)
-#define WRITE128(addr, val) PS2_WRITE_IMPL(__m128i, 128, addr, val)
+#define WRITE8(addr, val) Ps2Write8(rdram, runtime, (uint32_t)(addr), (uint8_t)(val))
+#define WRITE16(addr, val) Ps2Write16(rdram, runtime, (uint32_t)(addr), (uint16_t)(val))
+#define WRITE32(addr, val) Ps2Write32(rdram, runtime, (uint32_t)(addr), (uint32_t)(val))
+#define WRITE64(addr, val) Ps2Write64(rdram, runtime, (uint32_t)(addr), (uint64_t)(val))
+#define WRITE128(addr, val) Ps2Write128(rdram, runtime, (uint32_t)(addr), (__m128i)(val))
 
 // Packed Compare Greater Than (PCGT)
 #define PS2_PCGTW(a, b) _mm_cmpgt_epi32((__m128i)(a), (__m128i)(b))

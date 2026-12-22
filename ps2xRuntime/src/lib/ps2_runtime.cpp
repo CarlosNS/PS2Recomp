@@ -1564,8 +1564,29 @@ void PS2Runtime::reportMissingFunction(uint8_t *rdram,
 
 static_assert(EeScheduler::kGuestDispatchCycles == 8u, "keep the inline dispatchGuestBranch charge in step");
 
+bool PS2Runtime::callGuest(uint8_t *rdram, PS2_NOESCAPE R5900Context *ctx, uint32_t targetPc, uint32_t fallthroughPc)
+{
+    const RecompiledFunction *const slot = functionTableSlotPointer(targetPc);
+    if (__builtin_expect(slot == nullptr || *slot == nullptr, 0))
+    {
+        // Reports the missing function and follows the policy for it.
+        return dispatchGuestBranchSlow(rdram, ctx, targetPc, fallthroughPc - 8u, fallthroughPc,
+                                       GuestBranchKind::DirectCall, "call");
+    }
+    const RecompiledFunction target = *slot;
+    ctx->pc = targetPc;
+    if (eeCheckpointDue(8u /* EeScheduler::kGuestDispatchCycles */))
+        return false;
+    target(rdram, ctx, this);
+    if (m_stopRequested.load(std::memory_order_relaxed) || ctx->pc == 0u)
+        return false;
+    if (ctx->pc == targetPc)
+        ctx->pc = fallthroughPc;
+    return ctx->pc == fallthroughPc;
+}
+
 bool PS2Runtime::dispatchGuestBranchSlow(uint8_t *rdram,
-                                     R5900Context *ctx,
+                                     PS2_NOESCAPE R5900Context *ctx,
                                      uint32_t targetPc,
                                      uint32_t sourcePc,
                                      uint32_t fallthroughPc,
@@ -1632,7 +1653,7 @@ bool PS2Runtime::dispatchGuestBranchSlow(uint8_t *rdram,
     return ctx->pc == fallthroughPc;
 }
 
-void PS2Runtime::SignalException(R5900Context *ctx, PS2Exception exception)
+void PS2Runtime::SignalException(PS2_NOESCAPE R5900Context *ctx, PS2Exception exception)
 {
     if (exception == EXCEPTION_INTEGER_OVERFLOW)
     {
@@ -1644,7 +1665,7 @@ void PS2Runtime::SignalException(R5900Context *ctx, PS2Exception exception)
                        exception == EXCEPTION_TLB_REFILL);
 }
 
-void PS2Runtime::executeVU0Microprogram(uint8_t *rdram, R5900Context *ctx, uint32_t address)
+void PS2Runtime::executeVU0Microprogram(uint8_t *rdram, PS2_NOESCAPE R5900Context *ctx, uint32_t address)
 {
     (void)rdram;
 
@@ -1697,18 +1718,18 @@ void PS2Runtime::executeVU0Microprogram(uint8_t *rdram, R5900Context *ctx, uint3
     copyVu0StateToContext(m_vu0.state(), ctx);
 }
 
-void PS2Runtime::vu0StartMicroProgram(uint8_t *rdram, R5900Context *ctx, uint32_t address)
+void PS2Runtime::vu0StartMicroProgram(uint8_t *rdram, PS2_NOESCAPE R5900Context *ctx, uint32_t address)
 {
     // VCALLMS and VCALLMSR both route here.
     executeVU0Microprogram(rdram, ctx, address);
 }
 
-void PS2Runtime::handleSyscall(uint8_t *rdram, R5900Context *ctx)
+void PS2Runtime::handleSyscall(uint8_t *rdram, PS2_NOESCAPE R5900Context *ctx)
 {
     handleSyscall(rdram, ctx, 0);
 }
 
-void PS2Runtime::handleSyscall(uint8_t *rdram, R5900Context *ctx, uint32_t encodedSyscallId)
+void PS2Runtime::handleSyscall(uint8_t *rdram, PS2_NOESCAPE R5900Context *ctx, uint32_t encodedSyscallId)
 {
     if (ctx->in_delay_slot)
     {
@@ -1733,7 +1754,7 @@ void PS2Runtime::handleSyscall(uint8_t *rdram, R5900Context *ctx, uint32_t encod
     ps2_syscalls::TODO(rdram, ctx, this, encodedSyscallId);
 }
 
-void PS2Runtime::handleBreak(uint8_t *rdram, R5900Context *ctx)
+void PS2Runtime::handleBreak(uint8_t *rdram, PS2_NOESCAPE R5900Context *ctx)
 {
     raiseCop0Exception(ctx, EXCEPTION_BREAKPOINT);
 }
@@ -1746,7 +1767,7 @@ void PS2Runtime::drainCompletedDmacHandlers(uint8_t *rdram)
     }
 }
 
-void PS2Runtime::handleTrap(uint8_t *rdram, R5900Context *ctx)
+void PS2Runtime::handleTrap(uint8_t *rdram, PS2_NOESCAPE R5900Context *ctx)
 {
     raiseCop0Exception(ctx, EXCEPTION_TRAP);
 }
@@ -2296,7 +2317,7 @@ uint32_t PS2Runtime::asyncCallbackStackTop() const
     return m_asyncCallbackStackTop;
 }
 
-uint8_t PS2Runtime::Load8(uint8_t *rdram, R5900Context *ctx, uint32_t vaddr)
+uint8_t PS2Runtime::Load8(uint8_t *rdram, PS2_NOESCAPE R5900Context *ctx, uint32_t vaddr)
 {
     try
     {
@@ -2309,7 +2330,7 @@ uint8_t PS2Runtime::Load8(uint8_t *rdram, R5900Context *ctx, uint32_t vaddr)
     }
 }
 
-uint16_t PS2Runtime::Load16(uint8_t *rdram, R5900Context *ctx, uint32_t vaddr)
+uint16_t PS2Runtime::Load16(uint8_t *rdram, PS2_NOESCAPE R5900Context *ctx, uint32_t vaddr)
 {
     try
     {
@@ -2322,7 +2343,7 @@ uint16_t PS2Runtime::Load16(uint8_t *rdram, R5900Context *ctx, uint32_t vaddr)
     }
 }
 
-uint32_t PS2Runtime::Load32(uint8_t *rdram, R5900Context *ctx, uint32_t vaddr)
+uint32_t PS2Runtime::Load32(uint8_t *rdram, PS2_NOESCAPE R5900Context *ctx, uint32_t vaddr)
 {
     try
     {
@@ -2335,7 +2356,7 @@ uint32_t PS2Runtime::Load32(uint8_t *rdram, R5900Context *ctx, uint32_t vaddr)
     }
 }
 
-uint64_t PS2Runtime::Load64(uint8_t *rdram, R5900Context *ctx, uint32_t vaddr)
+uint64_t PS2Runtime::Load64(uint8_t *rdram, PS2_NOESCAPE R5900Context *ctx, uint32_t vaddr)
 {
     try
     {
@@ -2348,7 +2369,7 @@ uint64_t PS2Runtime::Load64(uint8_t *rdram, R5900Context *ctx, uint32_t vaddr)
     }
 }
 
-__m128i PS2Runtime::Load128(uint8_t *rdram, R5900Context *ctx, uint32_t vaddr)
+__m128i PS2Runtime::Load128(uint8_t *rdram, PS2_NOESCAPE R5900Context *ctx, uint32_t vaddr)
 {
     try
     {
@@ -2361,7 +2382,7 @@ __m128i PS2Runtime::Load128(uint8_t *rdram, R5900Context *ctx, uint32_t vaddr)
     }
 }
 
-void PS2Runtime::Store8(uint8_t *rdram, R5900Context *ctx, uint32_t vaddr, uint8_t value)
+void PS2Runtime::Store8(uint8_t *rdram, PS2_NOESCAPE R5900Context *ctx, uint32_t vaddr, uint8_t value)
 {
     ps2TraceGuestWrite(rdram, vaddr, 1u, value, 0u, "WRITE8", ctx);
     try
@@ -2374,7 +2395,7 @@ void PS2Runtime::Store8(uint8_t *rdram, R5900Context *ctx, uint32_t vaddr, uint8
     }
 }
 
-void PS2Runtime::Store16(uint8_t *rdram, R5900Context *ctx, uint32_t vaddr, uint16_t value)
+void PS2Runtime::Store16(uint8_t *rdram, PS2_NOESCAPE R5900Context *ctx, uint32_t vaddr, uint16_t value)
 {
     ps2TraceGuestWrite(rdram, vaddr, 2u, value, 0u, "WRITE16", ctx);
     try
@@ -2387,7 +2408,7 @@ void PS2Runtime::Store16(uint8_t *rdram, R5900Context *ctx, uint32_t vaddr, uint
     }
 }
 
-void PS2Runtime::Store32(uint8_t *rdram, R5900Context *ctx, uint32_t vaddr, uint32_t value)
+void PS2Runtime::Store32(uint8_t *rdram, PS2_NOESCAPE R5900Context *ctx, uint32_t vaddr, uint32_t value)
 {
     ps2TraceGuestWrite(rdram, vaddr, 4u, value, 0u, "WRITE32", ctx);
     try
@@ -2401,7 +2422,7 @@ void PS2Runtime::Store32(uint8_t *rdram, R5900Context *ctx, uint32_t vaddr, uint
     }
 }
 
-void PS2Runtime::Store64(uint8_t *rdram, R5900Context *ctx, uint32_t vaddr, uint64_t value)
+void PS2Runtime::Store64(uint8_t *rdram, PS2_NOESCAPE R5900Context *ctx, uint32_t vaddr, uint64_t value)
 {
     ps2TraceGuestWrite(rdram, vaddr, 8u, value, 0u, "WRITE64", ctx);
     try
@@ -2414,7 +2435,7 @@ void PS2Runtime::Store64(uint8_t *rdram, R5900Context *ctx, uint32_t vaddr, uint
     }
 }
 
-void PS2Runtime::Store128(uint8_t *rdram, R5900Context *ctx, uint32_t vaddr, __m128i value)
+void PS2Runtime::Store128(uint8_t *rdram, PS2_NOESCAPE R5900Context *ctx, uint32_t vaddr, __m128i value)
 {
     alignas(16) uint64_t _parts[2];
     _mm_storeu_si128(reinterpret_cast<__m128i *>(_parts), value);
@@ -2429,8 +2450,59 @@ void PS2Runtime::Store128(uint8_t *rdram, R5900Context *ctx, uint32_t vaddr, __m
     }
 }
 
+// The way out of generated code for an address outside main RAM. The caller
+// keeps guest registers in the host's across it (see PS2_ACCESS_FN), so there
+// is no context to raise the guest's address error in: it is only reported.
+namespace
+{
+    template <typename F>
+    void guestAccess(const char *what, uint32_t address, F &&access) noexcept
+    {
+        try
+        {
+            access();
+        }
+        catch (const std::exception &error)
+        {
+            static std::atomic<uint32_t> reports{0u};
+            if (reports.fetch_add(1u, std::memory_order_relaxed) < 16u)
+                RUNTIME_ERROR("[memory] guest " << what << " at 0x" << std::hex << address << std::dec
+                                                << " failed: " << error.what() << '\n');
+        }
+    }
+}
+
+#define PS2_SLOW_ACCESS(T, N, ZERO)                                                              \
+    T Ps2SlowRead##N(PS2Runtime *runtime, uint8_t *rdram, uint32_t addr) noexcept                \
+    {                                                                                            \
+        if (!PS2Runtime::isSpecialAddress(addr))                                                 \
+            return FAST_READ##N(addr);                                                           \
+        T value = ZERO;                                                                          \
+        guestAccess("read", addr, [&] { value = runtime->memory().read##N(addr); });             \
+        return value;                                                                            \
+    }                                                                                            \
+    void Ps2SlowWrite##N(PS2Runtime *runtime, uint8_t *rdram, uint32_t addr, T value) noexcept   \
+    {                                                                                            \
+        if (!PS2Runtime::isSpecialAddress(addr))                                                 \
+        {                                                                                        \
+            FAST_WRITE##N(addr, value);                                                          \
+            return;                                                                              \
+        }                                                                                        \
+        guestAccess("write", addr, [&] {                                                         \
+            runtime->memory().write##N(addr, value);                                             \
+            if constexpr (N == 32)                                                               \
+                runtime->drainCompletedDmacHandlers(rdram);                                      \
+        });                                                                                      \
+    }
+PS2_SLOW_ACCESS(uint8_t, 8, 0)
+PS2_SLOW_ACCESS(uint16_t, 16, 0)
+PS2_SLOW_ACCESS(uint32_t, 32, 0)
+PS2_SLOW_ACCESS(uint64_t, 64, 0)
+PS2_SLOW_ACCESS(__m128i, 128, _mm_setzero_si128())
+#undef PS2_SLOW_ACCESS
+
 void PS2Runtime::kickGifDmaChainFromMMIO(uint8_t *rdram,
-                                         R5900Context *ctx,
+                                         PS2_NOESCAPE R5900Context *ctx,
                                          uint32_t dPcrValue,
                                          uint32_t dStatValue,
                                          uint32_t tadr,

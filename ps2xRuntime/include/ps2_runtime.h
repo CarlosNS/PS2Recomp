@@ -32,6 +32,19 @@
 #include "runtime/ps2_pad.h"
 #include "ps2x/iop/iop_types.h"
 
+// A call that takes a pointer without keeping it past its return. Generated
+// functions rely on it for ctx: see PS2_ACCESS_FN in ps2_runtime_macros.h.
+#if defined(__clang__)
+#define PS2_NOESCAPE __attribute__((noescape))
+#else
+#define PS2_NOESCAPE
+#endif
+#if defined(__GNUC__) || defined(__clang__)
+#define PS2_ALWAYS_INLINE __attribute__((always_inline)) static inline
+#else
+#define PS2_ALWAYS_INLINE static __forceinline
+#endif
+
 namespace ps2x::iop
 {
     class IopSubsystem;
@@ -411,14 +424,18 @@ public:
     // direct call to a function in the dense table costs a table load and
     // the EE safe point; everything else goes to dispatchGuestBranchSlow.
     inline bool dispatchGuestBranch(uint8_t *rdram,
-                                    R5900Context *ctx,
+                                    PS2_NOESCAPE R5900Context *ctx,
                                     uint32_t targetPc,
                                     uint32_t sourcePc,
                                     uint32_t fallthroughPc,
                                     GuestBranchKind kind,
                                     const char *debugName);
+    // JAL and JALR of generated code, on their own because a frame has
+    // hundreds of thousands: no argument that only an error needs. True when
+    // the callee returned to fallthroughPc; otherwise the caller returns.
+    bool callGuest(uint8_t *rdram, PS2_NOESCAPE R5900Context *ctx, uint32_t targetPc, uint32_t fallthroughPc);
     bool dispatchGuestBranchSlow(uint8_t *rdram,
-                                 R5900Context *ctx,
+                                 PS2_NOESCAPE R5900Context *ctx,
                                  uint32_t targetPc,
                                  uint32_t sourcePc,
                                  uint32_t fallthroughPc,
@@ -438,17 +455,17 @@ public:
     static void setIoPaths(const IoPaths &paths);
     static void configureIoPathsFromElf(const std::string &elfPath);
 
-    void SignalException(R5900Context *ctx, PS2Exception exception);
+    void SignalException(PS2_NOESCAPE R5900Context *ctx, PS2Exception exception);
 
-    void executeVU0Microprogram(uint8_t *rdram, R5900Context *ctx, uint32_t address);
-    void vu0StartMicroProgram(uint8_t *rdram, R5900Context *ctx, uint32_t address);
+    void executeVU0Microprogram(uint8_t *rdram, PS2_NOESCAPE R5900Context *ctx, uint32_t address);
+    void vu0StartMicroProgram(uint8_t *rdram, PS2_NOESCAPE R5900Context *ctx, uint32_t address);
 
 public:
-    void handleSyscall(uint8_t *rdram, R5900Context *ctx);
-    void handleSyscall(uint8_t *rdram, R5900Context *ctx, uint32_t encodedSyscallId);
-    void handleBreak(uint8_t *rdram, R5900Context *ctx);
+    void handleSyscall(uint8_t *rdram, PS2_NOESCAPE R5900Context *ctx);
+    void handleSyscall(uint8_t *rdram, PS2_NOESCAPE R5900Context *ctx, uint32_t encodedSyscallId);
+    void handleBreak(uint8_t *rdram, PS2_NOESCAPE R5900Context *ctx);
 
-    void handleTrap(uint8_t *rdram, R5900Context *ctx);
+    void handleTrap(uint8_t *rdram, PS2_NOESCAPE R5900Context *ctx);
     void handleTLBR(uint8_t *rdram, R5900Context *ctx);
     void handleTLBWI(uint8_t *rdram, R5900Context *ctx);
     void handleTLBWR(uint8_t *rdram, R5900Context *ctx);
@@ -505,19 +522,19 @@ public:
     void setEeSyscallOverride(uint8_t *rdram, uint32_t syscallNumber, uint32_t handler);
     void initializeEeKernelState(uint8_t *rdram);
 
-    uint8_t Load8(uint8_t *rdram, R5900Context *ctx, uint32_t vaddr);
-    uint16_t Load16(uint8_t *rdram, R5900Context *ctx, uint32_t vaddr);
-    uint32_t Load32(uint8_t *rdram, R5900Context *ctx, uint32_t vaddr);
-    uint64_t Load64(uint8_t *rdram, R5900Context *ctx, uint32_t vaddr);
-    __m128i Load128(uint8_t *rdram, R5900Context *ctx, uint32_t vaddr);
+    uint8_t Load8(uint8_t *rdram, PS2_NOESCAPE R5900Context *ctx, uint32_t vaddr);
+    uint16_t Load16(uint8_t *rdram, PS2_NOESCAPE R5900Context *ctx, uint32_t vaddr);
+    uint32_t Load32(uint8_t *rdram, PS2_NOESCAPE R5900Context *ctx, uint32_t vaddr);
+    uint64_t Load64(uint8_t *rdram, PS2_NOESCAPE R5900Context *ctx, uint32_t vaddr);
+    __m128i Load128(uint8_t *rdram, PS2_NOESCAPE R5900Context *ctx, uint32_t vaddr);
 
-    void Store8(uint8_t *rdram, R5900Context *ctx, uint32_t vaddr, uint8_t value);
-    void Store16(uint8_t *rdram, R5900Context *ctx, uint32_t vaddr, uint16_t value);
-    void Store32(uint8_t *rdram, R5900Context *ctx, uint32_t vaddr, uint32_t value);
-    void Store64(uint8_t *rdram, R5900Context *ctx, uint32_t vaddr, uint64_t value);
-    void Store128(uint8_t *rdram, R5900Context *ctx, uint32_t vaddr, __m128i value);
+    void Store8(uint8_t *rdram, PS2_NOESCAPE R5900Context *ctx, uint32_t vaddr, uint8_t value);
+    void Store16(uint8_t *rdram, PS2_NOESCAPE R5900Context *ctx, uint32_t vaddr, uint16_t value);
+    void Store32(uint8_t *rdram, PS2_NOESCAPE R5900Context *ctx, uint32_t vaddr, uint32_t value);
+    void Store64(uint8_t *rdram, PS2_NOESCAPE R5900Context *ctx, uint32_t vaddr, uint64_t value);
+    void Store128(uint8_t *rdram, PS2_NOESCAPE R5900Context *ctx, uint32_t vaddr, __m128i value);
     void kickGifDmaChainFromMMIO(uint8_t *rdram,
-                                 R5900Context *ctx,
+                                 PS2_NOESCAPE R5900Context *ctx,
                                  uint32_t dPcrValue,
                                  uint32_t dStatValue,
                                  uint32_t tadr,
@@ -728,7 +745,7 @@ inline uint32_t PS2Runtime::chargeQuietCheckpoints(uint32_t count) noexcept
 // also records the target in the dispatch history shown with missing-function
 // errors; direct calls into existing functions no longer do.)
 inline bool PS2Runtime::dispatchGuestBranch(uint8_t *rdram,
-                                            R5900Context *ctx,
+                                            PS2_NOESCAPE R5900Context *ctx,
                                             uint32_t targetPc,
                                             uint32_t sourcePc,
                                             uint32_t fallthroughPc,
@@ -747,7 +764,8 @@ inline bool PS2Runtime::dispatchGuestBranch(uint8_t *rdram,
                 ctx->pc = targetPc;
                 if (eeCheckpointDue(8u /* EeScheduler::kGuestDispatchCycles */))
                     return false;
-                target(rdram, ctx, this);
+                using Callee = void (*)(uint8_t *, PS2_NOESCAPE R5900Context *, PS2Runtime *);
+                reinterpret_cast<Callee>(target)(rdram, ctx, this);
                 if (m_stopRequested.load(std::memory_order_relaxed) || ctx->pc == 0u)
                     return false;
                 if (ctx->pc == targetPc)

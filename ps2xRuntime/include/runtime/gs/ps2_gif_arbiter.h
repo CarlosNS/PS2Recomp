@@ -54,6 +54,21 @@ public:
     std::vector<GifSegment> acquireSegmentList();
 
     void drain();
+
+    // submit() and drain() in one: with nothing queued the packet goes
+    // straight to the GS, not through a copy.
+    void submitAndDrain(GifPathId pathId, const uint8_t *data, uint32_t sizeBytes, bool path2DirectHl = false)
+    {
+        if (!m_queue.empty() || !m_processFn)
+        {
+            submit(pathId, data, sizeBytes, path2DirectHl);
+            drain();
+        }
+        else if (data && sizeBytes >= 16u)
+        {
+            m_processFn(data, sizeBytes);
+        }
+    }
     bool empty() const { return m_queue.empty(); }
 
 private:

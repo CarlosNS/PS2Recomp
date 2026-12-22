@@ -150,7 +150,13 @@ struct GSThreadedBackend::Impl
             run = &std::get<Run>(staged.back().data);
             // Padding too, for the comparison.
             std::memcpy(&run->state, &batch.state, sizeof(batch.state));
-            run->primitives.reserve(16u);
+            if (spares.empty())
+                run->primitives.reserve(16u);
+            else
+            {
+                run->primitives = std::move(spares.back());
+                spares.pop_back();
+            }
             stagedBytes += sizeof(Command);
         }
         run->primitives.push_back({batch.vertices, batch.vertexCount});
@@ -202,6 +208,8 @@ struct GSThreadedBackend::Impl
         staged.clear();
         outstandingBytes += stagedBytes;
         stagedBytes = 0u;
+        if (spares.empty())
+            spares.swap(returned);
         urgent = urgent || flush;
         work.notify_one();
     }
@@ -282,6 +290,7 @@ struct GSThreadedBackend::Impl
         ThreadNaming::SetCurrentThreadName("GSWorker");
         std::vector<Command> batch;
         std::vector<const GSPrimitiveBatch *> run;
+        std::vector<std::vector<GSRunPrimitive>> used;
         for (;;)
         {
             size_t bytes = 0u;
@@ -386,10 +395,19 @@ struct GSThreadedBackend::Impl
                 progress.notify_all();
                 return;
             }
+            // The lists of the runs go back to be filled again.
+            for (auto &command : batch)
+                if (command.op == Op::Run && used.size() < kSpareLists)
+                {
+                    used.push_back(std::move(std::get<Run>(command.data).primitives));
+                    used.back().clear();
+                }
             batch.clear();
             {
                 std::lock_guard lock(mutex);
                 outstandingBytes -= bytes;
+                if (returned.empty())
+                    returned.swap(used);
             }
             progress.notify_all();
         }
@@ -406,6 +424,10 @@ struct GSThreadedBackend::Impl
     std::vector<Command> pending;
     std::vector<Command> staged;  // guarded by `submission`
     size_t stagedBytes = 0u;
+    // Lists for the runs to come: allocating one for each run was 4 % of the
+    // thread that submits. `spares` is guarded by `submission`, `returned` by `mutex`.
+    std::vector<std::vector<GSRunPrimitive>> spares, returned;
+    static constexpr size_t kSpareLists = 512u;
     std::atomic<bool> idle{false}; // the worker is waiting for commands
     std::atomic<bool> failed{false}; // set with `error`, read without `mutex`
     static constexpr size_t kStageCommands = 128u;

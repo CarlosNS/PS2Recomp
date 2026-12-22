@@ -4,6 +4,7 @@
 #include "raylib.h"
 
 #include <algorithm>
+#include <limits>
 #include <atomic>
 #include <chrono>
 #include <cmath>
@@ -228,25 +229,31 @@ namespace ps2_native_iop
             uint32_t bestStart(uint32_t lo, uint32_t hi, uint32_t reference) const
             {
                 uint32_t best = lo;
-                double bestScore = -1e300;
-                for (uint32_t start = lo; start <= hi; ++start)
-                {
-                    double dot = 0.0, energy = 1.0;
-                    for (uint32_t index = 0; index < kHop; index += 4u)
+                float bestScore = -std::numeric_limits<float>::infinity();
+                const auto consider = [&](uint32_t start) {
+                    const float *candidate = frame(start), *wanted = frame(reference);
+                    float dot = 0.0f, energy = 1.0f;
+                    for (uint32_t index = 0; index < kHop * 2u; index += 8u)
                     {
-                        const float *candidate = frame(start + index);
-                        const float *wanted = frame(reference + index);
-                        const double x = candidate[0] + candidate[1];
-                        dot += x * (wanted[0] + wanted[1]);
+                        const float x = candidate[index] + candidate[index + 1u];
+                        dot += x * (wanted[index] + wanted[index + 1u]);
                         energy += x * x;
                     }
-                    const double score = dot / std::sqrt(energy);
+                    const float score = dot / std::sqrt(energy);
                     if (score > bestScore)
                     {
                         bestScore = score;
                         best = start;
                     }
-                }
+                };
+                // Every fourth position (12 kHz), then around the best of them:
+                // the whole search was a fifth of the sound thread's time.
+                for (uint32_t start = lo; start <= hi; start += 4u)
+                    consider(start);
+                const uint32_t coarse = best;
+                for (uint32_t start = std::max(lo, coarse - std::min(coarse, 3u)); start <= std::min(hi, coarse + 3u); ++start)
+                    if (start != coarse)
+                        consider(start);
                 return best;
             }
 

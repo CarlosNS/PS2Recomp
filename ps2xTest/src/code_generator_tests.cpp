@@ -1471,15 +1471,13 @@ void register_code_generator_tests()
             // SET_GPR_U32(ctx, 31, 0xA008u);
             // ctx->pc = 0xA004u;
             // ... delay slot ...
-            // runtime->dispatchGuestBranch(..., DirectCall, "JAL")
+            // runtime->callGuest(rdram, ctx, target, fallthrough)
 
             t.IsTrue(generated.find("SET_GPR_U32(ctx, 31, 0xA008u);") != std::string::npos, "JAL should set RA");
-            t.IsTrue(generated.find("runtime->dispatchGuestBranch(rdram, ctx, 0xB000u") != std::string::npos,
+            t.IsTrue(generated.find("runtime->callGuest(rdram, ctx, 0xB000u") != std::string::npos,
                      "JAL should dispatch through the runtime branch helper");
-            t.IsTrue(generated.find("PS2Runtime::GuestBranchKind::DirectCall") != std::string::npos,
-                     "JAL should identify itself as a direct call");
-            t.IsTrue(generated.find("0xA000u, 0xA008u") != std::string::npos,
-                     "JAL should pass call-site and fallthrough PCs to the runtime helper");
+            t.IsTrue(generated.find("0xB000u, 0xA008u") != std::string::npos,
+                     "JAL should pass the fallthrough PC to the runtime helper");
         });
 
         tc.Run("JAL to a resolved syscall publishes fallthrough before the handler", [](TestCase &t) {
@@ -1532,9 +1530,9 @@ void register_code_generator_tests()
 
             t.IsTrue(generated.find("SET_GPR_U32(ctx, 31, 0xA108u);") != std::string::npos,
                      "truncated trailing JAL should still set RA");
-            t.IsTrue(generated.find("runtime->dispatchGuestBranch(rdram, ctx, 0xB000u") != std::string::npos,
+            t.IsTrue(generated.find("runtime->callGuest(rdram, ctx, 0xB000u") != std::string::npos,
                      "truncated trailing JAL should still emit the call dispatch");
-            t.IsTrue(generated.find("0xA100u, 0xA108u") != std::string::npos,
+            t.IsTrue(generated.find("0xB000u, 0xA108u") != std::string::npos,
                      "truncated trailing JAL should still pass the fallthrough to runtime dispatch");
             t.IsTrue(generated.find("// JAL 0xB000 - Handled by branch logic") == std::string::npos,
                      "truncated trailing JAL must not degrade to comment-only output");
@@ -1607,11 +1605,9 @@ void register_code_generator_tests()
 
             t.IsTrue(generated.find("const uint32_t jumpTarget = GPR_U32(ctx, 4);") != std::string::npos, "JALR should read target from RS");
             t.IsTrue(generated.find("SET_GPR_U32(ctx, 31, 0xD008u);") != std::string::npos, "JALR should set link register");
-            t.IsTrue(generated.find("runtime->dispatchGuestBranch(rdram, ctx, jumpTarget") != std::string::npos, "JALR should dispatch through runtime branch helper");
-            t.IsTrue(generated.find("PS2Runtime::GuestBranchKind::IndirectCall") != std::string::npos,
-                     "JALR should identify itself as an indirect call");
-            t.IsTrue(generated.find("0xD000u, 0xD008u") != std::string::npos,
-                     "JALR should pass call-site and fallthrough PCs to the runtime helper");
+            t.IsTrue(generated.find("runtime->callGuest(rdram, ctx, jumpTarget") != std::string::npos, "JALR should dispatch through runtime branch helper");
+            t.IsTrue(generated.find("jumpTarget, 0xD008u") != std::string::npos,
+                     "JALR should pass the fallthrough PC to the runtime helper");
             t.IsFalse(generated.find("jumpTarget == 0u") != std::string::npos,
                       "JALR must not silently turn target 0 into a successful call return");
         }); 
@@ -1914,12 +1910,10 @@ void register_code_generator_tests()
 
             t.IsFalse(generated.find("switch (jumpTarget)") != std::string::npos,
                       "unresolved JALR should not emit a broad local switch over every internal label");
-            t.IsTrue(generated.find("runtime->dispatchGuestBranch(rdram, ctx, jumpTarget") != std::string::npos,
+            t.IsTrue(generated.find("runtime->callGuest(rdram, ctx, jumpTarget") != std::string::npos,
                      "unresolved JALR should dispatch through the runtime branch helper");
-            t.IsTrue(generated.find("PS2Runtime::GuestBranchKind::IndirectCall") != std::string::npos,
-                     "JALR should retain indirect-call dispatch kind");
-            t.IsTrue(generated.find("0x1514u, 0x151Cu") != std::string::npos,
-                     "JALR should pass call-site and fallthrough PCs to runtime dispatch");
+            t.IsTrue(generated.find("jumpTarget, 0x151Cu") != std::string::npos,
+                     "JALR should pass the fallthrough PC to runtime dispatch");
         });
 
         tc.Run("JALR fallback should not expose epilogue tail-jump labels", [](TestCase &t) {

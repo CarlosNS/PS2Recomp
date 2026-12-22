@@ -586,14 +586,24 @@ void PS2Memory::processVIF1Data(const uint8_t *data, uint32_t sizeBytes)
                 {
                     // GIF image continuation consumes DIRECT payload, never VIFcodes.
                     consumedQw = std::min(m_vif1PendingPath2ImageQwc, qwCount);
-                    std::vector<uint8_t> imagePacket(16u + consumedQw * 16u, 0u);
+                    std::vector<uint8_t> imagePacket = m_gifArbiter ? m_gifArbiter->acquireBuffer() : std::vector<uint8_t>{};
+                    imagePacket.reserve(16u + consumedQw * 16u);
                     const uint64_t imageTag = static_cast<uint64_t>(consumedQw) |
                         ((consumedQw == m_vif1PendingPath2ImageQwc) ? (1ull << 15) : 0ull) |
                         (static_cast<uint64_t>(kGifFmtImage) << 58);
+                    imagePacket.resize(16u, 0u);
                     std::memcpy(imagePacket.data(), &imageTag, sizeof(imageTag));
-                    std::memcpy(imagePacket.data() + 16u, data + pos, consumedQw * 16u);
-                    submitGifPacket(GifPathId::Path2, imagePacket.data(),
-                                    static_cast<uint32_t>(imagePacket.size()), true, directHl);
+                    imagePacket.insert(imagePacket.end(), data + pos, data + pos + consumedQw * 16u);
+                    if (m_gifArbiter)
+                    {
+                        m_gifArbiter->submit(GifPathId::Path2, std::move(imagePacket), directHl);
+                        m_gifArbiter->drain();
+                    }
+                    else
+                    {
+                        submitGifPacket(GifPathId::Path2, imagePacket.data(),
+                                        static_cast<uint32_t>(imagePacket.size()), true, directHl);
+                    }
                     m_vif1PendingPath2ImageQwc -= consumedQw;
                 }
 

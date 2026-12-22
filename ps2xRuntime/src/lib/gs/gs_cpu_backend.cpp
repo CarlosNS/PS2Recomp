@@ -3889,6 +3889,20 @@ namespace
             }
         }
 
+        // A 64-byte block holds two rows of eight 32-bit pixels, and a small
+        // device's cache has none of them when an upload comes to write there.
+        // Asking for the blocks of the next two rows while writing this one
+        // lets the memory fetch several at once.
+        static constexpr uint32_t kRowsAhead = 2u;
+        static void prefetchForWriting(const uint8_t *address)
+        {
+#if defined(__GNUC__) || defined(__clang__)
+            __builtin_prefetch(address, 1);
+#else
+            (void)address;
+#endif
+        }
+
         static bool smallKind(PixelKind kind)
         {
             return kind == PixelKind::P8 || kind == PixelKind::P4 || kind == PixelKind::P8H ||
@@ -3910,7 +3924,7 @@ namespace
                 return;
             }
             constexpr uint32_t kMem = static_cast<uint32_t>(GSMem::MEMORY_SIZE);
-            const SurfaceRow row(surface, y);
+            const SurfaceRow row(surface, y), ahead(surface, y + kRowsAhead);
             switch (surface.kind)
             {
             case PixelKind::P8:
@@ -3926,6 +3940,7 @@ namespace
                         // 8 pixels = 4 word pairs 16 bytes apart in one
                         // 64-byte block (surfaceRuns8); alpha byte of each.
                         uint8_t *const dst = vram + ((pix * 4u) & (kMem - 64u)) + (pix % 16u) * 4u + 3u;
+                        prefetchForWriting(vram + ((ahead.pixel(x + i) * 4u) & (kMem - 64u)));
                         for (uint32_t k = 0; k < 4u; ++k)
                         {
                             dst[k * 16u] = src[i + 2u * k];
@@ -3998,7 +4013,7 @@ namespace
                 return;
             }
             constexpr uint32_t kMem = static_cast<uint32_t>(GSMem::MEMORY_SIZE);
-            const SurfaceRow row(surface, y);
+            const SurfaceRow row(surface, y), ahead(surface, y + kRowsAhead);
             const bool runs = count >= 8u && this->runs;
             uint32_t i = 0;
             while (i < count)
@@ -4007,6 +4022,7 @@ namespace
                 if (runs && ((x + i) % 8u) == 0u && i + 8u <= count)
                 {
                     uint8_t *const dst = vram + ((pix * 4u) & (kMem - 64u)) + (pix % 16u) * 4u;
+                    prefetchForWriting(vram + ((ahead.pixel(x + i) * 4u) & (kMem - 64u)));
                     for (uint32_t k = 0; k < 4u; ++k)
                         std::memcpy(dst + k * 16u, src + (i + 2u * k) * 4u, 8u);
                     i += 8u;

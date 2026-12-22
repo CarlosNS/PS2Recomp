@@ -3,7 +3,9 @@
 #include "ps2_runtime.h"
 #include "ps2_stubs.h"
 #include "ps2_syscalls.h"
+#include "runtime/gs/frame_skip.h"
 #include "runtime/gs/gs_frontend.h"
+#include "runtime/host_options.h"
 #include "runtime/ee_scheduler.h"
 #include "runtime/gs/ps2_gs_memory.h"
 #include "runtime/gs/ps2_gs_psmct32.h"
@@ -12,6 +14,7 @@
 #include "Stubs/Helpers/Support.h"
 #include "Stubs/GS.h"
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <cstdint>
@@ -4675,6 +4678,79 @@ void register_ps2_gs_tests()
             }
             t.IsTrue(pattern2Ok,
                      "second T4HL transfer to a different DBP should be byte-correct, proving the discarded excess bytes from the first transfer did not leak into subsequent transfer state");
+        });
+
+        tc.Run("frame skipping drops whole frames, and VU1 work only inside them", [](TestCase &t)
+        {
+            static ps2x::FrameSkipper::Clock::time_point clock;
+            clock = ps2x::FrameSkipper::Clock::time_point{} + std::chrono::hours(1);
+            const auto now = [] { return clock; };
+            constexpr uint64_t kVblank = 20000u;
+
+            ps2x::FrameSkipper fixed;
+            uint64_t tick = 100u;
+            std::vector<bool> drawn;
+            bool whole = true;
+            for (int frame = 0; frame < 9; ++frame, tick += 2u)
+            {
+                const bool first = fixed.draw(false, 2, tick, kVblank, now);
+                whole = whole && fixed.dropping(tick) == first;
+                whole = whole && fixed.draw(false, 2, tick + 1u, kVblank, now) == first;
+                whole = whole && fixed.draw(true, 2, tick + 1u, kVblank, now) == first;
+                // What follows the displayed buffer may be the next frame.
+                whole = whole && !fixed.dropping(tick + 1u);
+                drawn.push_back(!first);
+            }
+            t.IsTrue(whole, "a frame is dropped or drawn as a whole");
+            // The first frame starts before any draw reached the displayed buffer.
+            t.IsTrue(drawn == std::vector<bool>{true, false, false, true, false, false, true, false, false},
+                     "a setting of 2 draws one frame in three");
+            // Turned off, the next frame is drawn.
+            t.IsFalse(fixed.draw(false, 0, tick, kVblank, now), "nothing is skipped once turned off");
+            t.IsFalse(fixed.enabled(0), "and it is no longer asked");
+
+            ps2x::FrameSkipper stuck;
+            stuck.draw(true, 1, 100u, kVblank, now);
+            t.IsTrue(stuck.draw(false, 1, 102u, kVblank, now), "the frame is skipped");
+            t.IsFalse(stuck.draw(false, 1, 160u, kVblank, now), "a frame that never reaches the display is drawn");
+            t.IsFalse(stuck.dropping(160u), "and so is its geometry");
+        });
+
+        tc.Run("automatic frame skipping follows whether the game keeps real time", [](TestCase &t)
+        {
+            static ps2x::FrameSkipper::Clock::time_point clock;
+            clock = ps2x::FrameSkipper::Clock::time_point{} + std::chrono::hours(1);
+            const auto now = [] { return clock; };
+            constexpr uint64_t kVblank = 20000u;
+            ps2x::FrameSkipper skipper;
+            uint64_t tick = 100u;
+            // Frames of two vblanks; `drawn` and `skipped` are what each kind
+            // takes the host, which waits for the vblank when it is early.
+            const auto run = [&](double seconds, int drawnMs, int skippedMs) {
+                int dropped = 0, frames = 0;
+                int debt = 0;
+                const auto end = clock + std::chrono::duration_cast<std::chrono::steady_clock::duration>(
+                                             std::chrono::duration<double>(seconds));
+                while (clock < end)
+                {
+                    const bool drop = skipper.draw(false, ps2x::kFrameSkipAuto, tick, kVblank, now);
+                    skipper.draw(true, ps2x::kFrameSkipAuto, tick, kVblank, now);
+                    // The game waits only as far as it is ahead.
+                    debt += (drop ? skippedMs : drawnMs) - 40;
+                    const int wait = std::max(0, -debt);
+                    debt += wait;
+                    clock += std::chrono::milliseconds((drop ? skippedMs : drawnMs) + wait);
+                    tick += 2u;
+                    dropped += drop ? 1 : 0;
+                    ++frames;
+                }
+                return static_cast<double>(dropped) / frames;
+            };
+            t.Equals(run(5.0, 25, 5), 0.0, "a light scene is drawn whole");
+            const double heavy = run(20.0, 60, 10);
+            t.IsTrue(heavy > 0.42 && heavy <= 0.5, "a heavy one skips every other frame, but for a few tries");
+            run(20.0, 25, 5);
+            t.Equals(run(5.0, 25, 5), 0.0, "and it draws them all again once they fit");
         });
     });
 }

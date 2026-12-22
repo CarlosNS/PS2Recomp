@@ -7,6 +7,7 @@
 #include <cfenv>
 #include <condition_variable>
 #include <exception>
+#include <iterator>
 #include <mutex>
 #include <stdexcept>
 #include <thread>
@@ -110,6 +111,13 @@ struct GSThreadedBackend::Impl
             publishStaged(flush);
     }
 
+    // Caller holds `submission` and `mutex`. No reserve() for the exact size:
+    // behind a busy worker it would move everything already waiting each time.
+    void appendStaged()
+    {
+        pending.insert(pending.end(), std::make_move_iterator(staged.begin()), std::make_move_iterator(staged.end()));
+    }
+
     // The worker's side of publishStaged, when it is idle: nothing outstanding,
     // so no capacity to wait for. Caller holds `submission`, not `mutex`.
     void takeStaged()
@@ -117,9 +125,7 @@ struct GSThreadedBackend::Impl
         if (staged.empty())
             return;
         std::lock_guard lock(mutex);
-        pending.reserve(pending.size() + staged.size());
-        for (auto &command : staged)
-            pending.push_back(std::move(command));
+        appendStaged();
         staged.clear();
         outstandingBytes += stagedBytes;
         stagedBytes = 0u;
@@ -144,11 +150,7 @@ struct GSThreadedBackend::Impl
         if (pending.empty())
             pending.swap(staged);
         else
-        {
-            pending.reserve(pending.size() + staged.size());
-            for (auto &command : staged)
-                pending.push_back(std::move(command));
-        }
+            appendStaged();
         staged.clear();
         outstandingBytes += stagedBytes;
         stagedBytes = 0u;

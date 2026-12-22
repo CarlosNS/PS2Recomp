@@ -19,6 +19,7 @@
 #include "ps2x/iop/iop_subsystem.h"
 #include "runtime/ps2_native_iop.h"
 #include "runtime/gs/gs_frame_stats.h"
+#include "runtime/gs/frame_skip.h"
 #include "runtime/host_options.h"
 
 #include <iostream>
@@ -775,14 +776,18 @@ bool PS2Runtime::syncCoreSubsystems()
             (m_vu1.state().stoppedByD ? 0x0200u : 0u) |
             (m_vu1.state().stoppedByT ? 0x0400u : 0u);
     };
-    m_memory.setVu1MscalCallback([this, runVu1](uint32_t startPC, uint32_t top, uint32_t itop)
-                                 { runVu1([&] {
+    const auto vu1Dropped = [this](bool continues)
+    { return ps2x::dropVu1Program(continues, m_memory.gs().vsyncTick.load(std::memory_order_relaxed)); };
+    m_memory.setVu1MscalCallback([this, runVu1, vu1Dropped](uint32_t startPC, uint32_t top, uint32_t itop)
+                                 { if (!vu1Dropped(false))
+                                       runVu1([&] {
                                        m_vu1.execute(m_memory.getVU1Code(), PS2_VU1_CODE_SIZE,
                                                      m_memory.getVU1Data(), PS2_VU1_DATA_SIZE,
                                                      m_gs, &m_memory, startPC, top, itop, 65536);
                                    }); });
-    m_memory.setVu1MscntCallback([this, runVu1](uint32_t top, uint32_t itop)
-                                 { runVu1([&] {
+    m_memory.setVu1MscntCallback([this, runVu1, vu1Dropped](uint32_t top, uint32_t itop)
+                                 { if (!vu1Dropped(true))
+                                       runVu1([&] {
                                        m_vu1.resume(m_memory.getVU1Code(), PS2_VU1_CODE_SIZE,
                                                     m_memory.getVU1Data(), PS2_VU1_DATA_SIZE,
                                                     m_gs, &m_memory, top, itop, 65536);

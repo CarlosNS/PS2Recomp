@@ -598,6 +598,7 @@ namespace
         GSPresentationTicket ticket; // none: nothing new to show
         std::exception_ptr error;
 
+        ~QueuedPresentation();
         bool ready() const { return passed.load(std::memory_order_acquire) && (!ticket || ticket->Ready()); }
     };
     // The window thread's.
@@ -609,12 +610,22 @@ namespace
         uint64_t tick = std::numeric_limits<uint64_t>::max();
     };
     PresentationQueue g_presentations;
+    // Those that hold a snapshot of the backend.
+    std::atomic<size_t> g_heldSnapshots{0u};
+    QueuedPresentation::~QueuedPresentation()
+    {
+        if (ticket)
+            g_heldSnapshots.fetch_sub(1u, std::memory_order_relaxed);
+    }
     // Counts the backends there have been: a new one may get the address of the
     // last, and has shown nothing.
     std::atomic<uint64_t> g_backendSerial{1u};
     // Fewer than the snapshots a backend keeps, so that preparing one does not
     // wait for the window.
-    constexpr size_t kMostPresentations = 5u;
+    constexpr size_t kMostPresentations = 7u;
+    // One is asked for every vsync, and most of them find nothing new: these
+    // are only on their way, a third of a second of them on that console.
+    constexpr size_t kMostAsked = 32u;
 
     // DQ8_GFX_PICTURES_AHEAD: fewer, to compare.
     size_t mostPresentations()
@@ -685,7 +696,7 @@ void GS::latchHostPresentationFrame(const InOrder &inOrder)
     if (g_presentations.queued)
     {
         auto &pictures = g_presentations.pictures;
-        if (request.vsyncTick != g_presentations.tick && pictures.size() < mostPresentations())
+        if (request.vsyncTick != g_presentations.tick && pictures.size() < kMostAsked)
         {
             g_presentations.tick = request.vsyncTick;
             auto picture = std::make_shared<QueuedPresentation>();
@@ -696,10 +707,14 @@ void GS::latchHostPresentationFrame(const InOrder &inOrder)
                     // Like a draw: the window thread keeps the other mutex
                     // while it shows a picture.
                     std::lock_guard<std::recursive_mutex> lock(m_stateMutex);
-                    if (m_backend.get() == backend && displayChanged(request.vsyncTick))
+                    if (m_backend.get() == backend &&
+                        g_heldSnapshots.load(std::memory_order_relaxed) < mostPresentations() &&
+                        displayChanged(request.vsyncTick))
                     {
                         fillDisplaySourceUnlocked(request);
                         picture->ticket = backend->PreparePresentation(request);
+                        if (picture->ticket)
+                            g_heldSnapshots.fetch_add(1u, std::memory_order_relaxed);
                     }
                 }
                 catch (...)
@@ -713,7 +728,12 @@ void GS::latchHostPresentationFrame(const InOrder &inOrder)
         {
             if (pictures.front()->error)
                 std::rethrow_exception(pictures.front()->error);
-            ticket = std::move(pictures.front()->ticket);
+            if (pictures.front()->ticket)
+            {
+                ticket = std::move(pictures.front()->ticket);
+                pictures.front()->ticket = nullptr;
+                g_heldSnapshots.fetch_sub(1u, std::memory_order_relaxed);
+            }
             pictures.pop_front();
         }
         if (!ticket)

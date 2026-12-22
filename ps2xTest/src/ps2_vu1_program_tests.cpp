@@ -1,6 +1,7 @@
 #include "MiniTest.h"
 #include "runtime/gs/gs_frontend.h"
 #include "runtime/gs/gs_types.h"
+#include "ps2_runtime.h"
 #include "runtime/ps2_memory.h"
 #include "runtime/ps2_vu1.h"
 #include "../../ps2xRuntime/src/lib/vu/ps2_vu1_program.h"
@@ -408,6 +409,49 @@ void register_ps2_vu1_program_tests()
                 std::printf("    %u of %zu entries ran with static timing\n", checked, entries.size());
                 t.IsTrue(checked != 0u, "some entries run with static timing");
             }
+        });
+
+        tc.Run("VU0 runs programs with static timing that leave its memory alone", [](TestCase &t)
+        {
+            std::string error;
+            const auto entries = loadEntries(error);
+            t.IsTrue(error.empty(), error);
+            const auto mode = ps2_vu_static::mode();
+            uint32_t checked = 0u, generation = 0u;
+            for (const auto &entry : entries)
+            {
+                // Memory accesses are compiled for the 16 KiB of VU1.
+                if (entry.pc >= PS2_VU0_CODE_SIZE ||
+                    !ps2_vu_static::find(entry.code.data(), PS2_VU0_CODE_SIZE, entry.pc, ++generation).run)
+                    continue;
+                ++checked;
+                R5900Context results[2]{};
+                for (const bool compiled : {false, true})
+                {
+                    PS2Runtime runtime;
+                    t.IsTrue(runtime.memory().initialize() && runtime.syncCoreSubsystems(), "the runtime initializes");
+                    std::memcpy(runtime.memory().getVU0Code(), entry.code.data(), PS2_VU0_CODE_SIZE);
+                    R5900Context &ctx = results[compiled ? 1 : 0];
+                    const VU1State initial = initialState();
+                    for (int reg = 0; reg < 32; ++reg)
+                        ctx.vu0_vf[reg] = _mm_loadu_ps(initial.vf[reg]);
+                    ps2_vu_static::setMode(compiled ? ps2_vu_static::Mode::On : ps2_vu_static::Mode::Off);
+                    const int rounding = std::fegetround();
+                    runtime.executeVU0Microprogram(runtime.memory().getRDRAM(), &ctx, entry.pc);
+                    t.Equals(std::fegetround(), rounding, "the caller keeps its rounding mode");
+                }
+                const auto same = [](const auto &a, const auto &b) { return std::memcmp(&a, &b, sizeof(a)) == 0; };
+                t.IsTrue(same(results[0].vu0_vf, results[1].vu0_vf), entry.name + ": VF registers match");
+                t.IsTrue(same(results[0].vi, results[1].vi), entry.name + ": VI registers match");
+                t.IsTrue(same(results[0].vu0_acc, results[1].vu0_acc) && same(results[0].vu0_q, results[1].vu0_q) &&
+                             same(results[0].vu0_i, results[1].vu0_i) &&
+                             results[0].vu0_clip_flags == results[1].vu0_clip_flags &&
+                             results[0].vu0_pc == results[1].vu0_pc,
+                         entry.name + ": ACC, Q, I, CLIP and the PC match");
+            }
+            ps2_vu_static::setMode(mode);
+            if (std::getenv("PS2_VU_REQUIRE_PROGRAMS") && ps2_vu_static::available())
+                t.Equals(checked, 1u, "only the program without memory accesses runs compiled");
         });
 
         tc.Run("a recording notes where register jumps land", [](TestCase &t)

@@ -380,6 +380,28 @@ def handed_back(generator):
     return program
 
 
+def registers_only(generator):
+    """Leaves VU memory alone, as a program compiled for VU0 has to."""
+    program = Program(0)
+    for _ in range(40):
+        word, writes = generator.upper()
+        ft = generator.written_vf()
+        move = generator.random.random() < 0.3 and ft != writes
+        program.add(lower_special(0x31, generator.vf(), ft, 15) if move else LOWER_NOP, word)  # MR32
+    program.add(immediate15(0x08, 2, 0, 0x80), upper(0x2C, 15, 3, 2, 4))  # IADDIU; SUB VF4, VF2, VF3
+    for _ in range(4):
+        program.add()
+    program.add(flag_register(0x1A, 3, 2))  # FMAND: whether VF4.x is negative
+    program.add()
+    at = program.add(branch(0x28, 0, 3))    # IBEQ
+    program.add()
+    program.add(LOWER_NOP, upper(0x28, 15, 4, 4, 5))
+    program.patch_branch(at, program.next)
+    program.add(LOWER_NOP, UPPER_NOP | E_BIT)
+    program.add()
+    return program
+
+
 def image(programs):
     words = [(LOWER_NOP, UPPER_NOP)] * PAIRS
     for program in programs:
@@ -404,7 +426,8 @@ def main():
     output.mkdir(parents=True, exist_ok=True)
     images = [[long_straight(Generator(1))],
               [branch_with_e_bit(Generator(2), True), handed_back(Generator(3))],
-              [branch_with_e_bit(Generator(4), False)]]
+              [branch_with_e_bit(Generator(4), False)],
+              [registers_only(Generator(5))]]
     # Two generated programs per image, at entries the layout leaves free.
     for seed in range(100, 124, 2):
         first = Generator(seed).program(0)

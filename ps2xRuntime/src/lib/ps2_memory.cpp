@@ -38,6 +38,38 @@ namespace
         std::memcpy(base + offset, &value, sizeof(T));
     }
 
+    // An empty buffer with room for `bytes`. With a geometry thread, the one of
+    // those it has finished with that fits best: a list of a megabyte put in a
+    // buffer that served a small one would grow it, copy by copy, on pages the
+    // kernel has to map again.
+    std::vector<uint8_t> acquireBufferFor(PS2GeometryThread *geometry, size_t bytes)
+    {
+        std::vector<uint8_t> chosen;
+        if (geometry)
+        {
+            constexpr size_t kMaxSpare = 32u;
+            static thread_local std::vector<std::vector<uint8_t>> spares;
+            for (std::vector<uint8_t> spare = geometry->acquireBuffer(); spare.capacity() != 0u;
+                 spare = geometry->acquireBuffer())
+                spares.push_back(std::move(spare));
+            const auto better = [bytes](const auto &a, const auto &b)
+            {
+                const bool aFits = a.capacity() >= bytes, bFits = b.capacity() >= bytes;
+                return aFits != bFits ? aFits : aFits ? a.capacity() < b.capacity() : a.capacity() > b.capacity();
+            };
+            if (const auto best = std::min_element(spares.begin(), spares.end(), better); best != spares.end())
+            {
+                std::swap(*best, spares.back());
+                chosen = std::move(spares.back());
+                spares.pop_back();
+            }
+            if (spares.size() > kMaxSpare)
+                spares.resize(kMaxSpare);
+        }
+        chosen.reserve(bytes);
+        return chosen;
+    }
+
     inline bool isGsPrivReg(uint32_t addr)
     {
         return Ps2AddressInRange(addr, PS2_GS_PRIV_REG_BASE, PS2_GS_PRIV_REG_SIZE);
@@ -1482,8 +1514,18 @@ bool PS2Memory::writeIORegister(uint32_t address, uint32_t value)
                     std::vector<GifSegment> chainSegments;
                     if (gifSegments)
                         chainSegments = m_gifArbiter->acquireSegmentList();
-                    else if (m_geometry)
-                        chainBuf = m_geometry->acquireBuffer();
+                    // Any other chain is copied, but only once all of it is
+                    // known, into a buffer that need not grow on the way.
+                    static thread_local std::vector<GifSegment> gathered;
+                    gathered.clear();
+                    std::vector<GifSegment> &segments = gifSegments ? chainSegments : gathered;
+                    const auto appendSegment = [&segments](const uint8_t *data, uint32_t size)
+                    {
+                        if (!segments.empty() && segments.back().data + segments.back().size == data)
+                            segments.back().size += size;
+                        else
+                            segments.push_back(GifSegment{data, size});
+                    };
 
                     auto appendData = [&](uint32_t srcAddr, uint32_t qwCount)
                     {
@@ -1514,16 +1556,7 @@ bool PS2Memory::writeIORegister(uint32_t address, uint32_t value)
                                 chunk = maxSz2 - src;
                             if (chunk == 0)
                                 break;
-                            if (gifSegments)
-                            {
-                                if (!chainSegments.empty() &&
-                                    chainSegments.back().data + chainSegments.back().size == base2 + src)
-                                    chainSegments.back().size += chunk;
-                                else
-                                    chainSegments.push_back(GifSegment{base2 + src, chunk});
-                            }
-                            else
-                                chainBuf.insert(chainBuf.end(), base2 + src, base2 + src + chunk);
+                            appendSegment(base2 + src, chunk);
                             bytes -= chunk;
                             src += chunk;
                         }
@@ -1541,7 +1574,7 @@ bool PS2Memory::writeIORegister(uint32_t address, uint32_t value)
                             return;
 
                         // With TTE, every tag supplies two VIFcodes before its payload.
-                        chainBuf.insert(chainBuf.end(), localBase + tagPhys + 8u, localBase + tagPhys + 16u);
+                        appendSegment(localBase + tagPhys + 8u, 8u);
                     };
 
                     uint32_t lastTagUpper = (chcr >> 16) & 0xFFFFu;
@@ -1689,6 +1722,15 @@ bool PS2Memory::writeIORegister(uint32_t address, uint32_t value)
                         pt.chainSegments = std::move(chainSegments);
                         m_pendingGifTransfers.push_back(std::move(pt));
                     }
+                    if (!gathered.empty())
+                    {
+                        size_t chainBytes = 0u;
+                        for (const GifSegment &segment : gathered)
+                            chainBytes += segment.size;
+                        chainBuf = acquireBufferFor(m_geometry.get(), chainBytes);
+                        for (const GifSegment &segment : gathered)
+                            chainBuf.insert(chainBuf.end(), segment.data, segment.data + segment.size);
+                    }
                     if (!chainBuf.empty())
                     {
                         PendingTransfer pt;
@@ -1780,7 +1822,7 @@ bool PS2Memory::gatherTransfer(PendingTransfer &pending, std::vector<uint8_t> &d
     }
     const uint8_t *base = pending.fromScratchpad ? m_scratchpad : m_rdram;
     const uint32_t limit = pending.fromScratchpad ? PS2_SCRATCHPAD_SIZE : PS2_RAM_SIZE;
-    data = m_geometry->acquireBuffer();
+    data = acquireBufferFor(m_geometry.get(), static_cast<size_t>(pending.qwc) * 16u);
     for (uint64_t left = static_cast<uint64_t>(pending.qwc) * 16u; left != 0u;)
     {
         if (source >= limit)

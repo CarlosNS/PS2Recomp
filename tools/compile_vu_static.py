@@ -71,6 +71,7 @@ EFU = {"ESADD": 11, "ERSADD": 18, "ELENG": 18, "ERLENG": 24, "EATANxy": 54, "EAT
        "ERSQRT": 18, "ERCPR": 12, "ESIN": 29, "EATAN": 54, "EEXP": 44}
 EFU_LANES = {"ESADD": 14, "ERSADD": 14, "ELENG": 14, "ERLENG": 14, "EATANxy": 12, "EATANxz": 10, "ESUM": 15}
 CONDITIONS = {"IBEQ": "==", "IBNE": "!=", "IBLTZ": "< 0", "IBGTZ": "> 0", "IBLEZ": "<= 0", "IBGEZ": ">= 0"}
+USES_MEMORY = {"LQ", "SQ", "ILW", "ISW", "LQI", "SQI", "LQD", "SQD", "ILWR", "ISWR", "XGKICK"}
 # A conditional branch right after one of these reads the register's old value.
 DELAYS_BRANCH = {"IADDIU", "ISUBIU", "IADD", "ISUB", "IADDI", "IAND", "IOR", "LQI", "LQD", "SQI", "SQD", "MTIR"}
 
@@ -240,6 +241,15 @@ class Region:
         # It goes back to a caller it does not hold.
         self.subroutine = bool(returns - links)
         self.key = (entry, tuple((index, self.pairs[index].word) for index in sorted(self.pairs)))
+
+
+def uses_memory(words):
+    """Whether any of these pairs' instruction words touches VU memory."""
+    for word in words:
+        lower = Op() if word >> 63 else decode_lower(word & 0xFFFFFFFF)
+        if lower is None or lower.name in USES_MEMORY:
+            return True
+    return False
 
 
 class Code:
@@ -986,7 +996,8 @@ def main():
         tables.append(f"const uint16_t region_{number}_pairs[] = {{{', '.join(str(index) for index, _ in words)}}};\n")
         tables.append(f"const uint64_t region_{number}_words[] = {{{', '.join(f'0x{word:016x}ull' for _, word in words)}}};\n")
         regions.append(f"{{{compiler.pc(entry)}, {len(words)}u, generated::region_{number}_pairs, "
-                       f"generated::region_{number}_words}},\n")
+                       f"generated::region_{number}_words, "
+                       f"{'true' if uses_memory(word for _, word in words) else 'false'}}},\n")
     tables.append("}\n")
     output.write_text("".join(registry))
     output.with_name(output.stem + "_regions.inc").write_text("".join(regions))

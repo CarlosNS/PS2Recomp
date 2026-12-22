@@ -7,6 +7,7 @@
 #include "runtime/ps2_memory.h"
 #include "runtime/ps2_pad_host.h"
 
+#include <deque>
 #include <atomic>
 #include <algorithm>
 #include <chrono>
@@ -584,6 +585,79 @@ bool GS::eventsUsed()
     return g_gsEventsUsed.load(std::memory_order_relaxed);
 }
 
+// Pictures on their way to the window. Preparing the next one only once the last
+// one was shown makes each wait for everything the threads and the GPU still
+// have to do before it: a TrimUI Smart Pro showed 3 to 10 pictures a second of
+// the 17 to 22 it drew.
+namespace
+{
+    struct QueuedPresentation
+    {
+        // Set by the thread the draws go through, in order with them.
+        std::atomic<bool> passed{false};
+        GSPresentationTicket ticket; // none: nothing new to show
+        std::exception_ptr error;
+
+        bool ready() const { return passed.load(std::memory_order_acquire) && (!ticket || ticket->Ready()); }
+    };
+    // The window thread's.
+    struct PresentationQueue
+    {
+        uint64_t backend = 0u;
+        bool queued = false;
+        std::deque<std::shared_ptr<QueuedPresentation>> pictures;
+        uint64_t tick = std::numeric_limits<uint64_t>::max();
+    };
+    PresentationQueue g_presentations;
+    // Counts the backends there have been: a new one may get the address of the
+    // last, and has shown nothing.
+    std::atomic<uint64_t> g_backendSerial{1u};
+    // Fewer than the snapshots a backend keeps, so that preparing one does not
+    // wait for the window.
+    constexpr size_t kMostPresentations = 5u;
+
+    // DQ8_GFX_PICTURES_AHEAD: fewer, to compare.
+    size_t mostPresentations()
+    {
+        static const size_t most = [] {
+            const char *value = std::getenv("DQ8_GFX_PICTURES_AHEAD");
+            const int parsed = value ? std::atoi(value) : 0;
+            return parsed > 0 ? std::min(size_t(parsed), kMostPresentations) : kMostPresentations;
+        }();
+        return most;
+    }
+
+    // For the thread the draws go through: whether the display holds a picture
+    // not prepared yet. One that is not drawn but uploaded (a movie) does not
+    // count as a frame; it is noticed by no frame having come for a while.
+    bool displayChanged(uint64_t tick)
+    {
+        constexpr uint64_t kStillTicks = 8u;
+        static uint64_t s_backend = 0u;
+        const uint64_t backend = g_backendSerial.load(std::memory_order_relaxed);
+        static uint64_t s_frames = std::numeric_limits<uint64_t>::max();
+        static uint64_t s_changedAt = 0u;
+        const uint64_t frames = gsDisplayFrameCount();
+        if (backend == s_backend && frames == s_frames && tick >= s_changedAt && tick - s_changedAt < kStillTicks)
+            return false;
+        if (backend != s_backend || frames != s_frames)
+            s_changedAt = tick;
+        s_backend = backend;
+        s_frames = frames;
+        return true;
+    }
+}
+
+bool gsPresentationsQueued()
+{
+    return g_presentations.queued;
+}
+
+bool gsPresentationReady()
+{
+    return !g_presentations.pictures.empty() && g_presentations.pictures.front()->ready();
+}
+
 void GS::latchHostPresentationFrame()
 {
     latchHostPresentationFrame([](const std::function<void()> &call) { call(); });
@@ -597,16 +671,61 @@ void GS::latchHostPresentationFrame(const InOrder &inOrder)
     fillDisplayRegisters(m_privRegs, request);
     GSPresentationTicket ticket;
     GSRasterBackend *backend = nullptr;
-    inOrder([&] {
-        std::lock_guard<std::recursive_mutex> lock(m_stateMutex);
+    {
         std::lock_guard<std::mutex> backendLock(m_backendLifetimeMutex);
-        if (!m_backend || !m_privRegs)
+        backend = m_privRegs ? m_backend.get() : nullptr;
+        const uint64_t serial = g_backendSerial.load(std::memory_order_relaxed);
+        if (g_presentations.backend != serial)
+        {
+            g_presentations = {};
+            g_presentations.backend = serial;
+        }
+    }
+    g_presentations.queued = backend && backend->QueuesPreparedPresentation();
+    if (g_presentations.queued)
+    {
+        auto &pictures = g_presentations.pictures;
+        if (request.vsyncTick != g_presentations.tick && pictures.size() < mostPresentations())
+        {
+            g_presentations.tick = request.vsyncTick;
+            auto picture = std::make_shared<QueuedPresentation>();
+            pictures.push_back(picture);
+            inOrder([this, backend, request, picture]() mutable {
+                try
+                {
+                    // Like a draw: the window thread keeps the other mutex
+                    // while it shows a picture.
+                    std::lock_guard<std::recursive_mutex> lock(m_stateMutex);
+                    if (m_backend.get() == backend && displayChanged(request.vsyncTick))
+                    {
+                        fillDisplaySourceUnlocked(request);
+                        picture->ticket = backend->PreparePresentation(request);
+                    }
+                }
+                catch (...)
+                {
+                    picture->error = std::current_exception();
+                }
+                picture->passed.store(true, std::memory_order_release);
+            });
+        }
+        while (!pictures.empty() && pictures.front()->ready() && !ticket)
+        {
+            if (pictures.front()->error)
+                std::rethrow_exception(pictures.front()->error);
+            ticket = std::move(pictures.front()->ticket);
+            pictures.pop_front();
+        }
+        if (!ticket)
             return;
-        backend = m_backend.get();
-        fillDisplaySourceUnlocked(request);
-        if (backend->QueuesPreparedPresentation())
-            ticket = backend->PreparePresentation(request);
-    });
+    }
+    else if (backend)
+    {
+        inOrder([&] {
+            std::lock_guard<std::recursive_mutex> lock(m_stateMutex);
+            fillDisplaySourceUnlocked(request);
+        });
+    }
     if (!backend)
     {
         std::lock_guard<std::mutex> presentationLock(m_presentationMutex);
@@ -2142,6 +2261,7 @@ void GS::setRasterBackend(std::unique_ptr<GSRasterBackend> backend)
     }
 
     m_backend = std::move(backend);
+    g_backendSerial.fetch_add(1u, std::memory_order_relaxed);
     m_backend->Initialize(m_localMemoryStorage, m_localMemorySize);
 }
 

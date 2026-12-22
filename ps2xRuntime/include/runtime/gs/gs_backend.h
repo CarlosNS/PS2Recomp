@@ -11,6 +11,8 @@ struct GSPreparedPresentation
 {
     virtual ~GSPreparedPresentation() = default;
     uint64_t sourceVsyncTick = 0u;
+    // Whether displaying it would wait for nothing: the picture is finished.
+    virtual bool Ready() const { return true; }
 };
 using GSPresentationTicket = std::shared_ptr<const GSPreparedPresentation>;
 

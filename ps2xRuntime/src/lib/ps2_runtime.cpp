@@ -653,7 +653,14 @@ void PS2Runtime::setDebugUiCallbacks(DebugUiCallback initCallback,
 void PS2Runtime::latchHostPresentationFrame()
 {
     if (PS2GeometryThread *geometry = m_memory.geometryThread())
-        m_gs.latchHostPresentationFrame([geometry](const std::function<void()> &call) { geometry->runInOrder(call); });
+        m_gs.latchHostPresentationFrame([geometry](const std::function<void()> &call) {
+            // A picture is prepared on its way; only the processor's renderer
+            // needs what was drawn so far now.
+            if (gsPresentationsQueued())
+                geometry->post(call);
+            else
+                geometry->runInOrder(call);
+        });
     else
         m_gs.latchHostPresentationFrame();
 }
@@ -2863,7 +2870,7 @@ void PS2Runtime::run()
             static uint64_t s_lastNativeTick = std::numeric_limits<uint64_t>::max();
             const uint64_t currentTick = eeScheduler().currentVSyncTick();
             const bool newFrame = currentTick != s_lastNativeTick;
-            if (newFrame)
+            if (newFrame || gsPresentationReady())
             {
                 if (!presentHostFrame(*this, [&] { latchHostPresentationFrame(); }))
                     break;

@@ -41,6 +41,11 @@ struct GSThreadedBackend::Impl
         std::shared_ptr<PresentationResult> result;
         PresentationTicket(std::shared_ptr<const int> owner, std::shared_ptr<PresentationResult> result)
             : owner(std::move(owner)), result(std::move(result)) {}
+        bool Ready() const override
+        {
+            std::lock_guard lock(result->mutex);
+            return result->completed && (result->error || !result->frame || result->frame->Ready());
+        }
     };
     struct Prepare
     {

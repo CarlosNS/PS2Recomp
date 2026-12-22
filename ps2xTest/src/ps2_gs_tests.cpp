@@ -2556,6 +2556,109 @@ void register_ps2_gs_tests()
             }
         });
 
+        tc.Run("GS PSMT4 uploads of whole rows read back the same", [](TestCase &t)
+        {
+            // 70 texels wide from column 3 on: whole columns of 32 and both
+            // odd ends of the row.
+            constexpr uint32_t kX = 3u, kWidth = 70u, kHeight = 37u;
+            std::vector<uint8_t> vram(PS2_GS_VRAM_SIZE, 0xA5u);
+            GS gs;
+            gs.init(vram.data(), static_cast<uint32_t>(vram.size()), nullptr);
+            const uint32_t before = GSMem::ReadP4(vram.data(), 0u, 2u, kX - 1u, 5u);
+            const uint32_t after = GSMem::ReadP4(vram.data(), 0u, 2u, kX + kWidth, 5u);
+            std::vector<uint8_t> texels(kWidth * kHeight / 2u);
+            uint32_t seed = 1u;
+            for (uint8_t &byte : texels)
+                byte = static_cast<uint8_t>((seed = seed * 1103515245u + 12345u) >> 16);
+
+            gs.writeRegister(GS_REG_BITBLTBUF, (2ull << 16) | (20ull << 24) | (2ull << 48) | (20ull << 56));
+            gs.writeRegister(GS_REG_TRXPOS, static_cast<uint64_t>(kX) | (static_cast<uint64_t>(kX) << 32));
+            gs.writeRegister(GS_REG_TRXREG, static_cast<uint64_t>(kWidth) | (static_cast<uint64_t>(kHeight) << 32));
+            gs.writeRegister(GS_REG_TRXDIR, 0ull);
+            std::vector<uint8_t> packet;
+            const uint32_t qwords = (static_cast<uint32_t>(texels.size()) + 15u) / 16u;
+            appendU64(packet, makeGifTag(static_cast<uint16_t>(qwords), GIF_FMT_IMAGE, 0u, true));
+            appendU64(packet, 0ull);
+            packet.insert(packet.end(), texels.begin(), texels.end());
+            packet.resize(16u + qwords * 16u);
+            gs.processGIFPacket(packet.data(), static_cast<uint32_t>(packet.size()));
+
+            for (uint32_t i = 0u; i < kWidth * kHeight; ++i)
+            {
+                const uint32_t expected = (texels[i / 2u] >> ((i & 1u) * 4u)) & 0x0Fu;
+                if (GSMem::ReadP4(vram.data(), 0u, 2u, kX + i % kWidth, i / kWidth) != expected)
+                {
+                    t.Fail("texel " + std::to_string(i % kWidth) + "," + std::to_string(i / kWidth) + " differs");
+                    return;
+                }
+            }
+            // Around the rectangle nothing changes.
+            t.Equals(GSMem::ReadP4(vram.data(), 0u, 2u, kX - 1u, 5u), before, "the texel before the rows is not written");
+            t.Equals(GSMem::ReadP4(vram.data(), 0u, 2u, kX + kWidth, 5u), after, "the texel after the rows is not written");
+        });
+
+        tc.Run("GS letters and tiles are the same drawn by rows or by pixels", [](TestCase &t)
+        {
+            // An alpha test that every pixel passes, but could fail, keeps a
+            // sprite off the row paths.
+            for (const uint32_t psm : {static_cast<uint32_t>(GS_PSM_T4), static_cast<uint32_t>(GS_PSM_T8)})
+            {
+                std::vector<uint8_t> vrams[2];
+                for (uint32_t way = 0u; way < 2u; ++way)
+                {
+                    std::vector<uint8_t> &vram = vrams[way];
+                    vram.resize(PS2_GS_VRAM_SIZE);
+                    uint32_t seed = psm;
+                    const auto random = [&seed](uint32_t below) { return ((seed = seed * 1103515245u + 12345u) >> 16) % below; };
+                    for (uint8_t &byte : vram)
+                        byte = static_cast<uint8_t>(random(256u));
+                    // Many clear colours, as letters have.
+                    for (uint32_t i = 0u; i < 256u; ++i)
+                        GSMem::WriteCT32(vram.data(), 8192u, 1u, i % 16u, i / 16u,
+                                         random(0x8000u) | (random(256u) << 16) | (random(3u) != 0u ? 0u : random(160u) << 24));
+                    GS gs;
+                    gs.init(vram.data(), static_cast<uint32_t>(vram.size()), nullptr);
+                    gs.writeRegister(GS_REG_ZBUF_1, 1ull << 32);
+                    gs.writeRegister(GS_REG_SCISSOR_1, (5ull << 0) | (250ull << 16) | (3ull << 32) | (200ull << 48));
+                    gs.writeRegister(GS_REG_XYOFFSET_1, 0ull);
+                    gs.writeRegister(GS_REG_TEST_1, way == 0u ? 0x30000ull : 0x30000ull | (5ull << 1) | 1ull); // GEQUAL 0
+                    gs.writeRegister(GS_REG_ALPHA_1, 0x44ull);
+                    gs.writeRegister(GS_REG_TEX1_1, 0ull);
+                    gs.writeRegister(GS_REG_CLAMP_1, 5ull);
+                    for (uint32_t i = 0u; i < 400u; ++i)
+                    {
+                        const uint32_t frame = random(4u) == 0u ? GS_PSM_CT24 : GS_PSM_CT32;
+                        gs.writeRegister(GS_REG_FRAME_1, (4ull << 16) | (static_cast<uint64_t>(frame) << 24));
+                        const uint32_t tcc = random(4u) != 0u, tfx = random(4u) == 0u;
+                        gs.writeRegister(GS_REG_TEX0_1, 4096ull | (2ull << 14) | (static_cast<uint64_t>(psm) << 20) | (7ull << 26) |
+                                                            (7ull << 30) | (static_cast<uint64_t>(tcc) << 34) |
+                                                            (static_cast<uint64_t>(tfx) << 35) | (8192ull << 37));
+                        const uint32_t w = 1u + random(48u), h = 1u + random(40u);
+                        const uint32_t tw = std::max(1u, w + random(5u) - 2u), th = std::max(1u, h + random(5u) - 2u);
+                        const uint32_t x = random(240u), y = random(190u), u = random(128u - tw), v = random(128u - th);
+                        const uint32_t colour = random(4u) == 0u ? 0x80808080u : random(0x8000u) | (random(256u) << 16) | (random(200u) << 24);
+                        const uint64_t blend = random(5u) != 0u ? 1ull << 6 : 0ull;
+                        // Letters come several times, a pixel apart.
+                        for (uint32_t copy = 0u; copy < 1u + i % 4u; ++copy)
+                        {
+                            gs.writeRegister(GS_REG_PRIM, static_cast<uint64_t>(GS_PRIM_SPRITE) | (1ull << 4) | (1ull << 8) | blend);
+                            for (uint32_t corner = 0u; corner < 2u; ++corner)
+                            {
+                                const uint32_t cu = u + corner * tw, cv = v + corner * th;
+                                gs.writeRegister(GS_REG_RGBAQ, colour + copy * 3u);
+                                gs.writeRegister(GS_REG_UV, (cu * 16ull) | ((cv * 16ull) << 16));
+                                gs.writeRegister(GS_REG_XYZ2, ((x + copy % 2u + corner * w) * 16ull) | (((y + copy / 2u + corner * h) * 16ull) << 16));
+                            }
+                        }
+                    }
+                }
+                size_t different = 0u;
+                for (size_t i = 0u; i < vrams[0].size(); ++i)
+                    different += vrams[0][i] != vrams[1][i] ? 1u : 0u;
+                t.Equals(different, static_cast<size_t>(0u), "every byte of local memory should be the same");
+            }
+        });
+
         tc.Run("GS PSMT4 local-local copy respects swizzled page layout", [](TestCase &t)
         {
             std::vector<uint8_t> vram(PS2_GS_VRAM_SIZE, 0u);

@@ -128,6 +128,55 @@ namespace ps2x::iop::lle
         std::memcpy(data, m_bus.ram() + address, size);
     }
 
+    void Iop::serialize(save::Archive &ar)
+    {
+        // Import stubs in memory call kernel services by their place in the
+        // handler list, so the list must be the same one.
+        std::string services;
+#define PS2X_IOP_HANDLER(name) services += #name ",";
+#include "kernel_handlers.inc"
+#undef PS2X_IOP_HANDLER
+        const std::string expected = services;
+        ar(services);
+        if (services != expected)
+            throw save::Error("the emulated sound processor has other kernel services in this version");
+
+        ar(m_bus, m_cpu, m_spu2, m_cycle, m_exports, m_threads, m_semaphores, m_eventFlags, m_mailboxes, m_alarms,
+           m_timers, m_interrupts, m_pendingInterrupts, m_servers, m_queues);
+
+        const auto request = [&ar](std::shared_ptr<Request> &item) {
+            if (ar.loading())
+                item = std::make_shared<Request>();
+            ar(*item);
+        };
+        uint32_t queued = static_cast<uint32_t>(m_requests.size());
+        ar(queued);
+        if (ar.loading())
+            m_requests.clear();
+        for (uint32_t index = 0; index < queued; ++index)
+        {
+            if (ar.loading())
+                m_requests.emplace_back();
+            request(m_requests[index]);
+        }
+        std::vector<int32_t> busy;
+        for (const auto &[thread, item] : m_active)
+            busy.push_back(thread);
+        ar(busy);
+        if (ar.loading())
+            m_active.clear();
+        for (const int32_t thread : busy)
+            request(m_active[thread]);
+
+        ar(m_saved, m_dma, m_modules, m_allocations, m_nextId, m_readySequence, m_reschedule, m_intrSuspend,
+           m_ctypeTable, m_returnTrap, m_rpcTrap, m_loaderThread, m_loaderResult, m_sifDmaId);
+        if (ar.loading())
+        {
+            m_current = 0;
+            m_inInterrupt = false;
+        }
+    }
+
     // ------------------------------------------------------------------ hardware
 
     uint32_t Iop::ioRead(uint32_t physical, unsigned bytes)

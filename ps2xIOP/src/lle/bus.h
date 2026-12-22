@@ -1,5 +1,7 @@
 #pragma once
 
+#include "ps2x/archive.h"
+
 #include <cstdint>
 #include <cstring>
 #include <vector>
@@ -35,6 +37,12 @@ namespace ps2x::iop::lle
         void write8(uint32_t address, uint8_t value) { write<1>(address, value); }
         void write16(uint32_t address, uint16_t value) { write<2>(address, value); }
         void write32(uint32_t address, uint32_t value) { write<4>(address, value); }
+
+        void serialize(save::Archive &ar)
+        {
+            ar.bytes(m_ram.data(), m_ram.size());
+            ar.bytes(m_scratchpad.data(), m_scratchpad.size());
+        }
 
     private:
         template <unsigned Bytes>

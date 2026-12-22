@@ -3,6 +3,7 @@
 #include "../Syscalls/RPC.h"
 #include "../../ps2_iop_transport.h"
 #include "runtime/ps2_address.h"
+#include "runtime/ps2_save_state.h"
 
 #include <algorithm>
 #include <limits>
@@ -75,6 +76,12 @@ namespace ps2_stubs
         bool g_sifCmdInitialized = false;
         uint32_t g_sifGetRegLogCount = 0u;
         uint32_t g_sifSetRegLogCount = 0u;
+
+        const ps2x::save::Section g_sifSection("sif", 1u, [](ps2x::save::Archive &ar) {
+            std::scoped_lock lock(g_sifDmaTransferMutex, g_sifCmdStateMutex, g_sifHeapMutex);
+            ar(g_nextSifDmaTransferId, g_sifRegs, g_sifSregs, g_sifCmdHandlers, g_sifHeapAllocations, g_sifHeapStorage,
+               g_sifCmdBuffer, g_sifSysCmdBuffer, g_sifCmdInitialized, g_iopHeapNext);
+        });
 
         constexpr uint32_t kSifRegBootStatus = 0x4u;
         constexpr uint32_t kSifRegMainAddr = 0x80000000u;

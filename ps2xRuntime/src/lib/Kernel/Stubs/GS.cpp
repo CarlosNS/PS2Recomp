@@ -4,11 +4,14 @@
 #include "runtime/gs/ps2_gs_common.h"
 #include "runtime/gs/ps2_gs_psmct16.h"
 #include "runtime/ee_scheduler.h"
+#include "runtime/ps2_save_state.h"
 
 namespace ps2_stubs
 {
     namespace
     {
+        const ps2x::save::Section g_gsLibrarySection("graphics library", 1u, [](ps2x::save::Archive &ar) { ar(g_gparam); });
+
         uint64_t makeClearPrim(bool useContext2)
         {
             return static_cast<uint64_t>(GS_PRIM_SPRITE) |

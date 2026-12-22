@@ -1,6 +1,7 @@
 #include "runtime/ee_scheduler.h"
 #include "runtime/video_mode.h"
 #include "runtime/ps2_native_iop.h"
+#include "runtime/ps2_save_state.h"
 #include "EeHostPacing.h"
 
 #include "ps2_log.h"
@@ -327,6 +328,7 @@ void EeScheduler::reset(uint8_t *rdram, const R5900Context &mainContext)
 void EeScheduler::run()
 {
     assertExecutor();
+    ps2x::save::loadPending(m_runtime, *this);
     m_running.store(true, std::memory_order_release);
 
     while (!m_stopRequested.load(std::memory_order_acquire))
@@ -337,6 +339,10 @@ void EeScheduler::run()
         if (m_stopRequested.load(std::memory_order_acquire))
         {
             break;
+        }
+        if (ps2x::save::due(m_vsyncTick)) [[unlikely]]
+        {
+            ps2x::save::saveIfPossible(m_runtime, *this);
         }
 
         if (m_currentThreadId == 0)

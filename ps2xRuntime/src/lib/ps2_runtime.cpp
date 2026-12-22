@@ -11,6 +11,7 @@
 #include "ThreadNaming.h"
 #include "ThreadPlacement.h"
 #include "Kernel/Stubs/Audio.h"
+#include "Kernel/Stubs/CD.h"
 #include "Kernel/Stubs/GS.h"
 #include "Kernel/Stubs/MPEG.h"
 #include "ps2_host_backend.h"
@@ -18,6 +19,7 @@
 #include "vu/ps2_vu1_static.h"
 #include "ps2x/iop/iop_subsystem.h"
 #include "runtime/ps2_native_iop.h"
+#include "runtime/ps2_save_state.h"
 #include "runtime/gs/gs_frame_stats.h"
 #include "runtime/gs/frame_skip.h"
 #include "runtime/host_options.h"
@@ -2678,6 +2680,7 @@ void PS2Runtime::run()
     m_stopRequested.store(false, std::memory_order_relaxed);
     ps2_stubs::resetSifState();
     resetIop();
+    ps2_stubs::resetCdStubState();
     ps2_stubs::resetAudioStubState();
     ps2_stubs::resetMpegStubState();
     initializeEeKernelState(m_memory.getRDRAM());
@@ -2939,6 +2942,7 @@ void PS2Runtime::run()
     {
         gameThread.join();
     }
+    ps2x::save::finish();
 
     if (m_debugUiInitialized && m_debugUiShutdownCallback)
     {

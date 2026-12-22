@@ -409,6 +409,7 @@ public:
 
 private:
     friend struct EeSchedulerPacingTestAccess;
+    friend struct ps2x::save::Access;
     struct ScheduledEvent
     {
         uint64_t deadlineCycle = 0;

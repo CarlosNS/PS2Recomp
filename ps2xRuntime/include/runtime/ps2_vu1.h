@@ -7,6 +7,11 @@
 class GS;
 class PS2Memory;
 
+namespace ps2x::save
+{
+    struct Access; // runtime/ps2_save_state.h
+}
+
 namespace ps2_vu_program
 {
     struct Access;
@@ -74,6 +79,7 @@ public:
 private:
     // Whole-program compiled code reads and publishes interpreter state.
     friend struct ps2_vu_program::Access;
+    friend struct ps2x::save::Access;
 
     enum Pipeline : uint8_t
     {

@@ -8,6 +8,10 @@
 #include <unordered_map>
 
 class PS2Runtime;
+namespace ps2x::save
+{
+    struct Access;
+}
 struct R5900Context;
 
 class PS2IopHostAdapter final : public ps2x::iop::IopHost
@@ -84,6 +88,7 @@ public:
 
 private:
     friend class CallScope;
+    friend struct ps2x::save::Access;
 
     bool guestRange(uint32_t address, size_t size, uint8_t *&begin) const;
 

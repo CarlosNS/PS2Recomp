@@ -1,8 +1,33 @@
 #include "Common.h"
 #include "System.h"
+#include "runtime/ps2_save_state.h"
+
+static void serialize(ps2x::save::Archive &ar, SifModuleRecord &module)
+{
+    ar(module.id, module.path, module.pathKey, module.refCount, module.loaded);
+}
 
 namespace ps2_syscalls
 {
+    namespace
+    {
+        // Helpers/State.h.
+        const ps2x::save::Section g_kernelSection(
+            "kernel", 1u,
+            [](ps2x::save::Archive &ar) {
+                std::scoped_lock lock(g_fd_mutex, g_rpc_mutex, g_bootmode_mutex, g_tls_mutex, g_osd_mutex, g_ps2_path_mutex,
+                                      g_sif_module_mutex);
+                ar(g_nextFd, g_rpc_servers, g_rpc_clients, g_rpc_initialized, g_rpc_next_id, g_rpc_packet_index,
+                   g_rpc_server_index, g_rpc_active_queue, g_bootmode_initialized, g_bootmode_pool_offset,
+                   g_bootmode_addresses, g_tls_index, g_osd_config_initialized, g_osd_config_raw, g_osd_config2_raw,
+                   g_ps2_cwd_device, g_sif_modules_by_id, g_sif_module_id_by_path, g_next_sif_module_id);
+            },
+            [](uint64_t) -> const char * {
+                std::lock_guard lock(g_fd_mutex);
+                return g_fileDescriptors.empty() ? nullptr : "the game has a file open";
+            });
+    }
+
     void GsSetCrt(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
     {
         int interlaced = getRegU32(ctx, 4); // $a0 - 0=non-interlaced, 1=interlaced

@@ -1,4 +1,5 @@
 #include "runtime/gs/gs_threaded_backend.h"
+#include "runtime/gs/gs_run_backend.h"
 
 #include <algorithm>
 #include <array>
@@ -6,6 +7,7 @@
 #include <chrono>
 #include <cfenv>
 #include <condition_variable>
+#include <cstring>
 #include <exception>
 #include <iterator>
 #include <mutex>
@@ -45,17 +47,26 @@ struct GSThreadedBackend::Impl
         GSPresentationRequest request;
         std::shared_ptr<PresentationResult> result;
     };
-    enum class Op { Submit, Transfer, Upload, Flush, TextureFlush, Write, Prepare };
+    enum class Op { Submit, Run, Transfer, Upload, Flush, TextureFlush, Write, Prepare };
     using Pixel = std::array<uint32_t, 6>;
+    // Primitives in a row with the same state, for a backend that takes them so.
+    struct Run
+    {
+        GSDrawState state;
+        std::vector<GSRunPrimitive> primitives;
+    };
     struct Command
     {
         Op op;
-        std::variant<std::monostate, GSPrimitiveBatch, GSTransferCommand,
+        std::variant<std::monostate, GSPrimitiveBatch, Run, GSTransferCommand,
                      std::vector<uint8_t>, Pixel, Prepare> data;
         int rounding = std::fegetround();
         size_t bytes() const
         {
-            return sizeof(Command) + (op == Op::Upload ? std::get<std::vector<uint8_t>>(data).size() : 0u);
+            return sizeof(Command) +
+                   (op == Op::Upload ? std::get<std::vector<uint8_t>>(data).size()
+                    : op == Op::Run  ? std::get<Run>(data).primitives.size() * sizeof(GSRunPrimitive)
+                                     : 0u);
         }
     };
 
@@ -64,6 +75,7 @@ struct GSThreadedBackend::Impl
     {
         if (!backend)
             throw std::invalid_argument("GS worker requires a backend");
+        runBackend = dynamic_cast<GSRunBackend *>(backend.get());
         worker = std::thread([this] { run(); });
     }
 
@@ -109,6 +121,42 @@ struct GSThreadedBackend::Impl
         if (flush || staged.size() >= kStageCommands ||
             stagedBytes >= std::min(kStageBytes, capacity) || idle.load(std::memory_order_acquire))
             publishStaged(flush);
+    }
+
+    void submit(const GSPrimitiveBatch &batch)
+    {
+        if (!runBackend)
+        {
+            enqueue({Op::Submit, batch});
+            return;
+        }
+        std::lock_guard submitLock(submission);
+        if (failed.load(std::memory_order_acquire))
+        {
+            std::lock_guard lock(mutex);
+            rethrow();
+        }
+        const int mode = std::fegetround();
+        Run *run = nullptr;
+        if (!staged.empty() && staged.back().op == Op::Run && staged.back().rounding == mode)
+        {
+            run = &std::get<Run>(staged.back().data);
+            if (std::memcmp(&run->state, &batch.state, sizeof(batch.state)) != 0)
+                run = nullptr;
+        }
+        if (!run)
+        {
+            staged.push_back({Op::Run, Run{}});
+            run = &std::get<Run>(staged.back().data);
+            // Padding too, for the comparison.
+            std::memcpy(&run->state, &batch.state, sizeof(batch.state));
+            run->primitives.reserve(16u);
+            stagedBytes += sizeof(Command);
+        }
+        run->primitives.push_back({batch.vertices, batch.vertexCount});
+        stagedBytes += sizeof(GSRunPrimitive);
+        if (stagedBytes >= std::min(kStageRunBytes, capacity) || idle.load(std::memory_order_acquire))
+            publishStaged(false);
     }
 
     // Caller holds `submission` and `mutex`. No reserve() for the exact size:
@@ -190,6 +238,12 @@ struct GSThreadedBackend::Impl
         switch (command.op)
         {
         case Op::Submit: backend->Submit(std::get<GSPrimitiveBatch>(command.data)); break;
+        case Op::Run:
+        {
+            const auto &run = std::get<Run>(command.data);
+            runBackend->SubmitRun(run.state, run.primitives.data(), run.primitives.size());
+            break;
+        }
         case Op::Transfer: backend->BeginTransfer(std::get<GSTransferCommand>(command.data)); break;
         case Op::Upload:
         {
@@ -255,7 +309,7 @@ struct GSThreadedBackend::Impl
                     return;
                 // Batch small primitives without stranding a short final packet.
                 work.wait_for(lock, std::chrono::milliseconds(1), [&] {
-                    return stopping || urgent || pending.size() >= 64u;
+                    return stopping || urgent || pending.size() >= 64u || outstandingBytes >= kStageRunBytes;
                 });
                 batch.swap(pending);
                 urgent = false;
@@ -344,6 +398,7 @@ struct GSThreadedBackend::Impl
     static constexpr size_t kReleaseBytes = 64u * 1024u;
 
     std::unique_ptr<GSRasterBackend> backend;
+    GSRunBackend *runBackend = nullptr; // the same one, if it takes runs
     const std::shared_ptr<const int> identity = std::make_shared<const int>(0);
     const size_t capacity;
     std::mutex submission, mutex;
@@ -355,6 +410,7 @@ struct GSThreadedBackend::Impl
     std::atomic<bool> failed{false}; // set with `error`, read without `mutex`
     static constexpr size_t kStageCommands = 128u;
     static constexpr size_t kStageBytes = 256u * 1024u;
+    static constexpr size_t kStageRunBytes = 32u * 1024u;
     size_t outstandingBytes = 0u;
     bool urgent = false, stopping = false;
     std::exception_ptr error;
@@ -373,7 +429,7 @@ void GSThreadedBackend::Initialize(uint8_t *vram, uint32_t size)
 void GSThreadedBackend::Reset() { m_impl->observe([](auto &b) { b.Reset(); }); }
 void GSThreadedBackend::Submit(const GSPrimitiveBatch &batch)
 {
-    m_impl->enqueue({Impl::Op::Submit, batch});
+    m_impl->submit(batch);
 }
 void GSThreadedBackend::BeginTransfer(const GSTransferCommand &command)
 {

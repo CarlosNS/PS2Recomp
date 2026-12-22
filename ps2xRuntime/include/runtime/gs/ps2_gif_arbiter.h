@@ -69,6 +69,15 @@ public:
             m_processFn(data, sizeBytes);
         }
     }
+    // The same for a packet in pieces, the first of which holds a whole tag.
+    // False, and nothing done, when it has to go through the queue.
+    bool processNow(const GifSegment *segments, size_t count)
+    {
+        if (!m_queue.empty() || !m_processSegmentsFn)
+            return false;
+        m_processSegmentsFn(segments, count);
+        return true;
+    }
     bool empty() const { return m_queue.empty(); }
 
 private:

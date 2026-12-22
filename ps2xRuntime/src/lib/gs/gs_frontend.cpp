@@ -1982,6 +1982,28 @@ void GS::writeRegisterUnlocked(uint8_t regAddr, uint64_t value)
     recordRegisterDebugEventUnlocked(regAddr, value);
 }
 
+namespace
+{
+    // The drawing area is 2048 pixels wide and high. A sprite that starts
+    // past its end and finishes inside it is taken to start on the other
+    // side: DQ8 divides zero by zero for a texture that scrolls only up and
+    // down, and the top bit of that X lands in Y. Without this the water's
+    // textures are not drawn, and it shows what was in their memory before.
+    void wrapSpriteCorner(GSPrimitiveBatch &batch)
+    {
+        constexpr float kWindow = 2048.0f;
+        const GSXYOffsetReg &offset = batch.state.context.xyoffset;
+        const float left = static_cast<float>(offset.ofx) / 16.0f;
+        const float top = static_cast<float>(offset.ofy) / 16.0f;
+        GSVertex &first = batch.vertices[0];
+        const GSVertex &last = batch.vertices[1];
+        if (first.x - left >= kWindow && last.x - left < kWindow)
+            first.x -= kWindow;
+        if (first.y - top >= kWindow && last.y - top < kWindow)
+            first.y -= kWindow;
+    }
+}
+
 void GS::vertexKick(bool drawing)
 {
     ++m_vtxCount;
@@ -2033,6 +2055,8 @@ void GS::vertexKick(bool drawing)
     if (drawing && m_backend && !(m_privRegs && drawsSuppressed(*m_privRegs)) && !skipDrawForFrameSkip())
     {
         GSPrimitiveBatch batch = buildDrawBatch(needed);
+        if (m_prim.type == GS_PRIM_SPRITE)
+            wrapSpriteCorner(batch);
         updatePreferredDisplaySourceForDraw(batch);
         if (m_privRegs)
             noteDisplayedBufferDraw(*m_privRegs, batch.state.context.frame.fbp);

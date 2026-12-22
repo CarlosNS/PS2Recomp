@@ -235,7 +235,7 @@ struct GSThreadedBackend::Impl
             std::rethrow_exception(error);
     }
 
-    void execute(const Command &command)
+    void execute(Command &command)
     {
         // XGKICK submits while the VU has selected rounding toward zero.
         if (rounding != command.rounding)
@@ -255,8 +255,7 @@ struct GSThreadedBackend::Impl
         case Op::Transfer: backend->BeginTransfer(std::get<GSTransferCommand>(command.data)); break;
         case Op::Upload:
         {
-            const auto &bytes = std::get<std::vector<uint8_t>>(command.data);
-            backend->UploadImage(bytes.data(), static_cast<uint32_t>(bytes.size()));
+            backend->UploadImageOwned(std::get<std::vector<uint8_t>>(command.data));
             break;
         }
         case Op::Flush: backend->Flush(); break;
@@ -363,8 +362,9 @@ struct GSThreadedBackend::Impl
                             continue;
                         }
                     }
-                    execute(command);
+                    // Before it runs: the backend may take an upload's bytes.
                     bytes += command.bytes();
+                    execute(batch[index]);
                     // A batch can hold most of a frame. Returning its space as
                     // it drains keeps the producer going instead of stopping
                     // it for the whole batch and then leaving this thread idle.

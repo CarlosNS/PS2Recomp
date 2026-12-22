@@ -33,6 +33,12 @@ public:
 
     virtual void BeginTransfer(const GSTransferCommand &command) = 0;
     virtual void UploadImage(const uint8_t *data, uint32_t sizeBytes) = 0;
+    // UploadImage() for a caller done with the bytes: a backend that keeps
+    // them can take the vector instead of a copy.
+    virtual void UploadImageOwned(std::vector<uint8_t> &bytes)
+    {
+        UploadImage(bytes.data(), static_cast<uint32_t>(bytes.size()));
+    }
 
     virtual void Flush() = 0;
     virtual void TextureFlush() = 0;

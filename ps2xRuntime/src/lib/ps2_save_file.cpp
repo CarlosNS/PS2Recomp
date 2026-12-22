@@ -222,28 +222,47 @@ namespace ps2x::save
         return file;
     }
 
+    namespace
+    {
+        // Leaves `data` and `left` at the first block.
+        Header readHeader(const std::vector<uint8_t> &file, const uint8_t *&data, size_t &left)
+        {
+            Archive ar(file.data(), file.size());
+            std::array<char, 8> magic{};
+            if (file.size() < magic.size())
+                throw Error("this is not a saved game state");
+            ar(magic);
+            if (magic != kMagic)
+                throw Error("this is not a saved game state");
+            uint32_t format = 0u, headerSize = 0u, headerCrc = 0u;
+            ar(format, headerSize, headerCrc);
+            if (format != kFormat)
+                throw Error("the state was saved by an incompatible version");
+            data = file.data() + (file.size() - ar.remaining());
+            if (headerSize > ar.remaining() || checksum(data, headerSize) != headerCrc)
+                throw Error("the file is damaged");
+            Header header;
+            Archive headerArchive(data, headerSize);
+            headerArchive(header);
+            data += headerSize;
+            left = ar.remaining() - headerSize;
+            return header;
+        }
+    }
+
+    Summary summarize(const std::vector<uint8_t> &start)
+    {
+        const uint8_t *data = nullptr;
+        size_t left = 0u;
+        const Header header = readHeader(start, data, left);
+        return {header.vsync, header.unixTime};
+    }
+
     Contents unpack(const std::vector<uint8_t> &file)
     {
-        Archive ar(file.data(), file.size());
-        std::array<char, 8> magic{};
-        if (file.size() < magic.size())
-            throw Error("this is not a saved game state");
-        ar(magic);
-        if (magic != kMagic)
-            throw Error("this is not a saved game state");
-        uint32_t format = 0u, headerSize = 0u, headerCrc = 0u;
-        ar(format, headerSize, headerCrc);
-        if (format != kFormat)
-            throw Error("the state was saved by an incompatible version");
-        const uint8_t *data = file.data() + (file.size() - ar.remaining());
-        if (headerSize > ar.remaining() || checksum(data, headerSize) != headerCrc)
-            throw Error("the file is damaged");
-        Header header;
-        Archive headerArchive(data, headerSize);
-        headerArchive(header);
-        data += headerSize;
-        size_t left = ar.remaining() - headerSize;
-
+        const uint8_t *data = nullptr;
+        size_t left = 0u;
+        Header header = readHeader(file, data, left);
         Contents contents{header.gameCrc, header.pal, header.vsync, header.unixTime, {}};
         for (Entry &entry : header.entries)
         {

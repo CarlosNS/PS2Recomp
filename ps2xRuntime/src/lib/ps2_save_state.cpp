@@ -71,6 +71,29 @@ namespace ps2x::save
         std::vector<Request> g_requests;
         std::vector<std::thread> g_writers;
         std::optional<Contents> g_pendingLoad;
+        std::vector<uint8_t> g_spare; // room for the main memory, already mapped
+        std::atomic<uint64_t> g_loadedVSync{0u};
+
+        // Mapping this much new memory takes a handheld about as long as
+        // copying the game's into it, so it is done before the game stops.
+        void prepareSpare()
+        {
+            {
+                std::lock_guard lock(g_mutex);
+                if (g_spare.capacity() != 0u)
+                    return;
+            }
+            std::vector<uint8_t> room(PS2_RAM_SIZE + (4u << 20));
+            room.clear();
+            std::lock_guard lock(g_mutex);
+            g_spare = std::move(room);
+        }
+
+        std::vector<uint8_t> takeSpare()
+        {
+            std::lock_guard lock(g_mutex);
+            return std::exchange(g_spare, {});
+        }
 
         double milliseconds(Clock::time_point from, Clock::time_point to)
         {
@@ -480,6 +503,7 @@ namespace ps2x::save
 
         static Contents take(PS2Runtime &runtime, EeScheduler &ee)
         {
+            std::vector<uint8_t> spare = takeSpare();
             Contents contents;
             contents.pal = videoFieldRate().pal;
             contents.vsync = ee.m_vsyncTick;
@@ -488,7 +512,12 @@ namespace ps2x::save
             everything(runtime, ee, [&](const char *name, uint32_t version, auto &&serialize) {
                 Block block{name, version, {}};
                 if (block.name == "memory")
+                {
+                    block.data = std::move(spare);
                     block.data.reserve(PS2_RAM_SIZE + (4u << 20));
+                }
+                else if (block.name == "graphics" || block.name == "iop")
+                    block.data.reserve(5u << 20);
                 Archive ar(block.data);
                 serialize(ar);
                 contents.blocks.push_back(std::move(block));
@@ -546,6 +575,7 @@ namespace ps2x::save
 
     void request(std::string path, std::function<void(const Result &)> done)
     {
+        prepareSpare();
         std::lock_guard lock(g_mutex);
         g_requests.push_back({std::move(path), std::move(done)});
         updateDue();
@@ -553,6 +583,7 @@ namespace ps2x::save
 
     void requestAtVSync(uint64_t vsync, std::string path)
     {
+        prepareSpare();
         std::lock_guard lock(g_mutex);
         g_requests.push_back({std::move(path), {}, vsync});
         updateDue();
@@ -647,9 +678,9 @@ namespace ps2x::save
         g_writers.push_back(std::move(writer));
     }
 
-    bool loadAtStart(PS2Runtime &runtime, const std::string &path, std::string &error)
+    namespace
     {
-        try
+        Contents readFor(PS2Runtime &runtime, const std::string &path)
         {
             std::ifstream file(path, std::ios::binary);
             if (!file)
@@ -661,6 +692,49 @@ namespace ps2x::save
             if (contents.pal != videoFieldRate().pal)
                 throw Error("the state was saved in the other video mode (PAL or NTSC)");
             Access::check(runtime, contents);
+            return contents;
+        }
+    }
+
+    bool canLoad(PS2Runtime &runtime, const std::string &path, std::string &error)
+    {
+        try
+        {
+            readFor(runtime, path);
+            return true;
+        }
+        catch (const std::exception &failure)
+        {
+            error = failure.what();
+            return false;
+        }
+    }
+
+    uint64_t loadedVSync() { return g_loadedVSync.load(); }
+
+    bool readSummary(const std::string &path, Summary &summary)
+    {
+        std::ifstream file(path, std::ios::binary);
+        std::vector<uint8_t> start(4096u);
+        file.read(reinterpret_cast<char *>(start.data()), static_cast<std::streamsize>(start.size()));
+        start.resize(static_cast<size_t>(std::max<std::streamsize>(file.gcount(), 0)));
+        try
+        {
+            summary = summarize(start);
+            return true;
+        }
+        catch (const Error &)
+        {
+            return false;
+        }
+    }
+
+    bool loadAtStart(PS2Runtime &runtime, const std::string &path, std::string &error)
+    {
+        try
+        {
+            Contents contents = readFor(runtime, path);
+            g_loadedVSync = contents.vsync;
             std::lock_guard lock(g_mutex);
             g_pendingLoad = std::move(contents);
             return true;

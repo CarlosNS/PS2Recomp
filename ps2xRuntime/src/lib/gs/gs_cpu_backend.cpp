@@ -1,4 +1,5 @@
 #include "runtime/gs/gs_cpu_backend.h"
+#include "runtime/gs/gs_upload.h"
 #include "runtime/gs/ps2_gs_common.h"
 #include "runtime/gs/ps2_gs_psmct16.h"
 #include "runtime/gs/ps2_gs_psmct32.h"
@@ -3449,6 +3450,45 @@ namespace
     }
 }
 
+namespace
+{
+    // GSMem's write function for a pixel format.
+    void (*writeVramFunction(size_t psm))(uint8_t *, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t)
+    {
+        switch (psm)
+        {
+        case GS_PSM_CT32:
+            return GSMem::WriteCT32;
+        case GS_PSM_CT24:
+            return GSMem::WriteCT24;
+        case GS_PSM_CT16:
+            return GSMem::WriteCT16;
+        case GS_PSM_CT16S:
+            return GSMem::WriteCT16S;
+        case GS_PSM_T8:
+            return GSMem::WriteP8;
+        case GS_PSM_T8H:
+            return GSMem::WriteP8H;
+        case GS_PSM_T4:
+            return GSMem::WriteP4;
+        case GS_PSM_T4HH:
+            return GSMem::WriteP4HH;
+        case GS_PSM_T4HL:
+            return GSMem::WriteP4HL;
+        case GS_PSM_Z32:
+            return GSMem::WriteZ32;
+        case GS_PSM_Z24:
+            return GSMem::WriteZ24;
+        case GS_PSM_Z16:
+            return GSMem::WriteZ16;
+        case GS_PSM_Z16S:
+            return GSMem::WriteZ16S;
+        default:
+            return GSMem::WriteNull;
+        }
+    }
+}
+
 GSCpuBackend::GSCpuBackend()
 {
     using namespace GSMem;
@@ -3457,63 +3497,50 @@ GSCpuBackend::GSCpuBackend()
                    { InitLookupTables(); });
     for (size_t i = 0; i < kPsmHandlerCount; ++i)
     {
+        m_writeVramFuncs[i] = writeVramFunction(i);
         switch (i)
         {
         case GS_PSM_CT32:
             m_readVramFuncs[i] = ReadCT32;
-            m_writeVramFuncs[i] = WriteCT32;
             break;
         case GS_PSM_CT24:
             m_readVramFuncs[i] = ReadCT24;
-            m_writeVramFuncs[i] = WriteCT24;
             break;
         case GS_PSM_CT16:
             m_readVramFuncs[i] = ReadCT16;
-            m_writeVramFuncs[i] = WriteCT16;
             break;
         case GS_PSM_CT16S:
             m_readVramFuncs[i] = ReadCT16S;
-            m_writeVramFuncs[i] = WriteCT16S;
             break;
         case GS_PSM_T8:
             m_readVramFuncs[i] = ReadP8;
-            m_writeVramFuncs[i] = WriteP8;
             break;
         case GS_PSM_T8H:
             m_readVramFuncs[i] = ReadP8H;
-            m_writeVramFuncs[i] = WriteP8H;
             break;
         case GS_PSM_T4:
             m_readVramFuncs[i] = ReadP4;
-            m_writeVramFuncs[i] = WriteP4;
             break;
         case GS_PSM_T4HH:
             m_readVramFuncs[i] = ReadP4HH;
-            m_writeVramFuncs[i] = WriteP4HH;
             break;
         case GS_PSM_T4HL:
             m_readVramFuncs[i] = ReadP4HL;
-            m_writeVramFuncs[i] = WriteP4HL;
             break;
         case GS_PSM_Z32:
             m_readVramFuncs[i] = ReadZ32;
-            m_writeVramFuncs[i] = WriteZ32;
             break;
         case GS_PSM_Z24:
             m_readVramFuncs[i] = ReadZ24;
-            m_writeVramFuncs[i] = WriteZ24;
             break;
         case GS_PSM_Z16:
             m_readVramFuncs[i] = ReadZ16;
-            m_writeVramFuncs[i] = WriteZ16;
             break;
         case GS_PSM_Z16S:
             m_readVramFuncs[i] = ReadZ16S;
-            m_writeVramFuncs[i] = WriteZ16S;
             break;
         default:
             m_readVramFuncs[i] = ReadNull;
-            m_writeVramFuncs[i] = WriteNull;
             break;
         }
     }
@@ -3846,8 +3873,8 @@ namespace
         bool small = false;
         uint8_t pixelKindPsm = 0u;
 
-        UploadWriter(uint8_t *vram_, const Fn *fns, const GSTransferCommand &transfer, uint32_t vramSize)
-            : vram(vram_), fn(fns[transfer.bitbltbuf.dpsm & 0x3Fu]), dbp(transfer.bitbltbuf.dbp),
+        UploadWriter(uint8_t *vram_, const GSTransferCommand &transfer, uint32_t vramSize)
+            : vram(vram_), fn(writeVramFunction(transfer.bitbltbuf.dpsm & 0x3Fu)), dbp(transfer.bitbltbuf.dbp),
               dbw(std::max<uint32_t>(transfer.bitbltbuf.dbw, 1u))
         {
             const uint8_t psm = transfer.bitbltbuf.dpsm;
@@ -4164,6 +4191,16 @@ namespace
     }
 }
 
+uint32_t gsUploadToMemory(uint8_t *vram, uint32_t vramSize, const GSTransferCommand &transfer,
+                          GSTransferSnapshot &state, const uint8_t *data, uint32_t sizeBytes)
+{
+    const uint32_t before = state.copiedPixels;
+    const UploadWriter write(vram, transfer, vramSize);
+    unpackUpload(transfer, state, data, sizeBytes, write, AllRows{}, Row32Writer{write});
+    const uint64_t bits = GSMem::BitsPerPixel(static_cast<GSMem::PixelStorageMode>(transfer.bitbltbuf.dpsm & 0x3Fu));
+    return static_cast<uint32_t>((uint64_t(state.copiedPixels - before) * bits + 7u) / 8u);
+}
+
 void GSCpuBackend::UploadImage(const uint8_t *data, uint32_t sizeBytes)
 {
     std::lock_guard<std::mutex> lock(m_mutex);
@@ -4174,7 +4211,7 @@ void GSCpuBackend::UploadImage(const uint8_t *data, uint32_t sizeBytes)
     if (m_threads && QueueUploadIfBusy(data, sizeBytes))
         return;
 
-    const UploadWriter write(m_vram, m_writeVramFuncs.data(), m_transfer, m_vramSize);
+    const UploadWriter write(m_vram, m_transfer, m_vramSize);
     unpackUpload(m_transfer, m_transferState, data, sizeBytes, write, AllRows{}, Row32Writer{write});
 }
 
@@ -4938,7 +4975,6 @@ struct GSCpuBackend::RasterThreads
         bool replaces = false;
         std::vector<uint8_t> uploadData;
         std::vector<GSUploadSegment> uploadSegments;
-        const WriteVramFunc *writeVram = nullptr;
         uint8_t *vram = nullptr;
         uint32_t vramSize = 0u;
 
@@ -5179,7 +5215,7 @@ struct GSCpuBackend::RasterThreads
         for (const GSUploadSegment &segment : job.uploadSegments)
         {
             GSTransferSnapshot state = segment.start;
-            const UploadWriter write(job.vram, job.writeVram, segment.transfer, job.vramSize);
+            const UploadWriter write(job.vram, segment.transfer, job.vramSize);
             unpackUpload(segment.transfer, state, job.uploadData.data() + segment.offset, static_cast<uint32_t>(segment.size),
                          [&](uint32_t x, uint32_t y, uint32_t value)
                          {
@@ -5690,7 +5726,6 @@ void GSCpuBackend::FlushPendingUploadUnlocked() const
     job.uploadSegments.swap(m_pendingUpload.segments);
     m_pendingUpload.data.clear();
     m_pendingUpload.segments.clear();
-    job.writeVram = m_writeVramFuncs.data();
     job.vram = m_vram;
     job.vramSize = m_vramSize;
     job.yMin = INT_MIN;

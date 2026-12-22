@@ -100,6 +100,16 @@ namespace
     }
 
     constexpr uint32_t kGsCsrRegOffset = 0x1000u;
+    constexpr uint32_t kGsSigLblIdRegOffset = 0x1080u;
+
+    // CSR and SIGLBLID hold what SIGNAL, FINISH and LABEL left there, which
+    // come through the GIF. Most reads of CSR are for the FIELD bit; they
+    // only wait in a game that has used one of the three.
+    inline void syncGsEvents(const PS2Memory &memory, uint32_t regOff)
+    {
+        if ((regOff == kGsCsrRegOffset && GS::eventsUsed()) || regOff == kGsSigLblIdRegOffset)
+            memory.syncGeometry();
+    }
 
     // Atomically apply a 32-bit write to one half (off=0 low dword, off=4 high
     // dword) of the GS CSR register. Bits 0..1 of the low dword (SIGNAL/FINISH) are
@@ -248,6 +258,7 @@ PS2Memory::PS2Memory()
 
 PS2Memory::~PS2Memory()
 {
+    stopGeometryThread();
     if (m_rdram)
     {
         delete[] m_rdram;
@@ -663,11 +674,16 @@ const uint8_t *PS2Memory::mapVuMemory(uint32_t physAddr, uint32_t size, uint32_t
     {
         return ptr;
     }
-    if (const uint8_t *ptr = mapRange(PS2_VU1_CODE_BASE, PS2_VU1_CODE_SIZE, m_vu1Code))
+    const uint8_t *ptr = mapRange(PS2_VU1_CODE_BASE, PS2_VU1_CODE_SIZE, m_vu1Code);
+    if (!ptr)
     {
-        return ptr;
+        ptr = mapRange(PS2_VU1_DATA_BASE, PS2_VU1_DATA_SIZE, m_vu1Data);
     }
-    return mapRange(PS2_VU1_DATA_BASE, PS2_VU1_DATA_SIZE, m_vu1Data);
+    if (ptr)
+    {
+        syncGeometry();
+    }
+    return ptr;
 }
 
 uint32_t PS2Memory::translateAddress(uint32_t virtualAddress)
@@ -851,6 +867,7 @@ uint32_t PS2Memory::read32(uint32_t address)
     {
         uint32_t off = address & 7;
         const uint32_t regOff = (address - PS2_GS_PRIV_REG_BASE) & ~0x7u;
+        syncGsEvents(*this, regOff);
         if (regOff == kGsCsrRegOffset)
         {
             uint64_t val = gs_regs.csr.load();
@@ -898,6 +915,7 @@ uint64_t PS2Memory::read64(uint32_t address)
     if (isGsPrivReg(address))
     {
         const uint32_t regOff = (address - PS2_GS_PRIV_REG_BASE) & ~0x7u;
+        syncGsEvents(*this, regOff);
         if (regOff == kGsCsrRegOffset)
         {
             return gs_regs.csr.load();
@@ -1064,6 +1082,7 @@ void PS2Memory::write32(uint32_t address, uint32_t value)
         {
             // CSR: bits 0..1 of the low dword are write-one-to-clear status bits.
             // Done as a single atomic RMW -- see writeCsrHalf's comment.
+            syncGsEvents(*this, regOff);
             writeCsrHalf(gs_regs.csr, off, value);
         }
         else if (uint64_t *reg = gsRegPtr(gs_regs, address))
@@ -1123,6 +1142,7 @@ void PS2Memory::write64(uint32_t address, uint64_t value)
         {
             // CSR: bits 0..1 are write-one-to-clear status bits. Done as a single
             // atomic RMW -- see writeCsrFull's comment.
+            syncGsEvents(*this, regOff);
             writeCsrFull(gs_regs.csr, value);
         }
         else if (uint64_t *reg = gsRegPtr(gs_regs, address))
@@ -1260,6 +1280,7 @@ bool PS2Memory::writeIORegister(uint32_t address, uint32_t value)
         const uint32_t regOff = (address - PS2_GS_PRIV_REG_BASE) & ~0x7u;
         if (regOff == kGsCsrRegOffset)
         {
+            syncGsEvents(*this, regOff);
             writeCsrHalf(gs_regs.csr, off, value);
         }
         else if (uint64_t *reg = gsRegPtr(gs_regs, address))
@@ -1313,60 +1334,76 @@ bool PS2Memory::writeIORegister(uint32_t address, uint32_t value)
     if (address >= 0x10003C00u && address < 0x10003E00u)
     {
         m_vifWriteCount.fetch_add(1, std::memory_order_relaxed);
-
-        switch (address)
+        // After the lists already sent, and without waiting for them: DQ8's
+        // interrupt handler clears STAT after every one.
+        const auto apply = [this, address, value]
         {
-        case 0x10003C10u:     // VIF1_FBRST
-            if (value & 0x1u) // RST
+            switch (address)
             {
-                std::memset(&vif1_regs, 0, sizeof(vif1_regs));
-                m_vif1PendingPath2ImageQwc = 0u;
-                m_vif1PendingPath2DirectHl = false;
+            case 0x10003C10u:     // VIF1_FBRST
+                if (value & 0x1u) // RST
+                {
+                    std::memset(&vif1_regs, 0, sizeof(vif1_regs));
+                    m_vif1PendingPath2ImageQwc = 0u;
+                    m_vif1PendingPath2DirectHl = false;
+                }
+                if (value & 0x8u) // STC
+                {
+                    vif1_regs.stat &= ~((1u << 8) | (1u << 9) | (1u << 10) | (1u << 11) | (1u << 12) | (1u << 13));
+                }
+                break;
+            case 0x10003C30u:
+                vif1_regs.mark = value & 0xFFFFu;
+                vif1_regs.stat &= ~(1u << 6); // clear MRK flag on CPU write
+                break;
+            case 0x10003C40u:
+                vif1_regs.cycle = value & 0xFFFFu;
+                break;
+            case 0x10003C50u:
+                vif1_regs.mode = value & 0x3u;
+                break;
+            case 0x10003C60u:
+                vif1_regs.num = value & 0xFFu;
+                break;
+            case 0x10003C70u:
+                vif1_regs.mask = value;
+                break;
+            case 0x10003C80u:
+                vif1_regs.code = value;
+                break;
+            case 0x10003C90u:
+                vif1_regs.itops = value & 0x3FFu;
+                break;
+            case 0x10003CA0u:
+                vif1_regs.base = value & 0x3FFu;
+                break;
+            case 0x10003CB0u:
+                vif1_regs.ofst = value & 0x3FFu;
+                break;
+            case 0x10003CC0u:
+                vif1_regs.tops = value & 0x3FFu;
+                break;
+            case 0x10003CD0u:
+                vif1_regs.itop = value & 0x3FFu;
+                break;
+            case 0x10003CE0u:
+                vif1_regs.top = value & 0x3FFu;
+                break;
+            default:
+                break;
             }
-            if (value & 0x8u) // STC
-            {
-                vif1_regs.stat &= ~((1u << 8) | (1u << 9) | (1u << 10) | (1u << 11) | (1u << 12) | (1u << 13));
-            }
-            break;
-        case 0x10003C30u:
-            vif1_regs.mark = value & 0xFFFFu;
-            vif1_regs.stat &= ~(1u << 6); // clear MRK flag on CPU write
-            break;
-        case 0x10003C40u:
-            vif1_regs.cycle = value & 0xFFFFu;
-            break;
-        case 0x10003C50u:
-            vif1_regs.mode = value & 0x3u;
-            break;
-        case 0x10003C60u:
-            vif1_regs.num = value & 0xFFu;
-            break;
-        case 0x10003C70u:
-            vif1_regs.mask = value;
-            break;
-        case 0x10003C80u:
-            vif1_regs.code = value;
-            break;
-        case 0x10003C90u:
-            vif1_regs.itops = value & 0x3FFu;
-            break;
-        case 0x10003CA0u:
-            vif1_regs.base = value & 0x3FFu;
-            break;
-        case 0x10003CB0u:
-            vif1_regs.ofst = value & 0x3FFu;
-            break;
-        case 0x10003CC0u:
-            vif1_regs.tops = value & 0x3FFu;
-            break;
-        case 0x10003CD0u:
-            vif1_regs.itop = value & 0x3FFu;
-            break;
-        case 0x10003CE0u:
-            vif1_regs.top = value & 0x3FFu;
-            break;
-        default:
-            break;
+        };
+        if (m_geometry && !PS2GeometryThread::isCurrent())
+        {
+            if (address == 0x10003C10u && (value & 0x1u))
+                m_geometry->interruptScan().setCycle(0u);
+            else if (address == 0x10003C40u)
+                m_geometry->interruptScan().setCycle(value & 0xFFFFu);
+            m_geometry->post(apply);
+        }
+        else
+        {
+            apply();
         }
 
         return true;
@@ -1441,10 +1478,12 @@ bool PS2Memory::writeIORegister(uint32_t address, uint32_t value)
                     // memory cannot change underneath it. DQ8 sends ~1 MB a
                     // frame this way (its full-screen image), which was
                     // copied into chainBuf first.
-                    const bool gifSegments = channelBase == 0x1000A000u && m_gifArbiter;
+                    const bool gifSegments = channelBase == 0x1000A000u && m_gifArbiter && !m_geometry;
                     std::vector<GifSegment> chainSegments;
                     if (gifSegments)
                         chainSegments = m_gifArbiter->acquireSegmentList();
+                    else if (m_geometry)
+                        chainBuf = m_geometry->acquireBuffer();
 
                     auto appendData = [&](uint32_t srcAddr, uint32_t qwCount)
                     {
@@ -1706,9 +1745,113 @@ bool PS2Memory::writeIORegister(uint32_t address, uint32_t value)
     return false;
 }
 
+void PS2Memory::startGeometryThread(std::function<bool()> vu1StopBits)
+{
+    if (m_geometry || !m_gifArbiter)
+        return;
+    m_vu1StopBits = std::move(vu1StopBits);
+    m_geometry = std::make_unique<PS2GeometryThread>(
+        [this](std::vector<PS2GeometryThread::Transfer> &transfers) { runGeometry(transfers); });
+}
+
+void PS2Memory::stopGeometryThread()
+{
+    m_geometry.reset();
+}
+
+// A transfer's data on its own, out of the game's reach.
+bool PS2Memory::gatherTransfer(PendingTransfer &pending, std::vector<uint8_t> &data)
+{
+    if (!pending.chainData.empty())
+    {
+        data = std::move(pending.chainData);
+        return true;
+    }
+    if (pending.qwc == 0u)
+        return false;
+    uint32_t source = 0u;
+    try
+    {
+        source = translateAddress(pending.srcAddr);
+    }
+    catch (const std::exception &)
+    {
+        return false;
+    }
+    const uint8_t *base = pending.fromScratchpad ? m_scratchpad : m_rdram;
+    const uint32_t limit = pending.fromScratchpad ? PS2_SCRATCHPAD_SIZE : PS2_RAM_SIZE;
+    data = m_geometry->acquireBuffer();
+    for (uint64_t left = static_cast<uint64_t>(pending.qwc) * 16u; left != 0u;)
+    {
+        if (source >= limit)
+            source = 0u;
+        const uint32_t chunk = static_cast<uint32_t>(std::min<uint64_t>(left, limit - source));
+        data.insert(data.end(), base + source, base + source + chunk);
+        left -= chunk;
+        source += chunk;
+    }
+    return true;
+}
+
+void PS2Memory::queueGeometry()
+{
+    std::vector<PS2GeometryThread::Transfer> transfers;
+    for (auto *pending : {&m_pendingGifTransfers, &m_pendingVif1Transfers})
+    {
+        for (PendingTransfer &p : *pending)
+        {
+            PS2GeometryThread::Transfer transfer;
+            transfer.vif1 = pending == &m_pendingVif1Transfers;
+            if (!gatherTransfer(p, transfer.data))
+                continue;
+            if (transfer.vif1)
+            {
+                if (m_geometry->interruptScan().find(transfer.data.data(), static_cast<uint32_t>(transfer.data.size())))
+                    m_pendingVifInterrupts.fetch_or(0x2u, std::memory_order_relaxed);
+            }
+            else
+            {
+                m_seenGifCopy = true;
+                m_gifCopyCount.fetch_add(1, std::memory_order_relaxed);
+            }
+            transfers.push_back(std::move(transfer));
+        }
+    }
+    if (transfers.empty())
+        return;
+    if (m_vu1StopBits && m_vu1StopBits())
+    {
+        syncGeometry();
+        runGeometry(transfers);
+        return;
+    }
+    m_geometry->submit(std::move(transfers));
+}
+
+// In the order processPendingTransfers goes through them: PATH3 is queued
+// first and leaves with the first PATH2 or PATH1 packet that drains the queue.
+void PS2Memory::runGeometry(std::vector<PS2GeometryThread::Transfer> &transfers)
+{
+    for (auto &transfer : transfers)
+    {
+        if (transfer.vif1)
+            processVIF1Data(transfer.data.data(), static_cast<uint32_t>(transfer.data.size()));
+        else
+            submitGifChain(std::move(transfer.data));
+    }
+    m_gifArbiter->drain();
+}
+
 void PS2Memory::processPendingTransfers()
 {
     const bool hadGif = !m_pendingGifTransfers.empty();
+    const bool hadVif1 = !m_pendingVif1Transfers.empty();
+    if (m_geometry && (hadGif || hadVif1))
+    {
+        queueGeometry();
+        m_pendingGifTransfers.clear();
+        m_pendingVif1Transfers.clear();
+    }
     for (size_t idx = 0; idx < m_pendingGifTransfers.size(); ++idx)
     {
         auto &p = m_pendingGifTransfers[idx];
@@ -1837,7 +1980,6 @@ void PS2Memory::processPendingTransfers()
     }
     m_pendingVif0Transfers.clear();
 
-    const bool hadVif1 = !m_pendingVif1Transfers.empty();
     for (auto &p : m_pendingVif1Transfers)
     {
         if (!p.chainData.empty())
@@ -1895,7 +2037,7 @@ void PS2Memory::processPendingTransfers()
     }
     m_pendingVif1Transfers.clear();
 
-    if (m_gifArbiter)
+    if (m_gifArbiter && !m_geometry)
         m_gifArbiter->drain();
 
     static constexpr uint32_t GIF_CHANNEL = 0x1000A000;
@@ -2072,7 +2214,7 @@ bool PS2Memory::tryProcessNativeGifImageUploadChain(GS &gs, uint32_t tadr, uint3
     static constexpr uint32_t D_STAT = 0x1000E010u;
     static constexpr uint32_t D_CTRL = 0x1000E000u;
 
-    if (!m_rdram || !m_gsVRAM || m_path3Masked)
+    if (!m_rdram || !m_gsVRAM || m_geometry || m_path3Masked)
         return false;
     if (m_gifArbiter && !m_gifArbiter->empty())
         return false;
@@ -2264,7 +2406,7 @@ bool PS2Memory::tryProcessNativeGifPackedChain(GS &gs, uint32_t tadr, uint32_t c
     static constexpr uint32_t D_STAT = 0x1000E010u;
     static constexpr uint32_t D_CTRL = 0x1000E000u;
 
-    if (!m_rdram || !m_gsVRAM || m_path3Masked)
+    if (!m_rdram || !m_gsVRAM || m_geometry || m_path3Masked)
         return false;
     if (m_gifArbiter && !m_gifArbiter->empty())
         return false;
@@ -2372,6 +2514,7 @@ uint32_t PS2Memory::readIORegister(uint32_t address)
         // path above; kept correct for direct callers.
         const uint32_t off = address & 7u;
         const uint32_t regOff = (address - PS2_GS_PRIV_REG_BASE) & ~0x7u;
+        syncGsEvents(*this, regOff);
         if (regOff == kGsCsrRegOffset)
         {
             return static_cast<uint32_t>((gs_regs.csr.load() >> (off * 8u)) & 0xFFFFFFFFull);

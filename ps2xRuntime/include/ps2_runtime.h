@@ -530,8 +530,12 @@ public:
     inline PS2Memory &memory() { return m_memory; }
     inline const PS2Memory &memory() const { return m_memory; }
 
-    inline GS &gs() { return m_gs; }
-    inline const GS &gs() const { return m_gs; }
+    // With everything the game has sent to it drawn (see PS2GeometryThread).
+    inline GS &gs() { m_memory.syncGeometry(); return m_gs; }
+    inline const GS &gs() const { m_memory.syncGeometry(); return m_gs; }
+    // For the window thread, which only touches the latched frame.
+    inline GS &gsPresentation() { return m_gs; }
+    void latchHostPresentationFrame();
     inline GifArbiter &gifArbiter() { return m_gifArbiter; }
     inline const GifArbiter &gifArbiter() const { return m_gifArbiter; }
     inline VU1Interpreter &vu0() { return m_vu0; }

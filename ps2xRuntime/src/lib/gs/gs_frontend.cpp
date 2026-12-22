@@ -1,6 +1,7 @@
 #include "runtime/gs/gs_frontend.h"
 #include "runtime/gs/gs_cpu_backend.h"
 #include "runtime/gs/gs_frame_stats.h"
+#include "runtime/host_options.h"
 #include "ps2_log.h"
 #include "runtime/ps2_memory.h"
 #include "runtime/ps2_pad_host.h"
@@ -66,8 +67,7 @@ namespace
     // displayed buffer never start an off-screen frame and are never skipped.
     struct FrameSkipper
     {
-        int fixed = 0;      // frames to skip after each drawn one
-        bool automatic = false;
+        int setting = 0;    // as ps2x::HostOptions::frameSkip had it at the last frame
         bool skipping = false;
         bool inDisplay = false; // the current frame reached the displayed buffer
         int skippedInRow = 0;
@@ -75,18 +75,10 @@ namespace
         std::chrono::steady_clock::time_point frameStartHost{};
         double lag = 0.0; // smoothed host time / emulated time of drawn frames
 
-        FrameSkipper()
-        {
-            const char *value = std::getenv("PS2X_FRAMESKIP");
-            if (!value)
-                return;
-            if (std::strcmp(value, "auto") == 0)
-                automatic = true;
-            else
-                fixed = std::max(0, std::min(4, std::atoi(value)));
-        }
-
-        bool enabled() const { return automatic || fixed > 0; }
+        // Turned off in the middle of a skipped frame, it stays on until the
+        // next one, which starts whole.
+        bool enabled() const { return skipping || setting != 0 || wanted() != 0; }
+        static int wanted() { return ps2x::hostOptions().frameSkip.load(std::memory_order_relaxed); }
 
         // Called for each draw; returns true when the draw is to be dropped.
         bool draw(bool toDisplay, uint64_t tick, uint64_t vblankMicros)
@@ -101,6 +93,9 @@ namespace
 
             // First off-screen draw after the displayed buffer: a new frame.
             inDisplay = false;
+            setting = wanted();
+            const bool automatic = setting == ps2x::kFrameSkipAuto;
+            const int fixed = std::max(setting, 0);
             const auto now = std::chrono::steady_clock::now();
             if (!skipping && tick > frameStartTick && frameStartHost.time_since_epoch().count() != 0)
             {
@@ -623,50 +618,77 @@ void GS::refreshDisplaySnapshot()
     snapshotVRAM();
 }
 
-GSPresentationRequest GS::buildPresentationRequestUnlocked() const
+namespace
 {
-    GSPresentationRequest request{};
-    if (!m_privRegs)
-        return request;
-    request.pmode = m_privRegs->pmode;
-    request.smode2 = m_privRegs->smode2;
-    request.dispfb1 = m_privRegs->dispfb1;
-    request.display1 = m_privRegs->display1;
-    request.dispfb2 = m_privRegs->dispfb2;
-    request.display2 = m_privRegs->display2;
-    request.bgcolor = m_privRegs->bgcolor;
-    request.vsyncTick = m_privRegs->vsyncTick.load(std::memory_order_acquire);
+    void fillDisplayRegisters(const GSRegisters *registers, GSPresentationRequest &request)
+    {
+        if (!registers)
+            return;
+        request.pmode = registers->pmode;
+        request.smode2 = registers->smode2;
+        request.dispfb1 = registers->dispfb1;
+        request.display1 = registers->display1;
+        request.dispfb2 = registers->dispfb2;
+        request.display2 = registers->display2;
+        request.bgcolor = registers->bgcolor;
+        request.vsyncTick = registers->vsyncTick.load(std::memory_order_acquire);
+    }
+
+    std::atomic<bool> g_gsEventsUsed{false};
+}
+
+void GS::fillDisplaySourceUnlocked(GSPresentationRequest &request) const
+{
     request.contextFrames[0] = m_ctx[0].frame;
     request.contextFrames[1] = m_ctx[1].frame;
     request.preferredSource = m_preferredDisplaySourceFrame;
     request.preferredDestFbp = m_preferredDisplayDestFbp;
     request.hasPreferredSource = m_hasPreferredDisplaySource;
-    return request;
 }
 
 static void maybeWriteScreenshot(GS &gs);
 
+bool GS::eventsUsed()
+{
+    return g_gsEventsUsed.load(std::memory_order_relaxed);
+}
+
 void GS::latchHostPresentationFrame()
 {
+    latchHostPresentationFrame([](const std::function<void()> &call) { call(); });
+}
+
+void GS::latchHostPresentationFrame(const InOrder &inOrder)
+{
+    // What the display shows now, not what it shows by the time the draws
+    // before this frame are through.
     GSPresentationRequest request{};
+    fillDisplayRegisters(m_privRegs, request);
     GSPresentationTicket ticket;
-    std::unique_lock<std::mutex> backendLock(m_backendLifetimeMutex, std::defer_lock);
-    {
+    GSRasterBackend *backend = nullptr;
+    inOrder([&] {
         std::lock_guard<std::recursive_mutex> lock(m_stateMutex);
+        std::lock_guard<std::mutex> backendLock(m_backendLifetimeMutex);
         if (!m_backend || !m_privRegs)
-        {
-            std::lock_guard<std::mutex> presentationLock(m_presentationMutex);
-            m_hostPresentationFrame.clear();
-            m_hasHostPresentationFrame = false;
-            m_hostPresentationWidth = m_hostPresentationHeight = 0u;
-            m_hostPresentationRowPitchBytes = 0u;
             return;
-        }
-        backendLock.lock();
-        request = buildPresentationRequestUnlocked();
-        if (m_backend->QueuesPreparedPresentation())
-            ticket = m_backend->PreparePresentation(request);
+        backend = m_backend.get();
+        fillDisplaySourceUnlocked(request);
+        if (backend->QueuesPreparedPresentation())
+            ticket = backend->PreparePresentation(request);
+    });
+    if (!backend)
+    {
+        std::lock_guard<std::mutex> presentationLock(m_presentationMutex);
+        m_hostPresentationFrame.clear();
+        m_hasHostPresentationFrame = false;
+        m_hostPresentationWidth = m_hostPresentationHeight = 0u;
+        m_hostPresentationRowPitchBytes = 0u;
+        return;
     }
+    std::unique_lock<std::mutex> backendLock(m_backendLifetimeMutex);
+    // Replaced meanwhile: the next frame is the new one's.
+    if (m_backend.get() != backend)
+        return;
 
     PresentationFrame frame{};
     if (ticket)
@@ -1965,6 +1987,7 @@ void GS::writeRegisterUnlocked(uint8_t regAddr, uint64_t value)
     }
     case GS_REG_SIGNAL:
     {
+        g_gsEventsUsed.store(true, std::memory_order_relaxed);
         if (m_privRegs)
         {
             uint32_t id = static_cast<uint32_t>(value & 0xFFFFFFFF);
@@ -1978,6 +2001,7 @@ void GS::writeRegisterUnlocked(uint8_t regAddr, uint64_t value)
     }
     case GS_REG_FINISH:
     {
+        g_gsEventsUsed.store(true, std::memory_order_relaxed);
         if (m_backend)
         {
             m_backend->Flush();
@@ -1989,6 +2013,7 @@ void GS::writeRegisterUnlocked(uint8_t regAddr, uint64_t value)
     }
     case GS_REG_LABEL:
     {
+        g_gsEventsUsed.store(true, std::memory_order_relaxed);
         if (m_privRegs)
         {
             uint32_t id = static_cast<uint32_t>(value & 0xFFFFFFFF);

@@ -2085,10 +2085,20 @@ namespace
     {
         if (!runtime || !pairs || !runtime->syncCoreSubsystems())
             return;
-        for (size_t i = 0; i < pairCount; ++i)
+        const auto apply = [](GS &gs, const GsRegPairMem *writes, size_t count)
         {
-            runtime->gs().writeRegister(static_cast<uint8_t>(pairs[i].reg & 0xFFu), pairs[i].value);
+            for (size_t i = 0; i < count; ++i)
+                gs.writeRegister(static_cast<uint8_t>(writes[i].reg & 0xFFu), writes[i].value);
+        };
+        // A game sets its draw environment between lists, several times a
+        // frame: it takes its place among them instead of waiting for them.
+        if (PS2GeometryThread *geometry = runtime->memory().geometryThread())
+        {
+            geometry->post([gs = &runtime->gsPresentation(), apply, writes = std::vector<GsRegPairMem>(pairs, pairs + pairCount)]
+                           { apply(*gs, writes.data(), writes.size()); });
+            return;
         }
+        apply(runtime->gs(), pairs, pairCount);
     }
 
     static void seedGsDrawEnv1(GsDrawEnv1Mem &env,

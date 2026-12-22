@@ -1,0 +1,111 @@
+#ifndef PS2_GEOMETRY_THREAD_H
+#define PS2_GEOMETRY_THREAD_H
+
+#include <atomic>
+#include <cfenv>
+#include <condition_variable>
+#include <cstddef>
+#include <cstdint>
+#include <exception>
+#include <functional>
+#include <mutex>
+#include <thread>
+#include <vector>
+
+// Runs everything the game sends to VIF1 and the GIF -- UNPACKs, VU1 programs
+// and the GS frontend -- on a thread of its own, in the order it was sent.
+//
+// It does not change what the game observes: a DMA transfer already completed
+// the moment it was started, so the EE thread only has to keep a copy of the
+// data. What does flow back (GS SIGNAL/FINISH/LABEL, VU1 memory, GS local
+// memory) waits for the queue to run dry first, see PS2Memory::syncGeometry.
+// The one exception is the VIF1 interrupt, which a game waits for before it
+// goes on (DQ8 does, for every list): the EE thread finds it in the list and
+// takes it when it would have without the thread.
+class PS2GeometryThread
+{
+public:
+    // Walks VIF1 lists without running them, for the i bit of their commands.
+    class InterruptScan
+    {
+    public:
+        bool find(const uint8_t *data, uint32_t sizeBytes);
+        void setCycle(uint32_t cycle) { m_cycle = cycle; }
+
+    private:
+        uint32_t m_cycle = 0u; // STCYCL, which sizes an UNPACK's data
+    };
+
+    struct Transfer
+    {
+        bool vif1 = false; // otherwise GIF PATH3
+        std::vector<uint8_t> data;
+    };
+    // The transfers one DMA start hands over, processed as one.
+    using Process = std::function<void(std::vector<Transfer> &)>;
+
+    explicit PS2GeometryThread(Process process);
+    ~PS2GeometryThread();
+
+    // An empty buffer, reused so that its memory stays mapped.
+    std::vector<uint8_t> acquireBuffer();
+
+    // Called from the EE thread. Waits while the queue holds more than it may.
+    void submit(std::vector<Transfer> &&transfers);
+    // Runs `call` after everything submitted so far, without waiting for it.
+    void post(std::function<void()> call);
+    // Runs `call` after everything submitted so far and returns when it has
+    // run. Any thread but this one.
+    void runInOrder(const std::function<void()> &call);
+    // Returns once everything submitted so far has run.
+    void drain();
+
+    // True on the geometry thread itself.
+    static bool isCurrent();
+
+    // The EE thread's.
+    InterruptScan &interruptScan() { return m_interruptScan; }
+
+    struct Stats
+    {
+        uint64_t jobs = 0u, bytes = 0u, drains = 0u;
+        uint64_t busyNanos = 0u;    // the thread working
+        uint64_t fullNanos = 0u;    // the EE thread waiting for room
+        uint64_t drainNanos = 0u;   // the EE thread waiting for it to run dry
+    };
+    Stats stats() const;
+
+private:
+    struct Job
+    {
+        std::vector<Transfer> transfers;
+        std::function<void()> posted;
+        const std::function<void()> *call = nullptr;
+        std::exception_ptr *error = nullptr; // of `call`
+        size_t bytes = 0u;
+        std::fenv_t environment;
+    };
+    void run();
+    uint64_t push(Job &&job, bool limited);
+    void waitFor(uint64_t ticket, bool counted);
+    void rethrow();
+
+    Process m_process;
+    mutable std::mutex m_mutex;
+    std::condition_variable m_work, m_progress;
+    std::vector<Job> m_pending;
+    std::vector<std::vector<uint8_t>> m_spare;
+    size_t m_capacity;
+    size_t m_queuedBytes = 0u;
+    uint64_t m_submitted = 0u;
+    std::atomic<uint64_t> m_done{0u};
+    uint32_t m_waiting = 0u;
+    bool m_sleeping = false;
+    bool m_stopping = false;
+    std::exception_ptr m_error;
+    InterruptScan m_interruptScan;
+    Stats m_stats;
+    std::thread m_thread;
+};
+
+#endif // PS2_GEOMETRY_THREAD_H

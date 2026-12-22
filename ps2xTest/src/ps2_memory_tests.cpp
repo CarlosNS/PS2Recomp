@@ -8,8 +8,12 @@
 #include "Stubs/GS.h"
 
 #include <algorithm>
+#include <chrono>
 #include <cstdint>
 #include <cstring>
+#include <stdexcept>
+#include <string>
+#include <thread>
 #include <vector>
 
 namespace
@@ -1365,6 +1369,151 @@ void register_ps2_memory_tests()
             t.IsTrue(contentOk, "VIF1 DIRECT packet bytes should match payload");
             t.IsTrue((mem.readIORegister(kVif1Ch + 0x00u) & 0x100u) == 0u, "VIF1 CHCR STR bit should be cleared after drain");
             t.Equals(mem.readIORegister(kVif1Ch + 0x20u), 0u, "VIF1 QWC should be cleared after drain");
+        });
+
+        tc.Run("geometry thread runs DMA in order on a copy of the game's data", [](TestCase &t)
+        {
+            PS2Memory mem;
+            t.IsTrue(mem.initialize(), "PS2Memory initialize should succeed");
+            std::vector<uint8_t> seen;
+            bool onThread = true;
+            GifArbiter arbiter([&](const uint8_t *data, uint32_t sizeBytes)
+            {
+                // Slow enough for the game to get ahead and reuse its buffer.
+                std::this_thread::sleep_for(std::chrono::milliseconds(2));
+                onThread = onThread && PS2GeometryThread::isCurrent();
+                seen.push_back(sizeBytes == 16u ? data[8] : 0u);
+            });
+            mem.setGifArbiter(&arbiter);
+            mem.startGeometryThread({});
+
+            constexpr uint32_t kVif1Ch = 0x10009000u;
+            constexpr uint32_t kSrc = 0x00024000u;
+            constexpr uint8_t kLists = 20u;
+            uint8_t *rdram = mem.getRDRAM();
+            for (uint8_t list = 1u; list <= kLists; ++list)
+            {
+                std::memset(rdram + kSrc, 0, 32u);
+                const uint32_t direct = makeVifCmd(0x50u, 0u, 1u); // DIRECT, 1 QW
+                std::memcpy(rdram + kSrc + 12u, &direct, sizeof(direct));
+                rdram[kSrc + 24u] = list; // the REGS half of an empty GIF tag
+                mem.writeIORegister(kVif1Ch + 0x10u, kSrc);
+                mem.writeIORegister(kVif1Ch + 0x20u, 2u);
+                mem.writeIORegister(kVif1Ch + 0x00u, 0x100u);
+                mem.processPendingTransfers();
+                t.IsTrue((mem.readIORegister(kVif1Ch) & 0x100u) == 0u, "the channel should be free for the next list at once");
+            }
+            mem.syncGeometry();
+            bool inOrder = seen.size() == kLists;
+            for (size_t i = 0; inOrder && i < seen.size(); ++i)
+                inOrder = seen[i] == i + 1u;
+            t.IsTrue(inOrder, "every list should arrive once, in order, as it was when it was sent");
+            t.IsTrue(onThread, "the packets should come from the geometry thread");
+            t.IsTrue(!PS2GeometryThread::isCurrent(), "the test is not the geometry thread");
+            mem.stopGeometryThread();
+        });
+
+        tc.Run("geometry thread finishes before the game reads VU1 memory", [](TestCase &t)
+        {
+            PS2Memory mem;
+            t.IsTrue(mem.initialize(), "PS2Memory initialize should succeed");
+            GifArbiter arbiter([](const uint8_t *, uint32_t) {});
+            mem.setGifArbiter(&arbiter);
+            mem.setVu1MscalCallback([&](uint32_t, uint32_t, uint32_t)
+            {
+                std::this_thread::sleep_for(std::chrono::milliseconds(20));
+                mem.getVU1Data()[0x100] = 0x5Au;
+            });
+            mem.startGeometryThread({});
+            constexpr uint32_t kVif1Ch = 0x10009000u;
+            constexpr uint32_t kSrc = 0x00024000u;
+            std::memset(mem.getRDRAM() + kSrc, 0, 16u);
+            const uint32_t mscal = makeVifCmd(0x14u, 0u, 0u);
+            std::memcpy(mem.getRDRAM() + kSrc, &mscal, sizeof(mscal));
+            mem.writeIORegister(kVif1Ch + 0x10u, kSrc);
+            mem.writeIORegister(kVif1Ch + 0x20u, 1u);
+            mem.writeIORegister(kVif1Ch + 0x00u, 0x100u);
+            mem.processPendingTransfers();
+            t.Equals(static_cast<uint32_t>(mem.read8(PS2_VU1_DATA_BASE + 0x100u)), 0x5Au,
+                     "a read of VU1 data should see what the queued program wrote");
+            mem.stopGeometryThread();
+        });
+
+        tc.Run("VIF1 interrupt scan steps over payloads like the interpreter", [](TestCase &t)
+        {
+            constexpr uint32_t kIrqMark = 0x87000000u;
+            const auto found = [](PS2GeometryThread::InterruptScan &scan, const std::vector<uint32_t> &list)
+            {
+                return scan.find(reinterpret_cast<const uint8_t *>(list.data()), static_cast<uint32_t>(list.size() * 4u));
+            };
+            // Every UNPACK format, with a payload that looks like interrupts.
+            for (const uint32_t cycle : {0x0000u, 0x0101u, 0x0104u, 0x0402u})
+            {
+                for (uint32_t format = 0u; format < 16u; ++format)
+                {
+                    PS2Memory mem;
+                    t.IsTrue(mem.initialize(), "PS2Memory initialize should succeed");
+                    std::vector<uint32_t> list{makeVifCmd(0x01u, 0u, static_cast<uint16_t>(cycle)),
+                                               makeVifCmd(static_cast<uint8_t>(0x60u + format), 7u, 0u)};
+                    const size_t payload = list.size();
+                    // The interpreter says how long the payload is: the MARK is
+                    // seen only right after it.
+                    size_t words = 0u;
+                    for (; words < 64u && mem.vif1_regs.mark != 0x1234u; ++words)
+                    {
+                        list.assign(list.begin(), list.begin() + payload);
+                        list.insert(list.end(), words, 0u);
+                        list.push_back(makeVifCmd(0x07u, 0u, 0x1234u));
+                        mem.processVIF1Data(reinterpret_cast<const uint8_t *>(list.data()), static_cast<uint32_t>(list.size() * 4u));
+                    }
+                    --words;
+                    list.assign(list.begin(), list.begin() + payload);
+                    list.insert(list.end(), words, kIrqMark);
+                    PS2GeometryThread::InterruptScan scan;
+                    t.IsFalse(found(scan, list), "UNPACK data should not count as commands");
+                    list.push_back(kIrqMark);
+                    t.IsTrue(found(scan, list), "the command after the UNPACK should count");
+                }
+            }
+            PS2GeometryThread::InterruptScan scan;
+            std::vector<uint32_t> list{makeVifCmd(0x4Au, 1u, 0u), kIrqMark, kIrqMark,           // MPG
+                                       makeVifCmd(0x50u, 0u, 1u), kIrqMark, kIrqMark, kIrqMark, kIrqMark, // DIRECT
+                                       makeVifCmd(0x20u, 0u, 0u), kIrqMark,                     // STMASK
+                                       makeVifCmd(0x30u, 0u, 0u), kIrqMark, kIrqMark, kIrqMark, kIrqMark}; // STROW
+            t.IsFalse(found(scan, list), "payloads should not count as commands");
+            list.push_back(kIrqMark);
+            t.IsTrue(found(scan, list), "the command after them should count");
+        });
+
+        tc.Run("geometry thread reports its errors to the game's thread", [](TestCase &t)
+        {
+            PS2GeometryThread thread([](std::vector<PS2GeometryThread::Transfer> &) { throw std::runtime_error("list"); });
+            bool caught = false;
+            try
+            {
+                thread.runInOrder([] { throw std::runtime_error("call"); });
+            }
+            catch (const std::runtime_error &error)
+            {
+                caught = std::string(error.what()) == "call";
+            }
+            t.IsTrue(caught, "a call's error should come back to its caller");
+            bool ran = false;
+            thread.runInOrder([&] { ran = true; });
+            t.IsTrue(ran, "a call's error should not stop the thread");
+            caught = false;
+            try
+            {
+                std::vector<PS2GeometryThread::Transfer> transfers(1u);
+                transfers[0].data.resize(16u);
+                thread.submit(std::move(transfers));
+                thread.drain();
+            }
+            catch (const std::runtime_error &error)
+            {
+                caught = std::string(error.what()) == "list";
+            }
+            t.IsTrue(caught, "a list's error should reach whoever waits next");
         });
 
         tc.Run("VIF1 TTE transfers reference tag commands before their payload", [](TestCase &t)

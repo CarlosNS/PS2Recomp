@@ -18,6 +18,7 @@
 #include "ps2x/iop/iop_subsystem.h"
 #include "runtime/ps2_native_iop.h"
 #include "runtime/gs/gs_frame_stats.h"
+#include "runtime/host_options.h"
 
 #include <iostream>
 #include <fstream>
@@ -422,7 +423,7 @@ static void UploadFrame(Texture2D &tex, PS2Runtime *rt, uint32_t &outWidth, uint
     const bool needsLatch = !s_hasLatchedInitialFrame || currentTick != s_lastPresentationTick;
     if (needsLatch)
     {
-        rt->gs().latchHostPresentationFrame();
+        rt->latchHostPresentationFrame();
         s_lastPresentationTick = currentTick;
         s_hasLatchedInitialFrame = true;
     }
@@ -435,7 +436,7 @@ static void UploadFrame(Texture2D &tex, PS2Runtime *rt, uint32_t &outWidth, uint
     // The latched frame did not change (the game shows each frame for two
     // or more vsyncs): the texture already holds it.
     static uint64_t s_uploadedGeneration = std::numeric_limits<uint64_t>::max();
-    const uint64_t generation = rt->gs().latchedHostPresentationGeneration();
+    const uint64_t generation = rt->gsPresentation().latchedHostPresentationGeneration();
     if (s_hasUploadedFrame && generation == s_uploadedGeneration)
     {
         outWidth = (s_lastWidth != 0u) ? s_lastWidth : FB_WIDTH;
@@ -448,7 +449,7 @@ static void UploadFrame(Texture2D &tex, PS2Runtime *rt, uint32_t &outWidth, uint
     // rows, FB_HEIGHT of them, black (zero) past the frame's width and
     // height, which is what the copy below would build. Send it as is.
     bool uploadedInPlace = false;
-    rt->gs().visitLatchedHostPresentationFrame(
+    rt->gsPresentation().visitLatchedHostPresentationFrame(
         [&](const uint8_t *pixels, uint32_t width, uint32_t height, uint32_t rowPitchBytes,
             uint32_t displayFbp, uint32_t sourceFbp, bool usedPreferred)
         {
@@ -501,7 +502,7 @@ static void UploadFrame(Texture2D &tex, PS2Runtime *rt, uint32_t &outWidth, uint
     uint32_t displayFbp = 0u;
     uint32_t sourceFbp = 0u;
     bool usedPreferredDisplaySource = false;
-    if (!rt->gs().copyLatchedHostPresentationFrame(s_scratch,
+    if (!rt->gsPresentation().copyLatchedHostPresentationFrame(s_scratch,
                                                    width,
                                                    height,
                                                    &displayFbp,
@@ -644,11 +645,21 @@ void PS2Runtime::setDebugUiCallbacks(DebugUiCallback initCallback,
     m_debugUiUserData = userData;
 }
 
+void PS2Runtime::latchHostPresentationFrame()
+{
+    if (PS2GeometryThread *geometry = m_memory.geometryThread())
+        m_gs.latchHostPresentationFrame([geometry](const std::function<void()> &call) { geometry->runInOrder(call); });
+    else
+        m_gs.latchHostPresentationFrame();
+}
+
 PS2Runtime::~PS2Runtime()
 {
     try
     {
         requestStop();
+        // It draws with members that go before the memory it belongs to.
+        m_memory.stopGeometryThread();
         // The audio callback renders from the IOP subsystem.
         ps2_native_iop::stopAudio();
         m_iopSubsystem.reset();
@@ -739,45 +750,52 @@ bool PS2Runtime::syncCoreSubsystems()
     m_gifArbiter.setProcessSegmentsFn([this](const GifSegment *segments, size_t count)
                                       { m_gs.processGIFPacketSegments(segments, count); });
     m_memory.setGifArbiter(&m_gifArbiter);
-    m_memory.setVu1MscalCallback([this](uint32_t startPC, uint32_t top, uint32_t itop)
-                                 {
-                                     R5900Context *cpuContext = m_eeScheduler ? m_eeScheduler->currentContext() : nullptr;
-                                     if (!cpuContext)
-                                     {
-                                         cpuContext = &m_cpuContext;
-                                     }
-                                     m_vu1.state().dBitEnabled =
-                                         (cpuContext->vu0_fbrst & (1u << 10)) != 0u;
-                                     m_vu1.state().tBitEnabled =
-                                         (cpuContext->vu0_fbrst & (1u << 11)) != 0u;
-                                     m_vu1.execute(m_memory.getVU1Code(), PS2_VU1_CODE_SIZE,
-                                                   m_memory.getVU1Data(), PS2_VU1_DATA_SIZE,
-                                                   m_gs, &m_memory, startPC, top, itop, 65536);
-                                     cpuContext->vu0_vpu_stat =
-                                         (cpuContext->vu0_vpu_stat & ~0x0600u) |
-                                         (m_vu1.state().stoppedByD ? 0x0200u : 0u) |
-                                         (m_vu1.state().stoppedByT ? 0x0400u : 0u); });
-    m_memory.setVu1MscntCallback([this](uint32_t top, uint32_t itop)
-                                 {
-                                     R5900Context *cpuContext = m_eeScheduler ? m_eeScheduler->currentContext() : nullptr;
-                                     if (!cpuContext)
-                                     {
-                                         cpuContext = &m_cpuContext;
-                                     }
-                                     m_vu1.state().dBitEnabled =
-                                         (cpuContext->vu0_fbrst & (1u << 10)) != 0u;
-                                     m_vu1.state().tBitEnabled =
-                                         (cpuContext->vu0_fbrst & (1u << 11)) != 0u;
-                                     m_vu1.resume(m_memory.getVU1Code(), PS2_VU1_CODE_SIZE,
-                                                  m_memory.getVU1Data(), PS2_VU1_DATA_SIZE,
-                                                  m_gs, &m_memory, top, itop, 65536);
-                                     cpuContext->vu0_vpu_stat =
-                                         (cpuContext->vu0_vpu_stat & ~0x0600u) |
-                                         (m_vu1.state().stoppedByD ? 0x0200u : 0u) |
-                                         (m_vu1.state().stoppedByT ? 0x0400u : 0u); });
+    // On the EE thread the program sees its D/T stop bits and reports back; on
+    // the geometry thread both are off, see startGeometryThread below.
+    const auto runVu1 = [this](auto &&launch)
+    {
+        if (PS2GeometryThread::isCurrent())
+        {
+            m_vu1.state().dBitEnabled = m_vu1.state().tBitEnabled = false;
+            launch();
+            return;
+        }
+        R5900Context *cpuContext = m_eeScheduler ? m_eeScheduler->currentContext() : nullptr;
+        if (!cpuContext)
+        {
+            cpuContext = &m_cpuContext;
+        }
+        m_vu1.state().dBitEnabled = (cpuContext->vu0_fbrst & (1u << 10)) != 0u;
+        m_vu1.state().tBitEnabled = (cpuContext->vu0_fbrst & (1u << 11)) != 0u;
+        launch();
+        cpuContext->vu0_vpu_stat =
+            (cpuContext->vu0_vpu_stat & ~0x0600u) |
+            (m_vu1.state().stoppedByD ? 0x0200u : 0u) |
+            (m_vu1.state().stoppedByT ? 0x0400u : 0u);
+    };
+    m_memory.setVu1MscalCallback([this, runVu1](uint32_t startPC, uint32_t top, uint32_t itop)
+                                 { runVu1([&] {
+                                       m_vu1.execute(m_memory.getVU1Code(), PS2_VU1_CODE_SIZE,
+                                                     m_memory.getVU1Data(), PS2_VU1_DATA_SIZE,
+                                                     m_gs, &m_memory, startPC, top, itop, 65536);
+                                   }); });
+    m_memory.setVu1MscntCallback([this, runVu1](uint32_t top, uint32_t itop)
+                                 { runVu1([&] {
+                                       m_vu1.resume(m_memory.getVU1Code(), PS2_VU1_CODE_SIZE,
+                                                    m_memory.getVU1Data(), PS2_VU1_DATA_SIZE,
+                                                    m_gs, &m_memory, top, itop, 65536);
+                                   }); });
     resetIop();
     m_vu0.reset();
     m_vu1.reset();
+    if (const char *value = std::getenv("PS2X_GEOMETRY_THREAD"); value && value[0] == '1')
+    {
+        m_memory.startGeometryThread([this] {
+            const R5900Context *cpuContext = m_eeScheduler ? m_eeScheduler->currentContext() : nullptr;
+            return ((cpuContext ? cpuContext : &m_cpuContext)->vu0_fbrst & ((1u << 10) | (1u << 11))) != 0u;
+        });
+        std::fprintf(stderr, "[geometry] VIF1, VU1 and the GIF run on their own thread\n");
+    }
 
     m_boundRdram = rdram;
     m_boundGSVram = gsVram;
@@ -2735,7 +2753,7 @@ void PS2Runtime::run()
             const bool newFrame = currentTick != s_lastNativeTick;
             if (newFrame)
             {
-                if (!presentHostFrame(*this, [&] { gs().latchHostPresentationFrame(); }))
+                if (!presentHostFrame(*this, [&] { latchHostPresentationFrame(); }))
                     break;
                 s_lastNativeTick = currentTick;
             }
@@ -2784,21 +2802,36 @@ void PS2Runtime::run()
             return value ? static_cast<float>(std::atof(value)) : 0.0f;
         }();
         // A host query (the game's own screen-size option) wins when it answers.
-        const float queriedAspect = m_displayAspectQuery ? m_displayAspectQuery() : 0.0f;
-        const float displayAspect = queriedAspect > 0.1f ? queriedAspect : kEnvDisplayAspect;
+        // Either gives way to a choice of the player's.
+        const ps2x::HostOptions &options = ps2x::hostOptions();
+        const float displayAspect = [&] {
+            switch (options.aspect.load(std::memory_order_relaxed))
+            {
+            case ps2x::DisplayAspect::Standard: return 4.0f / 3.0f;
+            case ps2x::DisplayAspect::Wide: return 16.0f / 9.0f;
+            case ps2x::DisplayAspect::Stretch: return screenWidth / std::max(screenHeight, 1.0f);
+            case ps2x::DisplayAspect::Auto: break;
+            }
+            const float queried = m_displayAspectQuery ? m_displayAspectQuery() : 0.0f;
+            return queried > 0.1f ? queried : kEnvDisplayAspect;
+        }();
         const bool tvAspect = displayAspect > 0.1f;
         const float fitScale = std::min(screenWidth / srcWidth, screenHeight / srcHeight);
         // Snap upscales to an integer multiple: a fractional nearest-neighbour scale
         // duplicates some pixel columns and not others, which shreds 1px font stems.
         const bool integerScale = fitScale >= 1.0f && !tvAspect;
         const float scale = integerScale ? std::floor(fitScale) : fitScale;
-        const int wantedFilter = integerScale ? TEXTURE_FILTER_POINT : TEXTURE_FILTER_BILINEAR;
+        const int wantedFilter = integerScale || options.sharpPixels.load(std::memory_order_relaxed)
+                                     ? TEXTURE_FILTER_POINT
+                                     : TEXTURE_FILTER_BILINEAR;
         if (wantedFilter != frameTexFilter)
         {
             SetTextureFilter(frameTex, wantedFilter);
             frameTexFilter = wantedFilter;
         }
-        const float tvHeight = std::min(screenHeight, screenWidth / std::max(displayAspect, 0.1f));
+        float tvHeight = std::min(screenHeight, screenWidth / std::max(displayAspect, 0.1f));
+        if (options.integerScale.load(std::memory_order_relaxed) && tvHeight >= srcHeight)
+            tvHeight = std::floor(tvHeight / srcHeight) * srcHeight;
         const float dstWidth = tvAspect ? tvHeight * displayAspect : srcWidth * scale;
         const float dstHeight = tvAspect ? tvHeight : srcHeight * scale;
         const Rectangle srcRect{0.0f, 0.0f, srcWidth, srcHeight};
@@ -2811,11 +2844,7 @@ void PS2Runtime::run()
         DrawTexturePro(frameTex, srcRect, dstRect, Vector2{0.0f, 0.0f}, 0.0f, WHITE);
         // DQ8_SHOW_FPS=1: the game's own frame rate (frames it displayed)
         // and speed (vsyncs against 60 Hz), refreshed every second.
-        static const bool kShowFps = [] {
-            const char *value = std::getenv("DQ8_SHOW_FPS");
-            return value && *value && std::strcmp(value, "0") != 0;
-        }();
-        if (kShowFps)
+        if (options.showFps.load(std::memory_order_relaxed))
         {
             static auto s_fpsSince = std::chrono::steady_clock::now();
             static uint64_t s_fpsFrames = gsDisplayFrameCount();

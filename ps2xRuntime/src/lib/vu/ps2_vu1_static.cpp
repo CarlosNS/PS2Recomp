@@ -97,6 +97,7 @@ private:
     {
         Key key{};
         bool valid = false;
+        bool vu0 = false;
         std::vector<uint8_t> held;                       // by region
         std::vector<std::pair<uint32_t, Lookup>> picked; // by start PC
     };
@@ -125,11 +126,20 @@ private:
         m_next = (m_next + 1u) % m_loaded.size();
         loaded.key = key;
         loaded.valid = true;
+        loaded.vu0 = codeSize == PS2_VU0_CODE_SIZE;
         loaded.picked.clear();
         loaded.held.resize(std::size(kRegions));
         for (size_t index = 0; index < loaded.held.size(); ++index)
             loaded.held[index] = matches(kRegions[index], code, codeSize);
         return loaded;
+    }
+
+    static bool usesMemory(const Image &image, uint64_t regions)
+    {
+        for (uint32_t index = 0; index < image.regionCount; ++index)
+            if ((regions >> index & 1u) != 0u && kRegions[image.regions[index]].usesMemory)
+                return true;
+        return false;
     }
 
     // Several functions can hold a program; take the one that shares the most
@@ -150,6 +160,8 @@ private:
                 if (index < image.entryCount && kRegions[image.regions[index]].pc == pc)
                     entry = index;
             }
+            if (regions != 0u && loaded.vu0 && usesMemory(image, regions))
+                continue;
             const int count = std::popcount(regions);
             if (entry != image.entryCount && count > most)
             {
@@ -183,8 +195,9 @@ bool available()
 Lookup find(const uint8_t *code, uint32_t codeSize, uint32_t pc, uint64_t generation)
 {
 #if PS2_VU_STATIC_PROGRAMS
-    thread_local Finder finder;
-    return finder.find(code, codeSize, pc, generation);
+    // One for each unit, or they would take each other's place as the current code.
+    thread_local Finder finders[2];
+    return finders[codeSize == PS2_VU0_CODE_SIZE ? 0u : 1u].find(code, codeSize, pc, generation);
 #else
     (void)code;
     (void)codeSize;
@@ -367,6 +380,29 @@ void Check::compare(const VU1State &state, const uint8_t *data)
                              offset / 4u % 4u, mine, timed);
                 ++shown;
             }
+        }
+    }
+    if (count % 20000u == 0u)
+        reportCounts();
+}
+
+void Check::compareRegisters(const VU1State &mine, const VU1State &timed)
+{
+    const auto same = [](const auto &a, const auto &b) { return std::memcmp(&a, &b, sizeof(a)) == 0; };
+    const uint64_t count = g_checked.fetch_add(1u, std::memory_order_relaxed) + 1u;
+    if (!same(mine.vf, timed.vf) || !same(mine.vi, timed.vi) || !same(mine.acc, timed.acc) || !same(mine.q, timed.q) ||
+        !same(mine.p, timed.p) || !same(mine.i, timed.i) || mine.r != timed.r || mine.clip != timed.clip ||
+        mine.pc != timed.pc)
+    {
+        if (g_different.fetch_add(1u, std::memory_order_relaxed) < 32u)
+        {
+            std::fprintf(stderr, "[VU0 check] a program that ends at pc 0x%03X differs\n", timed.pc);
+            for (int reg = 0; reg < 32; ++reg)
+                for (int lane = 0; lane < 4; ++lane)
+                    if (!same(mine.vf[reg][lane], timed.vf[reg][lane]))
+                        std::fprintf(stderr, "    VF%d.%c: %08X, timed code %08X\n", reg, "xyzw"[lane],
+                                     std::bit_cast<uint32_t>(mine.vf[reg][lane]),
+                                     std::bit_cast<uint32_t>(timed.vf[reg][lane]));
         }
     }
     if (count % 20000u == 0u)

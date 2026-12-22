@@ -1,6 +1,7 @@
 #include "runtime/gs/gs_frontend.h"
 #include "runtime/gs/gs_cpu_backend.h"
 #include "runtime/gs/gs_frame_stats.h"
+#include "runtime/gs/frame_skip.h"
 #include "runtime/host_options.h"
 #include "ps2_log.h"
 #include "runtime/ps2_memory.h"
@@ -55,76 +56,6 @@ namespace
             return value ? std::strtoull(value, nullptr, 10) : 0ull;
         }();
         return fromVsync != 0u && regs.vsyncTick.load(std::memory_order_relaxed) < fromVsync;
-    }
-
-    // Frame skipping (PS2X_FRAMESKIP): a game frame is the run of draws
-    // into off-screen buffers that ends with draws into the displayed buffer
-    // (DQ8 renders into buffer 0 and upscales it into the shown one). A
-    // skipped frame drops all its draws, so the screen keeps the previous
-    // frame while the game logic, uploads and sound go on. N skips N frames
-    // after each drawn one; "auto" skips one frame at a time only while
-    // the emulation runs behind real time. Games that draw straight into the
-    // displayed buffer never start an off-screen frame and are never skipped.
-    struct FrameSkipper
-    {
-        int setting = 0;    // as ps2x::HostOptions::frameSkip had it at the last frame
-        bool skipping = false;
-        bool inDisplay = false; // the current frame reached the displayed buffer
-        int skippedInRow = 0;
-        uint64_t frameStartTick = 0;
-        std::chrono::steady_clock::time_point frameStartHost{};
-        double lag = 0.0; // smoothed host time / emulated time of drawn frames
-
-        // Turned off in the middle of a skipped frame, it stays on until the
-        // next one, which starts whole.
-        bool enabled() const { return skipping || setting != 0 || wanted() != 0; }
-        static int wanted() { return ps2x::hostOptions().frameSkip.load(std::memory_order_relaxed); }
-
-        // Called for each draw; returns true when the draw is to be dropped.
-        bool draw(bool toDisplay, uint64_t tick, uint64_t vblankMicros)
-        {
-            if (toDisplay)
-            {
-                inDisplay = true;
-                return skipping;
-            }
-            if (!inDisplay)
-                return skipping;
-
-            // First off-screen draw after the displayed buffer: a new frame.
-            inDisplay = false;
-            setting = wanted();
-            const bool automatic = setting == ps2x::kFrameSkipAuto;
-            const int fixed = std::max(setting, 0);
-            const auto now = std::chrono::steady_clock::now();
-            if (!skipping && tick > frameStartTick && frameStartHost.time_since_epoch().count() != 0)
-            {
-                const double host = std::chrono::duration<double, std::micro>(now - frameStartHost).count();
-                const double guest = static_cast<double>(tick - frameStartTick) * static_cast<double>(vblankMicros);
-                const double ratio = host / guest;
-                lag = lag == 0.0 ? ratio : lag * 0.75 + ratio * 0.25;
-            }
-            frameStartTick = tick;
-            frameStartHost = now;
-
-            if (skipping)
-                ++skippedInRow;
-            else
-                skippedInRow = 0;
-            if (automatic)
-                skipping = !skipping && lag > 1.05;
-            else
-                skipping = skipping ? skippedInRow < fixed : fixed > 0;
-            if (!skipping)
-                skippedInRow = 0;
-            return skipping;
-        }
-    };
-
-    FrameSkipper &frameSkipper()
-    {
-        static FrameSkipper skipper;
-        return skipper;
     }
 
     GSPrimReg decodePrimRegister(uint64_t value)
@@ -2265,16 +2196,17 @@ void GS::updatePreferredDisplaySourceForDraw(const GSPrimitiveBatch &batch)
 
 bool GS::skipDrawForFrameSkip()
 {
-    FrameSkipper &skipper = frameSkipper();
-    if (!skipper.enabled() || !m_privRegs)
+    ps2x::FrameSkipper &skipper = ps2x::frameSkipper();
+    const int wanted = ps2x::hostOptions().frameSkip.load(std::memory_order_relaxed);
+    if (!skipper.enabled(wanted) || !m_privRegs)
         return false;
     const GSRegisters &regs = *m_privRegs;
     const uint32_t fbp = activeContext().frame.fbp;
     const uint64_t pmode = regs.pmode;
     const bool toDisplay = (((pmode & 1u) != 0u) && fbp == static_cast<uint32_t>(regs.dispfb1 & 0x1FFu)) ||
                            (((pmode & 2u) != 0u) && fbp == static_cast<uint32_t>(regs.dispfb2 & 0x1FFu));
-    return skipper.draw(toDisplay, regs.vsyncTick.load(std::memory_order_relaxed),
-                        ps2x::videoFieldRate().periodMicroseconds);
+    return skipper.draw(toDisplay, wanted, regs.vsyncTick.load(std::memory_order_relaxed),
+                        ps2x::videoFieldRate().periodMicroseconds, &std::chrono::steady_clock::now);
 }
 
 uint64_t gsDisplayFrameCount()

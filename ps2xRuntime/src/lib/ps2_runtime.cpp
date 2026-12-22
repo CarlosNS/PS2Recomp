@@ -15,9 +15,11 @@
 #include "Kernel/Stubs/MPEG.h"
 #include "ps2_host_backend.h"
 #include "ps2_iop_host.h"
+#include "vu/ps2_vu1_static.h"
 #include "ps2x/iop/iop_subsystem.h"
 #include "runtime/ps2_native_iop.h"
 #include "runtime/gs/gs_frame_stats.h"
+#include "runtime/gs/frame_skip.h"
 #include "runtime/host_options.h"
 
 #include <iostream>
@@ -25,6 +27,7 @@
 #include <algorithm>
 #include <array>
 #include <cctype>
+#include <cfenv>
 #include <cmath>
 #include <cstdlib>
 #include <cstring>
@@ -773,14 +776,18 @@ bool PS2Runtime::syncCoreSubsystems()
             (m_vu1.state().stoppedByD ? 0x0200u : 0u) |
             (m_vu1.state().stoppedByT ? 0x0400u : 0u);
     };
-    m_memory.setVu1MscalCallback([this, runVu1](uint32_t startPC, uint32_t top, uint32_t itop)
-                                 { runVu1([&] {
+    const auto vu1Dropped = [this](bool continues)
+    { return ps2x::dropVu1Program(continues, m_memory.gs().vsyncTick.load(std::memory_order_relaxed)); };
+    m_memory.setVu1MscalCallback([this, runVu1, vu1Dropped](uint32_t startPC, uint32_t top, uint32_t itop)
+                                 { if (!vu1Dropped(false))
+                                       runVu1([&] {
                                        m_vu1.execute(m_memory.getVU1Code(), PS2_VU1_CODE_SIZE,
                                                      m_memory.getVU1Data(), PS2_VU1_DATA_SIZE,
                                                      m_gs, &m_memory, startPC, top, itop, 65536);
                                    }); });
-    m_memory.setVu1MscntCallback([this, runVu1](uint32_t top, uint32_t itop)
-                                 { runVu1([&] {
+    m_memory.setVu1MscntCallback([this, runVu1, vu1Dropped](uint32_t top, uint32_t itop)
+                                 { if (!vu1Dropped(true))
+                                       runVu1([&] {
                                        m_vu1.resume(m_memory.getVU1Code(), PS2_VU1_CODE_SIZE,
                                                     m_memory.getVU1Data(), PS2_VU1_DATA_SIZE,
                                                     m_gs, &m_memory, top, itop, 65536);
@@ -1649,12 +1656,42 @@ void PS2Runtime::executeVU0Microprogram(uint8_t *rdram, R5900Context *ctx, uint3
         return;
     }
 
+    // A program compiled with its timing resolved needs the registers and
+    // nothing of the interpreter, whose reset alone costs more than a short one.
+    const ps2_vu_static::Mode staticMode = ps2_vu_static::mode();
+    VU1State compiled;
+    bool compiledEnded = false;
+    if (staticMode != ps2_vu_static::Mode::Off)
+    {
+        const ps2_vu_static::Lookup program =
+            ps2_vu_static::find(vu0Code, PS2_VU0_CODE_SIZE, startPC, m_memory.getVU0CodeGeneration());
+        if (program.run)
+        {
+            copyVu0ContextToState(ctx, compiled);
+            compiled.pc = startPC;
+            uint32_t clip = compiled.clip;
+            // Microcode rounds toward zero, which its caller sees to.
+            const int previousRounding = std::fegetround();
+            std::fesetround(FE_TOWARDZERO);
+            compiledEnded = ps2_vu_static::run(program, compiled, clip, vu0Data, &m_memory);
+            if (previousRounding != -1)
+                std::fesetround(previousRounding);
+            if (compiledEnded && staticMode == ps2_vu_static::Mode::On)
+            {
+                copyVu0StateToContext(compiled, ctx);
+                return;
+            }
+        }
+    }
+
     m_vu0.reset();
     copyVu0ContextToState(ctx, m_vu0.state());
     m_vu0.execute(vu0Code, PS2_VU0_CODE_SIZE,
                   vu0Data, PS2_VU0_DATA_SIZE,
                   m_gs, &m_memory,
                   startPC, 0u, ctx->vu0_itop, 4096);
+    if (compiledEnded)
+        ps2_vu_static::Check::compareRegisters(compiled, m_vu0.state());
     copyVu0StateToContext(m_vu0.state(), ctx);
 }
 

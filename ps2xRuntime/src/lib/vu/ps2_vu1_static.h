@@ -68,6 +68,7 @@ struct Region
     uint32_t pairCount;
     const uint16_t *pairs; // pair indices
     const uint64_t *words; // their instruction words, in the same order
+    bool usesMemory;       // reads or writes VU memory, or kicks a packet from it
 };
 
 struct Image
@@ -85,7 +86,8 @@ struct Lookup
     uint64_t regions = 0u;
 };
 
-// The program that starts at pc in this microcode, if one was compiled.
+// The program that starts at pc in this microcode, if one was compiled. In the
+// 4 KiB of VU0 only one that leaves VU memory alone: addresses wrap for VU1's.
 Lookup find(const uint8_t *code, uint32_t codeSize, uint32_t pc, uint64_t generation);
 
 // Whether any program was compiled into this build.
@@ -120,6 +122,8 @@ public:
 
     // The packets of the timed code, while a check is under way on this thread.
     static std::vector<uint8_t> *capture();
+    // Counts and reports a verified run of VU0, which has registers only.
+    static void compareRegisters(const VU1State &mine, const VU1State &timed);
 
 private:
     uint32_t m_start;

@@ -37,6 +37,11 @@ namespace ps2x::iop
     class IopSubsystem;
 }
 
+namespace ps2x::save
+{
+    struct Access; // runtime/ps2_save_state.h
+}
+
 class PS2IopHostAdapter;
 class PS2IopTransport;
 class EeScheduler;
@@ -576,6 +581,7 @@ private:
 
     friend class PS2IopTransport;
     friend class EeScheduler;
+    friend struct ps2x::save::Access;
 
 private:
     EeCheckpointClock m_eeClock;

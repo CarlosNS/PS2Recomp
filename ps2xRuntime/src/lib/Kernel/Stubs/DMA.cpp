@@ -1,5 +1,6 @@
 #include "Common.h"
 #include "DMA.h"
+#include "runtime/ps2_save_state.h"
 
 namespace ps2_stubs
 {
@@ -32,6 +33,11 @@ namespace ps2_stubs
 
         std::mutex g_dmaEnvMutex;
         SceDmaEnv g_dmaCurrentEnv;
+
+        const ps2x::save::Section g_dmaSection("dma", 1u, [](ps2x::save::Archive &ar) {
+            std::scoped_lock lock(g_dmaEnvMutex, g_dmaStubMutex);
+            ar(g_dmaCurrentEnv, g_dmaPendingPolls);
+        });
     }
 
     void DmaAddr(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)

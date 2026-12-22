@@ -3,6 +3,9 @@
 #include "CD.h"
 #include "MPEG.h"
 #include "runtime/ee_scheduler.h"
+#include "runtime/ps2_save_state.h"
+
+#include <map>
 
 namespace ps2_stubs
 {
@@ -29,6 +32,38 @@ namespace ps2_stubs
 
         uint32_t g_cdStReadTraceCount = 0u;
         CdStreamTimingState g_cdStreamTiming;
+
+        // The game keeps the sector numbers handed out for its files. Where
+        // the files are on this machine is looked up again.
+        void serializeDisc(ps2x::save::Archive &ar)
+        {
+            ar(g_nextPseudoLbn, g_lastCdError, g_cdMode, g_cdStreamingLbn, g_cdStreamingEndLbn, g_cdInitialized,
+               g_cdStreamTiming);
+            const int32_t lastError = g_lastCdError;
+            const uint32_t nextLbn = g_nextPseudoLbn;
+            struct File
+            {
+                uint32_t sizeBytes = 0u, baseLbn = 0u, sectors = 0u;
+            };
+            std::map<std::string, File> files;
+            for (const auto &[key, entry] : g_cdFilesByKey)
+                files[key] = {entry.sizeBytes, entry.baseLbn, entry.sectors};
+            ar(files);
+            if (!ar.loading())
+                return;
+            g_cdFilesByKey.clear();
+            for (const auto &[key, file] : files)
+            {
+                CdFileEntry entry;
+                if (!registerCdFile(key, entry) || entry.sizeBytes != file.sizeBytes)
+                    throw ps2x::save::Error("the disc is not the one of the state (" + key + ")");
+                g_cdFilesByKey[key].baseLbn = file.baseLbn;
+                g_cdFilesByKey[key].sectors = file.sectors;
+            }
+            g_lastCdError = lastError;
+            g_nextPseudoLbn = nextLbn;
+        }
+        const ps2x::save::Section g_discSection("disc", 1u, &serializeDisc);
 
         uint64_t currentCdStreamTick(PS2Runtime *runtime)
         {

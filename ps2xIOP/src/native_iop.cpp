@@ -469,4 +469,17 @@ namespace ps2x::iop
         std::lock_guard lock(m_impl->mutex);
         return m_impl->loaded;
     }
+
+    void NativeIop::serialize(save::Archive &ar)
+    {
+        std::lock_guard lock(m_impl->mutex);
+        uint64_t produced = m_impl->producedTotal.load(std::memory_order_relaxed);
+        ar(m_impl->loaded, m_impl->iop, m_impl->renderedSamples, m_impl->guestSamples, m_impl->guestAligned, produced);
+        if (ar.loading())
+        {
+            m_impl->producedTotal.store(produced, std::memory_order_relaxed);
+            m_impl->queryCache.clear();
+            ++m_impl->generation;
+        }
+    }
 }

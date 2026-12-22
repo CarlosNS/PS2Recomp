@@ -1,11 +1,61 @@
 #include "Common.h"
 #include "LibC.h"
 #include "ps2_log.h"
+#include "runtime/ps2_save_state.h"
 
 namespace ps2_stubs
 {
     namespace
     {
+        // The game's random numbers: the generator of glibc's rand(), here and
+        // not the host's own so that a saved state takes it along and every
+        // host gives the same numbers.
+        struct GuestRandom
+        {
+            std::array<uint32_t, 31> state{};
+            uint32_t next = 0u;
+
+            GuestRandom() { seed(1u); }
+
+            void seed(uint32_t value)
+            {
+                int32_t word = static_cast<int32_t>(value == 0u ? 1u : value);
+                state[0] = static_cast<uint32_t>(word);
+                for (size_t index = 1; index < state.size(); ++index)
+                {
+                    // 16807 * word % 2147483647 without leaving 32 bits.
+                    word = 16807 * (word % 127773) - 2836 * (word / 127773);
+                    if (word < 0)
+                        word += 2147483647;
+                    state[index] = static_cast<uint32_t>(word);
+                }
+                next = 3u;
+                for (int discarded = 0; discarded < 310; ++discarded)
+                    draw();
+            }
+
+            uint32_t draw()
+            {
+                const uint32_t value = state[next] += state[(next + 28u) % 31u];
+                next = (next + 1u) % 31u;
+                return value >> 1;
+            }
+        };
+        GuestRandom g_random; // executor thread only
+
+        const ps2x::save::Section g_libcSection(
+            "libc", 1u,
+            [](ps2x::save::Archive &ar) {
+                std::lock_guard lock(g_file_mutex);
+                ar(g_next_file_handle, g_random.state, g_random.next);
+                if (g_random.next >= g_random.state.size())
+                    throw ps2x::save::Error("the random number generator is damaged");
+            },
+            [](uint64_t) -> const char * {
+                std::lock_guard lock(g_file_mutex);
+                return g_file_map.empty() ? nullptr : "the game has a file open";
+            });
+
         // Soft-float doubles travel whole in one 64-bit GPR on the EE.
         double guestDoubleArg(const R5900Context *ctx, int reg)
         {
@@ -1106,12 +1156,12 @@ namespace ps2_stubs
 
     void rand(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
     {
-        setReturnS32(ctx, std::rand() & 0x7FFF);
+        setReturnS32(ctx, static_cast<int32_t>(g_random.draw() & 0x7FFFu));
     }
 
     void srand(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
     {
-        std::srand(getRegU32(ctx, 4));
+        g_random.seed(getRegU32(ctx, 4));
         setReturnS32(ctx, 0);
     }
 

@@ -1,5 +1,7 @@
 #pragma once
 
+#include "ps2x/archive.h"
+
 #include <cstdint>
 
 namespace ps2x::iop::lle
@@ -41,6 +43,9 @@ namespace ps2x::iop::lle
         uint32_t faultPc() const noexcept { return m_faultPc; }
         uint32_t cop0Status() const noexcept { return m_status; }
         void setCop0Status(uint32_t status) noexcept { m_status = status; }
+
+        // The registers that outlive run(); see save::Archive.
+        void serialize(save::Archive &ar) { ar(m_syscallCode, m_faultPc, m_status); }
 
     private:
         Bus &m_bus;

@@ -1,5 +1,6 @@
 #include "Common.h"
 #include "Audio.h"
+#include "runtime/ps2_save_state.h"
 
 namespace ps2_stubs
 {
@@ -48,6 +49,11 @@ namespace ps2_stubs
 
         std::mutex g_audio_stub_mutex;
         AudioStubState g_audio_stub_state;
+
+        const ps2x::save::Section g_audioSection("sound library", 1u, [](ps2x::save::Archive &ar) {
+            std::lock_guard lock(g_audio_stub_mutex);
+            ar(g_audio_stub_state);
+        });
 
         void resetAudioStubStateUnlocked()
         {

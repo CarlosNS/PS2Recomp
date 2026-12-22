@@ -3,6 +3,7 @@
 #include "runtime/ee_scheduler.h"
 #include "runtime/video_mode.h"
 #include "runtime/ps2_native_iop.h"
+#include "runtime/ps2_save_state.h"
 
 #if !defined(PS2X_HAS_FFMPEG)
 #define PS2X_HAS_FFMPEG 1
@@ -23,6 +24,7 @@ extern "C"
 #include <atomic>
 #include <chrono>
 #include <deque>
+#include <map>
 #include <memory>
 
 #include "Syscalls/Helpers/State.h"
@@ -697,6 +699,59 @@ namespace ps2_stubs
             return interval;
         }
         MpegStubState g_mpeg_stub_state;
+
+        // The last vblank the game fed a movie or asked for a picture. A
+        // movie the player skipped is just left as it was, half read.
+        uint64_t g_mpegLastUse = 0u;
+        constexpr uint64_t kMpegAbandonedAfter = 50u;
+
+        void noteMpegUse(PS2Runtime *runtime)
+        {
+            g_mpegLastUse = runtime->eeScheduler().currentVSyncTick();
+        }
+
+        // A movie under way is a decoder in the middle of its stream, which is
+        // not saved. What the game set up beforehand is.
+        const ps2x::save::Section g_mpegSection(
+            "movies", 1u,
+            [](ps2x::save::Archive &ar) {
+                std::lock_guard lock(g_mpeg_stub_mutex);
+                MpegStubState &state = g_mpeg_stub_state;
+                ar(state.initialized, state.nextCallbackHandle, state.cdStreamGeneration, state.cdStreamBytesProduced,
+                   state.cdStreamBytesDemuxed, state.cdStreamEofPending, state.currentCdStreamEofSeen,
+                   state.callbacksByMpeg);
+                struct Config
+                {
+                    uint32_t width = 0u, height = 0u, decodeMode = 0u, imageBufferAddr = 0u;
+                    uint64_t cdStreamGeneration = 0u;
+                };
+                std::map<uint32_t, Config> playbacks;
+                for (const auto &[address, playback] : state.playbackByMpeg)
+                    playbacks[address] = {playback.width, playback.height, playback.decodeMode,
+                                          playback.imageBufferAddr, playback.cdStreamGeneration};
+                ar(playbacks);
+                if (!ar.loading())
+                    return;
+                state.playbackByMpeg.clear();
+                for (const auto &[address, config] : playbacks)
+                {
+                    MpegPlaybackState &playback = state.playbackByMpeg[address];
+                    playback.width = config.width;
+                    playback.height = config.height;
+                    playback.decodeMode = config.decodeMode;
+                    playback.imageBufferAddr = config.imageBufferAddr;
+                    playback.cdStreamGeneration = config.cdStreamGeneration;
+                }
+            },
+            [](uint64_t vsync) -> const char * {
+                std::lock_guard lock(g_mpeg_stub_mutex);
+                if (vsync >= g_mpegLastUse + kMpegAbandonedAfter)
+                    return nullptr;
+                for (const auto &[address, playback] : g_mpeg_stub_state.playbackByMpeg)
+                    if (playback.sawInput)
+                        return "a movie is playing";
+                return nullptr;
+            });
 
         // TODO this resolution should follow runtime resolution
         constexpr uint32_t kStubMovieWidth = 320u;
@@ -2342,6 +2397,7 @@ namespace ps2_stubs
 
     void sceMpegAddBs(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
     {
+        noteMpegUse(runtime);
         const uint32_t mpegAddr = getRegU32(ctx, 4);
         const uint32_t dataAddr = getRegU32(ctx, 5);
         const uint32_t byteCount = getRegU32(ctx, 6);
@@ -2550,6 +2606,7 @@ namespace ps2_stubs
 
     void sceMpegDemuxPss(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
     {
+        noteMpegUse(runtime);
         const uint32_t mpegAddr = getRegU32(ctx, 4);
         const uint32_t dataAddr = getRegU32(ctx, 5);
         const uint32_t byteCount = getRegU32(ctx, 6);
@@ -2635,6 +2692,7 @@ namespace ps2_stubs
 
     void sceMpegDemuxPssRing(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
     {
+        noteMpegUse(runtime);
         MpegScopedTimer timer(g_mpegDemuxNanos, g_mpegDemuxCount);
         g_mpegDemuxThreadId.store(
             static_cast<uint32_t>(runtime->eeScheduler().currentThreadId()),
@@ -2803,6 +2861,7 @@ namespace ps2_stubs
 
     void sceMpegGetPicture(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
     {
+        noteMpegUse(runtime);
         MpegScopedTimer timer(g_mpegGetPictureNanos, g_mpegGetPictureCount);
         g_mpegGetPictureThreadId.store(
             static_cast<uint32_t>(runtime->eeScheduler().currentThreadId()),
@@ -2997,6 +3056,7 @@ namespace ps2_stubs
     void sceMpegIsEnd(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
     {
         (void)rdram;
+        noteMpegUse(runtime);
         const uint32_t mpegAddr = getRegU32(ctx, 4);
 
         std::lock_guard<std::mutex> lock(g_mpeg_stub_mutex);

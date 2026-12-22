@@ -1,5 +1,6 @@
 #include "Common.h"
 #include "Pad.h"
+#include "runtime/ps2_save_state.h"
 
 namespace ps2_stubs
 {
@@ -288,6 +289,11 @@ namespace ps2_stubs
 
         std::mutex g_pad2Mutex;
         Pad2Socket g_pad2Sockets[kPad2SocketCount]{};
+
+        const ps2x::save::Section g_padSection("pad", 1u, [](ps2x::save::Archive &ar) {
+            std::scoped_lock lock(g_padStateMutex, g_pad2Mutex);
+            ar(g_padPorts, g_pad2Sockets);
+        });
 
         bool lookupPad2Socket(int32_t socket, Pad2Socket &out)
         {

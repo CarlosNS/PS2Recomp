@@ -1,5 +1,7 @@
 #pragma once
 
+#include "ps2x/archive.h"
+
 #include <array>
 #include <cstdint>
 #include <vector>
@@ -42,6 +44,12 @@ namespace ps2x::iop::lle
         void dmaStarted(int core);
 
         uint16_t *ram() { return m_ram.data(); }
+
+        void serialize(save::Archive &ar)
+        {
+            ar.bytes(m_ram.data(), m_ram.size() * sizeof(m_ram[0]));
+            ar(m_regs, m_cores, m_irqInfo, m_outputPos);
+        }
 
         // Diagnostics (PS2X_SPU_TRACE): per core, sums over the samples since
         // the last reset of the voice mix and of the AutoDMA input, squared,

@@ -2,6 +2,8 @@
 
 #include "ps2x/iop/iop_host.h"
 
+#include "ps2x/archive.h"
+
 #include <cstdint>
 #include <memory>
 #include <string>
@@ -63,6 +65,9 @@ namespace ps2x::iop
         // (held by EE-side RPC calls, writes and reads).
         static uint64_t lastRenderLockWaitNs() noexcept;
         bool active() const;
+
+        // The whole IOP with the sound it is making, for save states.
+        void serialize(save::Archive &ar);
 
     private:
         class Impl;

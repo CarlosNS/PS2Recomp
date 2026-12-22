@@ -1,5 +1,6 @@
 // Based on Blackline Interactive implementation
 #include "runtime/ps2_memory.h"
+#include <algorithm>
 #include <cstring>
 
 enum VIFCmd : uint8_t
@@ -340,6 +341,48 @@ void PS2Memory::processVIF0Data(const uint8_t *data, uint32_t sizeBytes)
     }
 }
 
+// Steps over the same bytes as processVIF1Data.
+bool PS2GeometryThread::InterruptScan::find(const uint8_t *data, uint32_t sizeBytes)
+{
+    bool found = false;
+    uint64_t pos = 0u;
+    while (pos + 4u <= sizeBytes)
+    {
+        uint32_t cmd;
+        std::memcpy(&cmd, data + pos, sizeof(cmd));
+        pos += 4u;
+        found = found || (cmd & 0x80000000u) != 0u;
+        const uint32_t opcode = (cmd >> 24) & 0x7Fu;
+        const uint32_t imm = cmd & 0xFFFFu;
+        const uint32_t num = (cmd >> 16) & 0xFFu;
+        const uint32_t count = num == 0u ? 256u : num;
+        if ((opcode & 0x60u) == 0x60u)
+        {
+            const uint32_t vn = (opcode >> 2) & 3u;
+            const uint32_t vl = opcode & 3u;
+            // V4-5 packs its four components in 16 bits.
+            const uint32_t bytesPerVector = vl == 3u ? (vn == 3u ? 2u : (vn + 1u) * 2u) : ((vn + 1u) * (32u >> vl)) / 8u;
+            const uint32_t cl = std::max(1u, m_cycle & 0xFFu);
+            const uint32_t wl = std::max(1u, (m_cycle >> 8) & 0xFFu);
+            const uint32_t vectors = cl < wl ? count / wl * cl + std::min(count % wl, cl) : count;
+            pos += (vectors * bytesPerVector + 3u) & ~3u;
+            continue;
+        }
+        switch (opcode)
+        {
+        case VIF_STCYCL: m_cycle = imm; break;
+        case VIF_STMASK: pos += 4u; break;
+        case VIF_STROW:
+        case VIF_STCOL: pos += 16u; break;
+        case VIF_MPG: pos += count * 8u; break;
+        case VIF_DIRECT:
+        case VIF_DIRECTHL: pos += (imm == 0u ? 65536u : imm) * 16u; break;
+        default: break;
+        }
+    }
+    return found;
+}
+
 void PS2Memory::processVIF1Data(uint32_t srcPhys, uint32_t sizeBytes)
 {
     if (sizeBytes == 0u || srcPhys >= PS2_RAM_SIZE)
@@ -376,7 +419,9 @@ void PS2Memory::processVIF1Data(const uint8_t *data, uint32_t sizeBytes)
         if (irq)
         {
             vif1_regs.stat |= (1u << 11); // INT
-            m_pendingVifInterrupts.fetch_or(0x2u, std::memory_order_relaxed);
+            // On the geometry thread the EE found it already (InterruptScan).
+            if (!PS2GeometryThread::isCurrent())
+                m_pendingVifInterrupts.fetch_or(0x2u, std::memory_order_relaxed);
         }
 
         if (opcode == VIF_NOP)

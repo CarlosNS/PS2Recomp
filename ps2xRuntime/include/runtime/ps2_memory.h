@@ -9,9 +9,11 @@
 #include <unordered_map>
 #include <atomic>
 #include <iostream>
+#include <memory>
 #include <mutex>
 
 #include "gs/ps2_gif_arbiter.h"
+#include "ps2_geometry_thread.h"
 #if defined(_MSC_VER)
 #include <intrin.h>
 #elif defined(USE_SSE2NEON)
@@ -352,6 +354,21 @@ public:
     uint8_t *getVU0Data() { return m_vu0Data; }
     const uint8_t *getVU0Data() const { return m_vu0Data; }
 
+    // Hands VIF1 and GIF transfers to a thread of their own from now on (see
+    // PS2GeometryThread). `vu1StopBits` tells, on the calling thread, whether
+    // VU1 programs may stop on their D or T bits: those transfers stay on the
+    // EE thread, which reads the outcome.
+    void startGeometryThread(std::function<bool()> vu1StopBits);
+    void stopGeometryThread();
+    PS2GeometryThread *geometryThread() const { return m_geometry.get(); }
+    // Waits for the transfers sent so far, before the caller looks at what
+    // they produce or changes what they depend on.
+    void syncGeometry() const
+    {
+        if (m_geometry && !PS2GeometryThread::isCurrent())
+            m_geometry->drain();
+    }
+
     bool isPath3Masked() const { return m_path3Masked; }
     void flushMaskedPath3Packets(bool drainImmediately = true);
 
@@ -448,6 +465,11 @@ public:
     std::vector<PendingTransfer> m_pendingGifTransfers;
     std::vector<PendingTransfer> m_pendingVif0Transfers;
     std::vector<PendingTransfer> m_pendingVif1Transfers;
+    std::unique_ptr<PS2GeometryThread> m_geometry;
+    std::function<bool()> m_vu1StopBits;
+    void queueGeometry();
+    void runGeometry(std::vector<PS2GeometryThread::Transfer> &transfers);
+    bool gatherTransfer(PendingTransfer &pending, std::vector<uint8_t> &data);
     std::mutex m_completedDmacMutex;
     std::vector<uint32_t> m_completedDmacCauses;
 

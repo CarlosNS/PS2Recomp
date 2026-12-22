@@ -4,6 +4,7 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <mutex>
 #include <vector>
@@ -136,6 +137,14 @@ public:
     void setDebugHistoryPaused(bool paused);
     bool getPreferredDisplaySource(GSFrameReg &outSource, uint32_t &outDestFbp) const;
     void latchHostPresentationFrame();
+    // The same with a GS fed from another thread: `inOrder` runs what it is
+    // given after everything the game has sent so far, and returns then. The
+    // display registers are the ones in force at the call.
+    using InOrder = std::function<void(const std::function<void()> &)>;
+    void latchHostPresentationFrame(const InOrder &inOrder);
+
+    // The game has written SIGNAL, FINISH or LABEL at some point.
+    static bool eventsUsed();
     // Changes whenever the latched host frame's pixels or size change.
     uint64_t latchedHostPresentationGeneration() const;
     bool copyLatchedHostPresentationFrame(std::vector<uint8_t> &outPixels,
@@ -200,7 +209,7 @@ private:
     bool tryProcessNativeImageUploadPacket(const uint8_t *data, uint32_t sizeBytes);
     GSPrimitiveBatch buildDrawBatch(int vertexCount) const;
     void updatePreferredDisplaySourceForDraw(const GSPrimitiveBatch &batch);
-    GSPresentationRequest buildPresentationRequestUnlocked() const;
+    void fillDisplaySourceUnlocked(GSPresentationRequest &request) const;
 
 
     GSContext &activeContext();

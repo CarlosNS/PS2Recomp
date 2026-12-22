@@ -48,6 +48,29 @@ namespace
         return static_cast<int32_t>(::getRegU32(&ctx, reg));
     }
 
+    // What the recompiler emits for a two-byte struct copy loop, with or
+    // without the call at its head; false when it left for the scheduler.
+    bool runCopyLoop(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime, bool skip)
+    {
+        for (;;)
+        {
+            if (skip)
+                Ps2SkipCopyLoop<6, 5, 4, 2, 1>(rdram, ctx, runtime);
+            SET_GPR_S32(ctx, 3, (int8_t)READ8(ADD32(GPR_U32(ctx, 6), 0)));
+            SET_GPR_S32(ctx, 4, (int32_t)ADD32(GPR_U32(ctx, 4), 4294967295));
+            SET_GPR_S32(ctx, 2, (int8_t)READ8(ADD32(GPR_U32(ctx, 6), 1)));
+            WRITE8(ADD32(GPR_U32(ctx, 5), 0), (uint8_t)GPR_U32(ctx, 3));
+            WRITE8(ADD32(GPR_U32(ctx, 5), 1), (uint8_t)GPR_U32(ctx, 2));
+            SET_GPR_S32(ctx, 6, (int32_t)ADD32(GPR_U32(ctx, 6), 2));
+            const bool again = GPR_S64(ctx, 4) > 0;
+            SET_GPR_S32(ctx, 5, (int32_t)ADD32(GPR_U32(ctx, 5), 2));
+            if (!again)
+                return true;
+            if (runtime->eeCheckpointDue())
+                return false;
+        }
+    }
+
     uint32_t makeVifCmd(uint8_t opcode, uint8_t num, uint16_t imm)
     {
         return (static_cast<uint32_t>(opcode) << 24) |
@@ -1508,6 +1531,55 @@ void register_ps2_runtime_expansion_tests()
             uint32_t directCmd = 0u;
             std::memcpy(&directCmd, rdram.data() + kBaseAddr + 12u, sizeof(directCmd));
             t.Equals(directCmd, 0x50000001u, "sceVif1PkCloseDirectCode should store a 1-QW DIRECT length");
+        });
+
+        tc.Run("copy loops skipped to their last iteration end like the whole loop", [](TestCase &t) {
+            struct Case
+            {
+                uint32_t source, dest;
+                int32_t count;
+                const char *name;
+            };
+            const Case cases[] = {
+                {0x1001u, 0x4003u, 297, "plain"},
+                {0x1000u, 0x20004000u, 297, "uncached destination"},
+                {0x80001000u, 0x4000u, 40, "kseg0 source"},
+                {0x1000u, 0x1002u, 297, "overlapping forwards"},
+                {0x1100u, 0x1000u, 297, "overlapping backwards"},
+                {0x1000u, 0x4000u, 1, "one iteration"},
+                {0x1000u, 0x4000u, 0, "counter already zero"},
+                {0x1000u, 0x4000u, -5, "counter below zero"},
+                {0x1000u, 0x4000u, 3, "three iterations"},
+                {0x1000u, 0x8000u, 9000, "longer than a time slice"},
+                {0x1000u, 0x01FFFFF0u, 8, "up to the end of memory"},
+            };
+            for (const Case &c : cases)
+            {
+                std::vector<uint8_t> memory[2];
+                R5900Context contexts[2]{};
+                uint64_t cycles[2]{};
+                int exits[2]{};
+                for (int skip = 0; skip < 2; ++skip)
+                {
+                    PS2Runtime runtime;
+                    std::vector<uint8_t> &rdram = memory[skip];
+                    rdram.resize(PS2_RAM_SIZE);
+                    for (uint32_t i = 0; i < 0x10000u; ++i)
+                        rdram[i] = static_cast<uint8_t>(i * 31u + (i >> 8));
+                    R5900Context &ctx = contexts[skip];
+                    ctx.r[6] = _mm_set_epi64x(0x1234, static_cast<int32_t>(c.source));
+                    ctx.r[5] = _mm_set_epi64x(0x5678, static_cast<int32_t>(c.dest));
+                    ctx.r[4] = _mm_set_epi64x(0x9ABC, c.count);
+                    while (!runCopyLoop(rdram.data(), &ctx, &runtime, skip != 0) && exits[skip] < 10000)
+                        ++exits[skip];
+                    cycles[skip] = runtime.eeScheduler().eeCycle();
+                }
+                const std::string name = c.name;
+                t.IsTrue(memory[0] == memory[1], (name + ": memory").c_str());
+                t.IsTrue(std::memcmp(contexts[0].r, contexts[1].r, sizeof(contexts[0].r)) == 0, (name + ": registers").c_str());
+                t.Equals(cycles[1], cycles[0], (name + ": EE cycles").c_str());
+                t.Equals(exits[1], exits[0], (name + ": exits to the scheduler").c_str());
+            }
         });
     });
 }

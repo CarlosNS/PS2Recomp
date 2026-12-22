@@ -483,6 +483,7 @@ public:
     const EeScheduler &eeScheduler() const;
     void postEeEvent(EeEvent event);
     inline bool eeCheckpointDue(uint32_t cycles = 32u) noexcept;
+    inline uint32_t chargeQuietCheckpoints(uint32_t count) noexcept;
     bool eeCheckpointDueTimerFold(uint64_t elapsed) noexcept;
     bool eeCheckpointDueSliceEnd() noexcept;
     [[noreturn]] void eeWaitVSyncTicks(uint32_t ticks, uint32_t resumePc);
@@ -674,6 +675,42 @@ inline bool PS2Runtime::eeCheckpointDue(uint32_t cycles) noexcept
         return false;
     }
     return eeCheckpointDueSliceEnd();
+}
+
+// Up to count calls of eeCheckpointDue() charged at once, as long as every one
+// of them would have returned false: nothing pending and no event, timer or end
+// of slice within the cycles they add. Returns how many were charged.
+inline uint32_t PS2Runtime::chargeQuietCheckpoints(uint32_t count) noexcept
+{
+    EeCheckpointClock &clock = m_eeClock;
+    if (clock.pendingTimerInterrupts != 0u ||
+        clock.checkpointPending.load(std::memory_order_acquire) ||
+        clock.stopRequested.load(std::memory_order_acquire))
+    {
+        return 0u;
+    }
+    uint64_t limit = clock.sliceEndCycle;
+    const uint64_t nextEventCycle = clock.nextDeadlineCycle.load(std::memory_order_acquire);
+    if (nextEventCycle != 0u && nextEventCycle < limit)
+    {
+        limit = nextEventCycle;
+    }
+    const uint64_t each = 32u * clock.cycleScale;
+    if (clock.cycle >= limit || each == 0u)
+    {
+        return 0u;
+    }
+    const uint64_t room = (limit - clock.cycle - 1u) / each;
+    if (room < count)
+    {
+        count = static_cast<uint32_t>(room);
+    }
+    if (count == 0u || !m_memory.tryChargeEeTimers(count * each))
+    {
+        return 0u;
+    }
+    clock.cycle += count * each;
+    return count;
 }
 
 // Same steps as dispatchGuestBranchSlow takes for a direct call whose target

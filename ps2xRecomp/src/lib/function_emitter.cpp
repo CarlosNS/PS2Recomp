@@ -1,5 +1,6 @@
 #include "ps2recomp/Emitters/function_emitter.h"
 #include "ps2recomp/code_generator.h"
+#include "ps2recomp/copy_loop_analyzer.h"
 #include "ps2recomp/gif_dma_kick_analyzer.h"
 #include "ps2recomp/instructions.h"
 #include "ps2recomp/r5900_decoder.h"
@@ -7,6 +8,7 @@
 #include "ps2recomp/types.h"
 
 #include <algorithm>
+#include <optional>
 #include <sstream>
 #include <stdexcept>
 #include <unordered_set>
@@ -122,6 +124,10 @@ namespace ps2recomp
             {
                 constantRegisters.clear();
                 ss << "label_" << std::hex << inst.address << std::dec << ":\n";
+                if (const std::optional<CopyLoop> loop = matchCopyLoop(instructions, i))
+                {
+                    ss << "    " << copyLoopCall(*loop) << "\n";
+                }
             }
 
             if (cg.m_emitInstructionComments)

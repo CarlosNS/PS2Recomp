@@ -2,6 +2,7 @@
 #include "ps2_runtime.h"
 #include "runtime/ee_scheduler.h"
 #include "runtime/ps2_save_state.h"
+#include "Kernel/Stubs/CD.h"
 #include "../../ps2xIOP/src/lle/spu2.h"
 
 #include <cstring>
@@ -151,6 +152,7 @@ namespace
 
         Console()
         {
+            ps2_stubs::resetCdStubState(); // other tests leave files of theirs
             PS2Memory &memory = runtime->memory();
             ready = memory.initialize();
             runtime->gs().init(memory.getGSVRAM(), PS2_GS_VRAM_SIZE, &memory.gs());

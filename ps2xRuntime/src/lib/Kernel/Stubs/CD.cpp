@@ -205,6 +205,18 @@ namespace ps2_stubs
         }
     }
 
+    void resetCdStubState()
+    {
+        g_cdFilesByKey.clear();
+        g_nextPseudoLbn = kCdPseudoLbnStart;
+        g_lastCdError = 0;
+        g_cdMode = 0u;
+        g_cdStreamingLbn = 0u;
+        g_cdStreamingEndLbn = 0xFFFFFFFFu;
+        g_cdInitialized = false;
+        g_cdStreamTiming = {};
+    }
+
     CdDebugSnapshot getCdDebugSnapshot()
     {
         CdDebugSnapshot snapshot{};

@@ -14,6 +14,15 @@ void ps2PadPollHost();
 // button encoding, with `pressed` carrying edges seen since the last call.
 void ps2PadPublishHostState(uint32_t held, uint32_t pressed, uint32_t sticks);
 
+// What the player holds down and the sticks (packed rx,ry,lx,ly), as the pad
+// report encodes them, script included. For a menu over the game.
+uint32_t ps2PadHostHeld();
+uint32_t ps2PadHostSticks();
+
+// While captured the game sees an untouched pad. Buttons still down when that
+// ends stay hidden from it until they are let go.
+void ps2PadSetCaptured(bool captured);
+
 // Clock for DQ8_PAD_SCRIPT, in guest vsync ticks rather than host frames: the
 // game runs well under 60 fps, so a script timed in host frames would fire at
 // the wrong point in the game and replay differently on every run.

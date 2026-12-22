@@ -1,6 +1,7 @@
 #include "runtime/gs/gs_frontend.h"
 #include "runtime/gs/gs_cpu_backend.h"
 #include "runtime/gs/gs_frame_stats.h"
+#include "runtime/host_options.h"
 #include "ps2_log.h"
 #include "runtime/ps2_memory.h"
 #include "runtime/ps2_pad_host.h"
@@ -66,8 +67,7 @@ namespace
     // displayed buffer never start an off-screen frame and are never skipped.
     struct FrameSkipper
     {
-        int fixed = 0;      // frames to skip after each drawn one
-        bool automatic = false;
+        int setting = 0;    // as ps2x::HostOptions::frameSkip had it at the last frame
         bool skipping = false;
         bool inDisplay = false; // the current frame reached the displayed buffer
         int skippedInRow = 0;
@@ -75,18 +75,10 @@ namespace
         std::chrono::steady_clock::time_point frameStartHost{};
         double lag = 0.0; // smoothed host time / emulated time of drawn frames
 
-        FrameSkipper()
-        {
-            const char *value = std::getenv("PS2X_FRAMESKIP");
-            if (!value)
-                return;
-            if (std::strcmp(value, "auto") == 0)
-                automatic = true;
-            else
-                fixed = std::max(0, std::min(4, std::atoi(value)));
-        }
-
-        bool enabled() const { return automatic || fixed > 0; }
+        // Turned off in the middle of a skipped frame, it stays on until the
+        // next one, which starts whole.
+        bool enabled() const { return skipping || setting != 0 || wanted() != 0; }
+        static int wanted() { return ps2x::hostOptions().frameSkip.load(std::memory_order_relaxed); }
 
         // Called for each draw; returns true when the draw is to be dropped.
         bool draw(bool toDisplay, uint64_t tick, uint64_t vblankMicros)
@@ -101,6 +93,9 @@ namespace
 
             // First off-screen draw after the displayed buffer: a new frame.
             inDisplay = false;
+            setting = wanted();
+            const bool automatic = setting == ps2x::kFrameSkipAuto;
+            const int fixed = std::max(setting, 0);
             const auto now = std::chrono::steady_clock::now();
             if (!skipping && tick > frameStartTick && frameStartHost.time_since_epoch().count() != 0)
             {

@@ -18,6 +18,7 @@
 #include "ps2x/iop/iop_subsystem.h"
 #include "runtime/ps2_native_iop.h"
 #include "runtime/gs/gs_frame_stats.h"
+#include "runtime/host_options.h"
 
 #include <iostream>
 #include <fstream>
@@ -2801,21 +2802,36 @@ void PS2Runtime::run()
             return value ? static_cast<float>(std::atof(value)) : 0.0f;
         }();
         // A host query (the game's own screen-size option) wins when it answers.
-        const float queriedAspect = m_displayAspectQuery ? m_displayAspectQuery() : 0.0f;
-        const float displayAspect = queriedAspect > 0.1f ? queriedAspect : kEnvDisplayAspect;
+        // Either gives way to a choice of the player's.
+        const ps2x::HostOptions &options = ps2x::hostOptions();
+        const float displayAspect = [&] {
+            switch (options.aspect.load(std::memory_order_relaxed))
+            {
+            case ps2x::DisplayAspect::Standard: return 4.0f / 3.0f;
+            case ps2x::DisplayAspect::Wide: return 16.0f / 9.0f;
+            case ps2x::DisplayAspect::Stretch: return screenWidth / std::max(screenHeight, 1.0f);
+            case ps2x::DisplayAspect::Auto: break;
+            }
+            const float queried = m_displayAspectQuery ? m_displayAspectQuery() : 0.0f;
+            return queried > 0.1f ? queried : kEnvDisplayAspect;
+        }();
         const bool tvAspect = displayAspect > 0.1f;
         const float fitScale = std::min(screenWidth / srcWidth, screenHeight / srcHeight);
         // Snap upscales to an integer multiple: a fractional nearest-neighbour scale
         // duplicates some pixel columns and not others, which shreds 1px font stems.
         const bool integerScale = fitScale >= 1.0f && !tvAspect;
         const float scale = integerScale ? std::floor(fitScale) : fitScale;
-        const int wantedFilter = integerScale ? TEXTURE_FILTER_POINT : TEXTURE_FILTER_BILINEAR;
+        const int wantedFilter = integerScale || options.sharpPixels.load(std::memory_order_relaxed)
+                                     ? TEXTURE_FILTER_POINT
+                                     : TEXTURE_FILTER_BILINEAR;
         if (wantedFilter != frameTexFilter)
         {
             SetTextureFilter(frameTex, wantedFilter);
             frameTexFilter = wantedFilter;
         }
-        const float tvHeight = std::min(screenHeight, screenWidth / std::max(displayAspect, 0.1f));
+        float tvHeight = std::min(screenHeight, screenWidth / std::max(displayAspect, 0.1f));
+        if (options.integerScale.load(std::memory_order_relaxed) && tvHeight >= srcHeight)
+            tvHeight = std::floor(tvHeight / srcHeight) * srcHeight;
         const float dstWidth = tvAspect ? tvHeight * displayAspect : srcWidth * scale;
         const float dstHeight = tvAspect ? tvHeight : srcHeight * scale;
         const Rectangle srcRect{0.0f, 0.0f, srcWidth, srcHeight};
@@ -2828,11 +2844,7 @@ void PS2Runtime::run()
         DrawTexturePro(frameTex, srcRect, dstRect, Vector2{0.0f, 0.0f}, 0.0f, WHITE);
         // DQ8_SHOW_FPS=1: the game's own frame rate (frames it displayed)
         // and speed (vsyncs against 60 Hz), refreshed every second.
-        static const bool kShowFps = [] {
-            const char *value = std::getenv("DQ8_SHOW_FPS");
-            return value && *value && std::strcmp(value, "0") != 0;
-        }();
-        if (kShowFps)
+        if (options.showFps.load(std::memory_order_relaxed))
         {
             static auto s_fpsSince = std::chrono::steady_clock::now();
             static uint64_t s_fpsFrames = gsDisplayFrameCount();

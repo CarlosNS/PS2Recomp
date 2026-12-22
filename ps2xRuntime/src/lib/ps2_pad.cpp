@@ -49,6 +49,13 @@ namespace
     std::atomic<uint32_t> g_sticks{kPadStickNeutral}; // packed rx,ry,lx,ly
     std::atomic<uint64_t> g_latchStampMs{0u};
 
+    // Before a menu takes them away from the game. Render thread only, but for
+    // the flag.
+    uint32_t g_hostHeld = 0u;
+    uint32_t g_hostSticks = kPadStickNeutral;
+    uint32_t g_hidden = 0u; // buttons the game must not see until released
+    std::atomic<bool> g_captured{false};
+
     struct KeyBinding
     {
         int key;
@@ -353,6 +360,20 @@ namespace
     void publishHostState(uint32_t held, uint32_t pressed, uint32_t sticks)
     {
         applyPadScript(held, pressed);
+        g_hostHeld = held | pressed;
+        g_hostSticks = sticks;
+        if (g_captured.load())
+        {
+            g_hidden = g_hostHeld;
+            g_latched.store(0u);
+            sticks = kPadStickNeutral;
+        }
+        else
+        {
+            g_hidden &= g_hostHeld;
+        }
+        held &= ~g_hidden;
+        pressed &= ~g_hidden;
         g_held.store(held);
         g_sticks.store(sticks);
 
@@ -380,6 +401,21 @@ namespace
 void ps2PadPublishHostState(uint32_t held, uint32_t pressed, uint32_t sticks)
 {
     publishHostState(held, pressed, sticks);
+}
+
+uint32_t ps2PadHostHeld()
+{
+    return g_hostHeld;
+}
+
+uint32_t ps2PadHostSticks()
+{
+    return g_hostSticks;
+}
+
+void ps2PadSetCaptured(bool captured)
+{
+    g_captured.store(captured);
 }
 
 void ps2PadSetGuestFrame(uint64_t frame)

@@ -52,6 +52,20 @@ namespace ps2x::save
     // with the reason, when the file is damaged, from another game or from an
     // incompatible version.
     bool loadAtStart(PS2Runtime &runtime, const std::string &path, std::string &error);
+    // Whether loadAtStart() would accept the file, asked while a game runs:
+    // before leaving it for the saved one. Any thread.
+    bool canLoad(PS2Runtime &runtime, const std::string &path, std::string &error);
+    // The vblank of the state loadAtStart() accepted, 0 for a normal start.
+    uint64_t loadedVSync();
+
+    // What the start of a file says about it, without reading the rest.
+    struct Summary
+    {
+        uint64_t vsync = 0u;
+        uint64_t unixTime = 0u;
+    };
+    // False when the file is missing, damaged or of an incompatible version.
+    bool readSummary(const std::string &path, Summary &summary);
 
     // One piece of state outside the console's own classes: whoever keeps it
     // in file-local variables declares a Section next to them.
@@ -90,6 +104,8 @@ namespace ps2x::save
     };
     std::vector<uint8_t> pack(const Contents &contents);
     Contents unpack(const std::vector<uint8_t> &file); // throws Error
+    // From the first 4 KB of a file, which hold its header.
+    Summary summarize(const std::vector<uint8_t> &start); // throws Error
     // CRC-32.
     uint32_t checksum(const uint8_t *data, size_t size);
     // LZ4 block format.

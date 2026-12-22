@@ -377,6 +377,10 @@ void register_ps2_save_state_tests()
             }
             t.IsTrue(std::filesystem::exists(file.path), "the state is written");
             t.IsTrue(std::filesystem::file_size(file.path) < 8u << 20, "and small for a mostly empty memory");
+            save::Summary summary;
+            t.IsTrue(save::readSummary(file.path.string(), summary) && summary.vsync == 5u && summary.unixTime != 0u,
+                     "its start says when it was saved");
+            t.IsTrue(!save::readSummary("/nonexistent/never.sav", summary), "a missing file has no summary");
             size_t ticks = 0u, wakes = 0u;
             for (size_t i = 0; i < log.size(); i += 4u)
             {
@@ -388,7 +392,9 @@ void register_ps2_save_state_tests()
 
             Console console;
             std::string error;
+            t.IsTrue(save::canLoad(*console.runtime, file.path.string(), error), "the state can be loaded: " + error);
             t.IsTrue(save::loadAtStart(*console.runtime, file.path.string(), error), "the state is accepted: " + error);
+            t.IsTrue(save::loadedVSync() == 5u, "and its time is known");
             save::requestAtVSync(8u, second.path.string());
             console.run();
             save::finish();

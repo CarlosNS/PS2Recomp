@@ -17,6 +17,8 @@
 #include <thread>
 #if defined(__aarch64__)
 #include <arm_neon.h>
+#elif defined(__SSE2__)
+#include <emmintrin.h>
 #endif
 #if defined(__linux__)
 #include <pthread.h>
@@ -920,6 +922,8 @@ namespace
         Surface surface;
         bool fast = false;
         uint32_t clut[256];
+        uint64_t clutId = 0u; // the same only for the same clut; 0: unknown
+        uint64_t id = 0u;     // of this setup
 
         // The texel at already wrapped coordinates.
         inline uint32_t fetch(int u, int v) const
@@ -1043,7 +1047,7 @@ namespace
         // classifyAlphaTest's answer for a failing pixel. atst 1 (ALWAYS)
         // never fails, so any value that fails gives the same mask.
         pipe.failMask = classifyAlphaTest(ctx.test | 0x1u, 0u, static_cast<uint8_t>(pipe.fpsm));
-        if (passesAlphaTest(ctx.test | 0x1u, 0u))
+        if (pipe.atst != 1u && passesAlphaTest(ctx.test | 0x1u, 0u))
         {
             // Value 0 passes this comparison; find one that fails.
             for (int v = 1; v < 256; ++v)
@@ -1062,6 +1066,9 @@ namespace
         pipe.bsel = static_cast<uint8_t>((ctx.alpha >> 2) & 3u);
         pipe.csel = static_cast<uint8_t>((ctx.alpha >> 4) & 3u);
         pipe.dsel = static_cast<uint8_t>((ctx.alpha >> 6) & 3u);
+        // (A - A) * C + Cs is no blending at all.
+        if (pipe.asel == pipe.bsel && pipe.dsel == 0u)
+            pipe.abe = false;
         pipe.fix = static_cast<uint8_t>((ctx.alpha >> 32) & 0xFFu);
         pipe.fba = (ctx.fba & 0x1ull) != 0ull && ctx.frame.psm != GS_PSM_CT24;
         pipe.fbmsk = ctx.frame.fbmsk;
@@ -1079,6 +1086,11 @@ namespace
                       pipe.ztst == 1u && pipe.fbmsk == 0u && !pipe.fba && pipe.fastFrame &&
                       (pipe.fpsm == GS_PSM_CT32 || pipe.fpsm == GS_PSM_CT24) && (!pipe.abe || standardBlend) &&
                       (pipe.zmask || pipe.fastZ || z24);
+    }
+
+    inline bool isFourBitIndexed(uint8_t psm)
+    {
+        return psm == GS_PSM_T4 || psm == GS_PSM_T4HL || psm == GS_PSM_T4HH;
     }
 
     // The CLUT for a primitive, as lookupClutEntry would read it entry by
@@ -1100,7 +1112,9 @@ namespace
             uint32_t pix[256];
             uint32_t raw[256];
             uint32_t clut[256];
+            uint64_t id = 0u;
         };
+        static std::atomic<uint64_t> ids{0u};
         thread_local Entry cache[8];
         thread_local unsigned next = 0u;
         const uint32_t clutWidth = (state.texclut.cbw != 0u) ? static_cast<uint32_t>(state.texclut.cbw) : 1u;
@@ -1156,15 +1170,30 @@ namespace
                                      : applyTexa(state.texa, tex.cpsm, Rgba5551ToRgba8888(static_cast<u16>(raw)));
             }
             entry->texa = texa;
+            entry->id = ids.fetch_add(1u, std::memory_order_relaxed) + 1u;
         }
         std::memcpy(sampler.clut, entry->clut, entries * sizeof(uint32_t));
+        sampler.clutId = entry->id;
         return true;
     }
 
-    void setupTexSampler(TexSampler &sampler, const GSDrawState &state, uint8_t *vram, const VramReadFn *readFns)
+    // The palette of an indexed texture as it is in local memory now.
+    void loadClut(TexSampler &sampler, const GSDrawState &state, uint8_t *vram)
+    {
+        const uint32_t entries = isFourBitIndexed(state.context.tex0.psm) ? 16u : 256u;
+        sampler.clutId = 0u;
+        if (!loadClutCached(sampler, state, vram, entries))
+            for (uint32_t i = 0; i < entries; ++i)
+                sampler.clut[i] = lookupClutEntry(state, vram, static_cast<uint8_t>(i));
+    }
+
+    // Without `clut` the palette is left for loadClut.
+    void setupTexSampler(TexSampler &sampler, const GSDrawState &state, uint8_t *vram, const VramReadFn *readFns, bool clut = true)
     {
         const auto &ctx = state.context;
         const auto &tex = ctx.tex0;
+        static std::atomic<uint64_t> ids{0u};
+        sampler.id = ids.fetch_add(1u, std::memory_order_relaxed) + 1u;
         sampler.vram = vram;
         sampler.texW = state.textureWidth;
         sampler.texH = state.textureHeight;
@@ -1202,15 +1231,10 @@ namespace
         case GS_PSM_T4:
         case GS_PSM_T4HL:
         case GS_PSM_T4HH:
-        {
             sampler.kind = TexSampler::Indexed;
-            const bool fourBit = tex.psm == GS_PSM_T4 || tex.psm == GS_PSM_T4HL || tex.psm == GS_PSM_T4HH;
-            const uint32_t entries = fourBit ? 16u : 256u;
-            if (!loadClutCached(sampler, state, vram, entries))
-                for (uint32_t i = 0; i < entries; ++i)
-                    sampler.clut[i] = lookupClutEntry(state, vram, static_cast<uint8_t>(i));
+            if (clut)
+                loadClut(sampler, state, vram);
             break;
-        }
         default:
             sampler.kind = TexSampler::Invalid;
             break;
@@ -1259,6 +1283,39 @@ namespace
         return lo1 <= hi2 && lo2 <= hi1;
     }
 
+    // What the columns of a sprite depend on. The same big sprites come back
+    // every frame, and a slice of the frame at a time (drawTogether).
+    struct ColumnsKey
+    {
+        std::array<uint8_t, 8> pages{}; // the page sizes of the surfaces
+        int x0 = 0, x1 = -1, unclippedX0 = 0;
+        float spriteW = 0.0f, u0f = 0.0f, u1f = 0.0f;
+        int texW = 0;
+        uint32_t wrapU = 0u, minU = 0u, maxU = 0u;
+        bool linear = false;
+
+        bool operator==(const ColumnsKey &) const = default;
+    };
+
+    // The last few column tables of a thread. `made` tells whether the one
+    // returned has to be filled in.
+    template <class Columns>
+    Columns &recentColumns(const ColumnsKey &key, bool &made)
+    {
+        constexpr unsigned kRecent = 32u;
+        thread_local std::array<Columns, kRecent> recent;
+        thread_local std::array<ColumnsKey, kRecent> keys;
+        thread_local unsigned oldest = 0u;
+        made = false;
+        for (unsigned i = 0u; i < kRecent; ++i)
+            if (keys[i] == key)
+                return recent[i];
+        made = true;
+        const unsigned i = oldest++ % kRecent;
+        keys[i] = key;
+        return recent[i];
+    }
+
     // Per-sprite column tables for drawSpriteFast: everything that depends on
     // x alone is worked out once instead of once per row.
     struct SpriteColumns
@@ -1273,6 +1330,8 @@ namespace
         // the texels a run too, 2 with them one pixel on (the last one the
         // first of the next texel run).
         std::vector<uint8_t> run;
+        // No wx but 0; whether `pair` and `run` are filled in.
+        bool level = true, pairs = false, runs = false;
     };
 
     // Whether every even pixel x of every row of a 32-bit surface's page is
@@ -1421,27 +1480,28 @@ namespace
     inline void runPairs4(uint8_t *dst, const uint8_t *t0, const uint8_t *t1, uint32_t wy, bool p24)
     {
 #if defined(__aarch64__)
-        const uint8x8_t iy8 = vdup_n_u8(static_cast<uint8_t>(16u - wy));
-        const uint8x8_t wy8 = vdup_n_u8(static_cast<uint8_t>(wy));
-        const uint8x16_t keep = vreinterpretq_u8_u32(vdupq_n_u32(0xFF000000u));
-        for (uint32_t h = 0; h < 2u; ++h)
+        uint8x16_t lo = vcombine_u8(vld1_u8(t0), vld1_u8(t0 + 16u)), hi = vcombine_u8(vld1_u8(t0 + 32u), vld1_u8(t0 + 48u));
+        if (t1)
         {
-            const uint32_t o = h * 32u;
-            uint8x16_t out = vcombine_u8(vld1_u8(t0 + o), vld1_u8(t0 + o + 16u));
-            if (t1)
-            {
-                const uint8x16_t b = vcombine_u8(vld1_u8(t1 + o), vld1_u8(t1 + o + 16u));
-                uint16x8_t lo = vmull_u8(vget_low_u8(out), iy8);
-                lo = vmlal_u8(lo, vget_low_u8(b), wy8);
-                uint16x8_t hi = vmull_u8(vget_high_u8(out), iy8);
-                hi = vmlal_u8(hi, vget_high_u8(b), wy8);
-                out = vcombine_u8(vrshrn_n_u16(lo, 4), vrshrn_n_u16(hi, 4));
-            }
-            if (p24)
-                out = vbslq_u8(keep, vcombine_u8(vld1_u8(dst + o), vld1_u8(dst + o + 16u)), out);
-            vst1_u8(dst + o, vget_low_u8(out));
-            vst1_u8(dst + o + 16u, vget_high_u8(out));
+            const uint8x16_t iy8 = vdupq_n_u8(static_cast<uint8_t>(16u - wy)), wy8 = vdupq_n_u8(static_cast<uint8_t>(wy));
+            const uint8x16_t b0 = vcombine_u8(vld1_u8(t1), vld1_u8(t1 + 16u)), b1 = vcombine_u8(vld1_u8(t1 + 32u), vld1_u8(t1 + 48u));
+            const uint16x8_t s0 = vmlal_u8(vmull_u8(vget_low_u8(lo), vget_low_u8(iy8)), vget_low_u8(b0), vget_low_u8(wy8));
+            const uint16x8_t s1 = vmlal_high_u8(vmull_high_u8(lo, iy8), b0, wy8);
+            const uint16x8_t s2 = vmlal_u8(vmull_u8(vget_low_u8(hi), vget_low_u8(iy8)), vget_low_u8(b1), vget_low_u8(wy8));
+            const uint16x8_t s3 = vmlal_high_u8(vmull_high_u8(hi, iy8), b1, wy8);
+            lo = vrshrn_high_n_u16(vrshrn_n_u16(s0, 4), s1, 4);
+            hi = vrshrn_high_n_u16(vrshrn_n_u16(s2, 4), s3, 4);
         }
+        if (p24)
+        {
+            const uint8x16_t keep = vreinterpretq_u8_u32(vdupq_n_u32(0xFF000000u));
+            lo = vbslq_u8(keep, vcombine_u8(vld1_u8(dst), vld1_u8(dst + 16u)), lo);
+            hi = vbslq_u8(keep, vcombine_u8(vld1_u8(dst + 32u), vld1_u8(dst + 48u)), hi);
+        }
+        vst1_u8(dst, vget_low_u8(lo));
+        vst1_u8(dst + 16u, vget_high_u8(lo));
+        vst1_u8(dst + 32u, vget_low_u8(hi));
+        vst1_u8(dst + 48u, vget_high_u8(hi));
 #else
         for (uint32_t k = 0; k < 4u; ++k)
         {
@@ -1489,54 +1549,87 @@ namespace
         if (firstRow > std::min(span.drawY1, yMax))
             return;
 
-        thread_local SpriteColumns cols;
         const size_t n = static_cast<size_t>(span.drawX1 - span.drawX0 + 1);
-        cols.frame.resize(n);
+        ColumnsKey key;
+        key.x0 = span.drawX0;
+        key.x1 = span.drawX1;
+        const auto pagesOf = [&key](size_t at, const Surface &surface)
+        {
+            key.pages[at] = static_cast<uint8_t>(surface.pageWShift);
+            key.pages[at + 1u] = static_cast<uint8_t>(surface.pageHShift);
+        };
+        pagesOf(0u, pipe.frameSurface);
         if constexpr (ZW != PixelPipe::ZNone)
-            cols.z.resize(n);
+            pagesOf(2u, pipe.zSurface);
         if constexpr (ZW == PixelPipe::ZWriteZ24)
-            cols.nibble.resize(n);
+            pagesOf(4u, pipe.zNibbleSurface);
         if constexpr (Tex)
         {
-            cols.tex0.resize(n);
-            if constexpr (Linear)
-            {
-                cols.tex1.resize(n);
-                cols.u0.resize(n);
-                cols.wx.resize(n);
-            }
+            pagesOf(6u, sampler.surface);
+            key.unclippedX0 = span.unclippedX0;
+            key.spriteW = span.spriteW;
+            key.u0f = span.u0f;
+            key.u1f = span.u1f;
+            key.texW = sampler.texW;
+            key.wrapU = sampler.wrapU;
+            key.minU = sampler.minU;
+            key.maxU = sampler.maxU;
+            key.linear = Linear;
         }
-        auto wrapU = [&](int u) -> uint32_t
+        bool made;
+        SpriteColumns &cols = recentColumns<SpriteColumns>(key, made);
+        if (made)
         {
-            return static_cast<uint32_t>(wrapTextureCoordinate(u, sampler.texW, sampler.wrapU, sampler.minU, sampler.maxU));
-        };
-        for (size_t i = 0; i < n; ++i)
-        {
-            const int x = span.drawX0 + static_cast<int>(i);
-            cols.frame[i] = SurfaceRow::column(pipe.frameSurface, static_cast<uint32_t>(x));
+            cols.level = true;
+            cols.pairs = cols.runs = false;
+            cols.frame.resize(n);
             if constexpr (ZW != PixelPipe::ZNone)
-                cols.z[i] = SurfaceRow::column(pipe.zSurface, static_cast<uint32_t>(x));
+                cols.z.resize(n);
             if constexpr (ZW == PixelPipe::ZWriteZ24)
-                cols.nibble[i] = SurfaceRow::column(pipe.zNibbleSurface, static_cast<uint32_t>(x));
+                cols.nibble.resize(n);
             if constexpr (Tex)
             {
-                const float tx = (static_cast<float>(x - span.unclippedX0) + 0.5f) / span.spriteW;
-                const float texUf = span.u0f + (span.u1f - span.u0f) * tx;
-                const int fixedU = clampInt(static_cast<int>((texUf * 16.0f) + 0.5f), 0, 0xFFFF);
-                const float sampleUf = static_cast<float>(static_cast<uint16_t>(fixedU)) / 16.0f;
+                cols.tex0.resize(n);
                 if constexpr (Linear)
                 {
-                    const float sampleU = sampleUf - 0.5f;
-                    const int u0 = floorToInt(sampleU);
-                    const float fx = sampleU - static_cast<float>(u0);
-                    cols.u0[i] = u0;
-                    cols.wx[i] = static_cast<uint32_t>(fx * 16.0f);
-                    cols.tex0[i] = SurfaceRow::column(sampler.surface, wrapU(u0));
-                    cols.tex1[i] = SurfaceRow::column(sampler.surface, wrapU(u0 + 1));
+                    cols.tex1.resize(n);
+                    cols.u0.resize(n);
+                    cols.wx.resize(n);
                 }
-                else
+            }
+            auto wrapU = [&](int u) -> uint32_t
+            {
+                return static_cast<uint32_t>(wrapTextureCoordinate(u, sampler.texW, sampler.wrapU, sampler.minU, sampler.maxU));
+            };
+            for (size_t i = 0; i < n; ++i)
+            {
+                const int x = span.drawX0 + static_cast<int>(i);
+                cols.frame[i] = SurfaceRow::column(pipe.frameSurface, static_cast<uint32_t>(x));
+                if constexpr (ZW != PixelPipe::ZNone)
+                    cols.z[i] = SurfaceRow::column(pipe.zSurface, static_cast<uint32_t>(x));
+                if constexpr (ZW == PixelPipe::ZWriteZ24)
+                    cols.nibble[i] = SurfaceRow::column(pipe.zNibbleSurface, static_cast<uint32_t>(x));
+                if constexpr (Tex)
                 {
-                    cols.tex0[i] = SurfaceRow::column(sampler.surface, wrapU(static_cast<int>(sampleUf)));
+                    const float tx = (static_cast<float>(x - span.unclippedX0) + 0.5f) / span.spriteW;
+                    const float texUf = span.u0f + (span.u1f - span.u0f) * tx;
+                    const int fixedU = clampInt(static_cast<int>((texUf * 16.0f) + 0.5f), 0, 0xFFFF);
+                    const float sampleUf = static_cast<float>(static_cast<uint16_t>(fixedU)) / 16.0f;
+                    if constexpr (Linear)
+                    {
+                        const float sampleU = sampleUf - 0.5f;
+                        const int u0 = floorToInt(sampleU);
+                        const float fx = sampleU - static_cast<float>(u0);
+                        cols.u0[i] = u0;
+                        cols.wx[i] = static_cast<uint32_t>(fx * 16.0f);
+                        cols.level = cols.level && cols.wx[i] == 0u;
+                        cols.tex0[i] = SurfaceRow::column(sampler.surface, wrapU(u0));
+                        cols.tex1[i] = SurfaceRow::column(sampler.surface, wrapU(u0 + 1));
+                    }
+                    else
+                    {
+                        cols.tex0[i] = SurfaceRow::column(sampler.surface, wrapU(static_cast<int>(sampleUf)));
+                    }
                 }
             }
         }
@@ -1561,11 +1654,11 @@ namespace
             {
                 pairMode = pairMode && identity && surfacePairsAdjacent(sampler.surface);
                 if constexpr (Linear)
-                    for (size_t i = 0; pairMode && i < n; ++i)
-                        pairMode = cols.wx[i] == 0u;
+                    pairMode = pairMode && cols.level;
             }
-            if (pairMode)
+            if (pairMode && !cols.pairs)
             {
+                cols.pairs = true;
                 cols.pair.assign(n, 0u);
                 for (size_t i = 0; i + 1u < n; ++i)
                 {
@@ -1585,8 +1678,9 @@ namespace
         bool runMode = false;
         if constexpr (Tex && !Blend && !Indexed && ZW == PixelPipe::ZNone)
             runMode = pairMode && n >= 8u && surfaceRuns8(pipe.frameSurface) && surfaceRuns8(sampler.surface);
-        if (runMode)
+        if (runMode && !cols.runs)
         {
+            cols.runs = true;
             cols.run.assign(n, 0u);
             for (size_t i = 0; i + 8u <= n; ++i)
             {
@@ -2151,6 +2245,8 @@ namespace
             drawSpriteFastZ<Tex, Linear, Indexed, false>(span, tex, pipe, sampler, band, bands, yMin, yMax);
     }
 
+#include "gs_pixel_rows.inl"
+
     // yMin/yMax limit the rows drawn, so a sprite can be drawn in row chunks;
     // every row is computed from y alone, so the pixels do not change.
     // A textured sprite the fast sprite kernels don't take.
@@ -2165,6 +2261,45 @@ namespace
     };
     void drawSpriteTextured(const SpriteTexJob &job, const GSTex0Reg &tex, const PixelPipe &pipe, const TexSampler &sampler);
 
+    // The pixels a sprite covers, before and after the scissor.
+    struct SpriteRect
+    {
+        int unclippedX0, unclippedY0, spanX, spanY;
+        int x0, y0, x1, y1;
+
+        // False when the scissor leaves nothing.
+        bool setup(const GSPrimitiveBatch &batch)
+        {
+            const auto &ctx = batch.state.context;
+            const int ofx = ctx.xyoffset.ofx >> 4;
+            const int ofy = ctx.xyoffset.ofy >> 4;
+            const int ax = static_cast<int>(batch.vertices[0].x) - ofx, bx = static_cast<int>(batch.vertices[1].x) - ofx;
+            const int ay = static_cast<int>(batch.vertices[0].y) - ofy, by = static_cast<int>(batch.vertices[1].y) - ofy;
+            unclippedX0 = std::min(ax, bx);
+            unclippedY0 = std::min(ay, by);
+            spanX = std::max(1, std::max(ax, bx) - unclippedX0);
+            spanY = std::max(1, std::max(ay, by) - unclippedY0);
+            const int unclippedX1 = unclippedX0 + spanX - 1;
+            const int unclippedY1 = unclippedY0 + spanY - 1;
+            if (unclippedX1 < ctx.scissor.x0 || unclippedX0 > ctx.scissor.x1 ||
+                unclippedY1 < ctx.scissor.y0 || unclippedY0 > ctx.scissor.y1)
+                return false;
+            x0 = clampInt(unclippedX0, ctx.scissor.x0, ctx.scissor.x1);
+            y0 = clampInt(unclippedY0, ctx.scissor.y0, ctx.scissor.y1);
+            x1 = clampInt(unclippedX1, ctx.scissor.x0, ctx.scissor.x1);
+            y1 = clampInt(unclippedY1, ctx.scissor.y0, ctx.scissor.y1);
+            return true;
+        }
+    };
+
+    // Whether a sprite leaves nothing of the frame where it is drawn, and
+    // no trace anywhere else.
+    bool replacesFrame(const GSPrimitiveBatch &batch, const PixelPipe &pipe)
+    {
+        const bool alphaIsSprites = !batch.state.prim.tme || batch.state.context.tex0.tcc == 0u;
+        return pipe.simple && pipe.zWrite == PixelPipe::ZNone && (!pipe.abe || (alphaIsSprites && batch.vertices[1].a == 128u));
+    }
+
     void drawSprite(const GSPrimitiveBatch &batch, const PixelPipe &pipe, const TexSampler &sampler,
                     int band = 0, int bands = 1, int yMin = INT_MIN, int yMax = INT_MAX)
     {
@@ -2173,35 +2308,11 @@ namespace
         const GSVertex &v1 = batch.vertices[1];
         const auto &ctx = state.context;
 
-        int ofx = ctx.xyoffset.ofx >> 4;
-        int ofy = ctx.xyoffset.ofy >> 4;
-
-        int x0 = static_cast<int>(v0.x) - ofx;
-        int y0 = static_cast<int>(v0.y) - ofy;
-        int x1 = static_cast<int>(v1.x) - ofx;
-        int y1 = static_cast<int>(v1.y) - ofy;
-        u32 z1 = static_cast<u32>(v1.z);
-
-        if (x0 > x1)
-            std::swap(x0, x1);
-        if (y0 > y1)
-            std::swap(y0, y1);
-
-        const int unclippedX0 = x0;
-        const int unclippedY0 = y0;
-        const int spanX = std::max(1, x1 - x0);
-        const int spanY = std::max(1, y1 - y0);
-        const int unclippedX1 = unclippedX0 + spanX - 1;
-        const int unclippedY1 = unclippedY0 + spanY - 1;
-
-        if (unclippedX1 < ctx.scissor.x0 || unclippedX0 > ctx.scissor.x1 ||
-            unclippedY1 < ctx.scissor.y0 || unclippedY0 > ctx.scissor.y1)
+        SpriteRect rect;
+        if (!rect.setup(batch))
             return;
-
-        const int drawX0 = clampInt(unclippedX0, ctx.scissor.x0, ctx.scissor.x1);
-        const int drawY0 = clampInt(unclippedY0, ctx.scissor.y0, ctx.scissor.y1);
-        const int drawX1 = clampInt(unclippedX1, ctx.scissor.x0, ctx.scissor.x1);
-        const int drawY1 = clampInt(unclippedY1, ctx.scissor.y0, ctx.scissor.y1);
+        const auto [unclippedX0, unclippedY0, spanX, spanY, drawX0, drawY0, drawX1, drawY1] = rect;
+        const u32 z1 = static_cast<u32>(v1.z);
 
         const uint8_t r = v1.r, g = v1.g, b = v1.b, a = v1.a;
 
@@ -2209,6 +2320,16 @@ namespace
                         0.0f, 0.0f, 0.0f, 0.0f, z1, r, g, b, a, false, 0u, 0u};
         if (!state.prim.tme && pipe.simple)
         {
+#if defined(PS2_GS_PIXEL_ROWS)
+            // An alpha of 128 (1.0) leaves nothing of the frame.
+            if (pipe.abe && a == 128u)
+            {
+                drawSpriteFastZ<false, false, false, false>(span, ctx.tex0, pipe, sampler, band, bands, yMin, yMax);
+                return;
+            }
+            if (pipe.abe && drawSpriteRows(span, false, ctx.tex0, pipe, sampler, band, bands, yMin, yMax))
+                return;
+#endif
             drawSpriteFastBlend<false, false, false>(span, ctx.tex0, pipe, sampler, band, bands, yMin, yMax);
             return;
         }
@@ -2266,6 +2387,16 @@ namespace
             span.u1f = u1f;
             span.v1f = v1f;
             const bool indexed = sampler.kind == TexSampler::Indexed;
+#if defined(PS2_GS_PIXEL_ROWS)
+            // drawSpriteFast has its own runs for plain copies; DQ8 copies
+            // the screen in strips 32 pixels wide, mostly off the runs.
+            const bool narrowCopy = drawX1 - drawX0 < 64 && ((drawX0 | (drawX1 + 1)) & 7) != 0;
+            if (indexed && drawSpriteSmall(span, tex, pipe, sampler, band, bands, yMin, yMax))
+                return;
+            SpriteIndices::last().sampler = 0u;
+            if ((pipe.abe || indexed || narrowCopy) && drawSpriteRows(span, true, tex, pipe, sampler, band, bands, yMin, yMax))
+                return;
+#endif
             if (sampler.linear)
             {
                 span.cacheTexels = pipe.zWrite == PixelPipe::ZNone && sampler.wrapU == 1u && sampler.wrapV == 1u;
@@ -2294,68 +2425,73 @@ namespace
         drawSpriteTextured(job, tex, pipe, sampler);
     }
 
-    // Scan converts a triangle and hands each covered pixel, with its depth,
-    // colour and fog, to put (the pixel pipeline).
-    template <class Put>
-    void rasterTriangle(const GSPrimitiveBatch &batch, const TexSampler &sampler, int band, int bands, Put &put)
+    // A triangle's edges relative to the frame, and the pixels they bound.
+    struct TriangleSetup
     {
-        const GSDrawState &state = batch.state;
-        const GSVertex &v0 = batch.vertices[0];
-        const GSVertex &v1 = batch.vertices[1];
-        const GSVertex &v2 = batch.vertices[2];
-        const auto &ctx = state.context;
+        static constexpr float kEdgeEpsilon = 1.0e-4f;
 
-        int ofx = ctx.xyoffset.ofx >> 4;
-        int ofy = ctx.xyoffset.ofy >> 4;
+        float fx0, fy0, fx1, fy1, fx2, fy2;
+        int minX, maxX, minY, maxY;
+        float winding, invAbsDenom;
 
-        float fx0 = v0.x - static_cast<float>(ofx);
-        float fy0 = v0.y - static_cast<float>(ofy);
-        float fx1 = v1.x - static_cast<float>(ofx);
-        float fy1 = v1.y - static_cast<float>(ofy);
-        float fx2 = v2.x - static_cast<float>(ofx);
-        float fy2 = v2.y - static_cast<float>(ofy);
-
-        int minX = static_cast<int>(std::floor(std::min({fx0, fx1, fx2})));
-        int maxX = static_cast<int>(std::ceil(std::max({fx0, fx1, fx2})));
-        int minY = static_cast<int>(std::floor(std::min({fy0, fy1, fy2})));
-        int maxY = static_cast<int>(std::ceil(std::max({fy0, fy1, fy2})));
-
-        minX = clampInt(minX, ctx.scissor.x0, ctx.scissor.x1);
-        maxX = clampInt(maxX, ctx.scissor.x0, ctx.scissor.x1);
-        minY = clampInt(minY, ctx.scissor.y0, ctx.scissor.y1);
-        maxY = clampInt(maxY, ctx.scissor.y0, ctx.scissor.y1);
-
-        float denom = (fy1 - fy2) * (fx0 - fx2) + (fx2 - fx1) * (fy0 - fy2);
-        if (std::fabs(denom) < 0.001f)
-            return;
-
-        const float winding = (denom < 0.0f) ? -1.0f : 1.0f;
-        const float invAbsDenom = 1.0f / std::fabs(denom);
-        constexpr float kEdgeEpsilon = 1.0e-4f;
-        const auto &tex = ctx.tex0;
-
-        // The pixels each row can cover, worked out in double from the three
-        // edges and widened by more than float rounding can move them; the
-        // exact float test below still decides every pixel, so only pixels
-        // that test outside anyway are skipped. Long thin triangles (fans)
-        // otherwise scan a bounding box ten times their size.
-        const double absDenom = std::fabs(static_cast<double>(denom));
-        const double wnd = winding;
-        struct EdgeBound { double a, b0, by, limit; bool upper; };
         // Inside when a*(px - fx2) + b0 + by*(py - fy2) >= limit (or <= for upper).
-        const EdgeBound edges[3] = {
-            {(double(fy1) - fy2) * wnd, 0.0, (double(fx2) - fx1) * wnd, -kEdgeEpsilon * absDenom, false},
-            {(double(fy2) - fy0) * wnd, 0.0, (double(fx0) - fx2) * wnd, -kEdgeEpsilon * absDenom, false},
-            {(double(fy1) - fy0) * wnd, 0.0, (double(fx0) - fx1) * wnd, (1.0 + kEdgeEpsilon) * absDenom, true},
-        };
-        const double spanW = std::max(std::fabs(double(minX) - fx2), std::fabs(double(maxX) + 1.0 - fx2)) + 1.0;
+        struct EdgeBound { double a, b0, by, limit; bool upper; };
+        double absDenom, spanW;
+        EdgeBound edges[3];
 
-        for (int y = minY; y <= maxY; ++y)
+        // False for a triangle with no area.
+        bool setup(const GSPrimitiveBatch &batch)
         {
-            if (!ownsRow(y, band, bands))
-                continue;
-            float py = static_cast<float>(y) + 0.5f;
-            int rowMinX = minX, rowMaxX = maxX;
+            const GSVertex &v0 = batch.vertices[0];
+            const GSVertex &v1 = batch.vertices[1];
+            const GSVertex &v2 = batch.vertices[2];
+            const auto &ctx = batch.state.context;
+
+            int ofx = ctx.xyoffset.ofx >> 4;
+            int ofy = ctx.xyoffset.ofy >> 4;
+
+            fx0 = v0.x - static_cast<float>(ofx);
+            fy0 = v0.y - static_cast<float>(ofy);
+            fx1 = v1.x - static_cast<float>(ofx);
+            fy1 = v1.y - static_cast<float>(ofy);
+            fx2 = v2.x - static_cast<float>(ofx);
+            fy2 = v2.y - static_cast<float>(ofy);
+
+            minX = static_cast<int>(std::floor(std::min({fx0, fx1, fx2})));
+            maxX = static_cast<int>(std::ceil(std::max({fx0, fx1, fx2})));
+            minY = static_cast<int>(std::floor(std::min({fy0, fy1, fy2})));
+            maxY = static_cast<int>(std::ceil(std::max({fy0, fy1, fy2})));
+
+            minX = clampInt(minX, ctx.scissor.x0, ctx.scissor.x1);
+            maxX = clampInt(maxX, ctx.scissor.x0, ctx.scissor.x1);
+            minY = clampInt(minY, ctx.scissor.y0, ctx.scissor.y1);
+            maxY = clampInt(maxY, ctx.scissor.y0, ctx.scissor.y1);
+
+            float denom = (fy1 - fy2) * (fx0 - fx2) + (fx2 - fx1) * (fy0 - fy2);
+            if (std::fabs(denom) < 0.001f)
+                return false;
+
+            winding = (denom < 0.0f) ? -1.0f : 1.0f;
+            invAbsDenom = 1.0f / std::fabs(denom);
+
+            absDenom = std::fabs(static_cast<double>(denom));
+            const double wnd = winding;
+            edges[0] = {(double(fy1) - fy2) * wnd, 0.0, (double(fx2) - fx1) * wnd, -kEdgeEpsilon * absDenom, false};
+            edges[1] = {(double(fy2) - fy0) * wnd, 0.0, (double(fx0) - fx2) * wnd, -kEdgeEpsilon * absDenom, false};
+            edges[2] = {(double(fy1) - fy0) * wnd, 0.0, (double(fx0) - fx1) * wnd, (1.0 + kEdgeEpsilon) * absDenom, true};
+            spanW = std::max(std::fabs(double(minX) - fx2), std::fabs(double(maxX) + 1.0 - fx2)) + 1.0;
+            return true;
+        }
+
+        // The pixels a row can cover, worked out in double from the three
+        // edges and widened by more than float rounding can move them; the
+        // exact float test still decides every pixel, so only pixels that
+        // test outside anyway are skipped. Long thin triangles (fans)
+        // otherwise scan a bounding box ten times their size.
+        void rowBounds(float py, int &rowMinX, int &rowMaxX) const
+        {
+            rowMinX = minX;
+            rowMaxX = maxX;
             for (const EdgeBound &edge : edges)
             {
                 const double rowTerm = edge.by * (double(py) - fy2);
@@ -2378,6 +2514,34 @@ namespace
                     if (hi < rowMaxX) rowMaxX = hi < double(minX) - 1.0 ? minX - 1 : static_cast<int>(hi);
                 }
             }
+        }
+    };
+
+    // Scan converts a triangle and hands each covered pixel, with its depth,
+    // colour and fog, to put (the pixel pipeline).
+    template <class Put>
+    void rasterTriangle(const GSPrimitiveBatch &batch, const TexSampler &sampler, int band, int bands, int yMin, int yMax, Put &put)
+    {
+        const GSDrawState &state = batch.state;
+        const GSVertex &v0 = batch.vertices[0];
+        const GSVertex &v1 = batch.vertices[1];
+        const GSVertex &v2 = batch.vertices[2];
+        const auto &tex = state.context.tex0;
+        TriangleSetup triangle;
+        if (!triangle.setup(batch))
+            return;
+        const float fx0 = triangle.fx0, fy0 = triangle.fy0, fx1 = triangle.fx1, fy1 = triangle.fy1;
+        const float fx2 = triangle.fx2, fy2 = triangle.fy2;
+        const float winding = triangle.winding, invAbsDenom = triangle.invAbsDenom;
+        constexpr float kEdgeEpsilon = TriangleSetup::kEdgeEpsilon;
+
+        for (int y = std::max(triangle.minY, yMin); y <= std::min(triangle.maxY, yMax); ++y)
+        {
+            if (!ownsRow(y, band, bands))
+                continue;
+            float py = static_cast<float>(y) + 0.5f;
+            int rowMinX, rowMaxX;
+            triangle.rowBounds(py, rowMinX, rowMaxX);
             for (int x = rowMinX; x <= rowMaxX; ++x)
             {
                 float px = static_cast<float>(x) + 0.5f;
@@ -2602,13 +2766,118 @@ namespace
         return pipe.abe ? withWriterZ<false, true>(pipe, body) : withWriterZ<false, false>(pipe, body);
     }
 
-    void drawTriangle(const GSPrimitiveBatch &batch, const PixelPipe &pipe, const TexSampler &sampler,
-                      int band = 0, int bands = 1)
+#if defined(PS2_GS_PIXEL_ROWS)
+    // An untextured pipe.simple triangle that writes no depth (the menus'
+    // shading), four pixels at a time: rasterTriangle's float steps, so the
+    // same pixels. False, with nothing drawn, for any other.
+    bool drawTriangleRows(const GSPrimitiveBatch &batch, const PixelPipe &pipe, int band, int bands, int yMin, int yMax)
     {
-        if (withFastWriter(pipe, [&](auto &put) { rasterTriangle(batch, sampler, band, bands, put); }))
+        using Float4 = float __attribute__((vector_size(16)));
+        using Int4 = int32_t __attribute__((vector_size(16)));
+        if (batch.state.prim.tme || !pipe.simple || pipe.zWrite != PixelPipe::ZNone || !surfaceRuns8(pipe.frameSurface))
+            return false;
+        TriangleSetup t;
+        if (!t.setup(batch))
+            return true;
+        const GSVertex &v0 = batch.vertices[0], &v1 = batch.vertices[1], &v2 = batch.vertices[2];
+        const float fx0 = t.fx0, fy0 = t.fy0, fx1 = t.fx1, fy1 = t.fy1, fx2 = t.fx2, fy2 = t.fy2;
+        const bool gradient = batch.state.prim.iip;
+        const bool frame24 = pipe.frameSurface.kind == PixelKind::P24;
+        const RowMode mode = !pipe.abe ? RowMode::Copy
+                             : (gradient ? std::max({v0.a, v1.a, v2.a}) : v2.a) <= 128u ? RowMode::BlendTo128
+                                                                                        : RowMode::Blend;
+        const float channels[4][3] = {{float(v0.r), float(v1.r), float(v2.r)},
+                                      {float(v0.g), float(v1.g), float(v2.g)},
+                                      {float(v0.b), float(v1.b), float(v2.b)},
+                                      {float(v0.a), float(v1.a), float(v2.a)}};
+        const uint32_t flat = pack32(v2.r, v2.g, v2.b, v2.a);
+
+        const int runX0 = t.minX & ~7;
+        const size_t runCount = static_cast<size_t>(t.maxX - runX0) / 8u + 1u;
+        thread_local SpriteRowBuffers buffers;
+        buffers.runs.resize(runCount);
+        for (size_t i = 0u; i < runCount; ++i)
+            buffers.runs[i] = SurfaceRow::column(pipe.frameSurface, static_cast<uint32_t>(runX0) + static_cast<uint32_t>(i) * 8u);
+        buffers.source.resize(runCount * 8u);
+        buffers.cover.resize(runCount * 8u);
+
+        for (int y = std::max(t.minY, yMin); y <= std::min(t.maxY, yMax); ++y)
+        {
+            if (!ownsRow(y, band, bands))
+                continue;
+            const float py = static_cast<float>(y) + 0.5f;
+            int rowMinX, rowMaxX;
+            t.rowBounds(py, rowMinX, rowMaxX);
+            if (rowMinX > rowMaxX)
+                continue;
+            const size_t firstRun = static_cast<size_t>(rowMinX - runX0) / 8u, lastRun = static_cast<size_t>(rowMaxX - runX0) / 8u;
+            uint32_t *const source = buffers.source.data() + firstRun * 8u, *const cover = buffers.cover.data() + firstRun * 8u;
+            const size_t count = (lastRun - firstRun + 1u) * 8u;
+            Int4 any{};
+            for (size_t i = 0u; i < count; i += 4u)
+            {
+                const int x0 = runX0 + static_cast<int>(firstRun * 8u + i);
+                const Int4 x = {x0, x0 + 1, x0 + 2, x0 + 3};
+                const Float4 px = __builtin_convertvector(x, Float4) + 0.5f;
+                const Float4 w0 = (((fy1 - fy2) * (px - fx2) + (fx2 - fx1) * (py - fy2)) * t.winding) * t.invAbsDenom;
+                const Float4 w1 = (((fy2 - fy0) * (px - fx2) + (fx0 - fx2) * (py - fy2)) * t.winding) * t.invAbsDenom;
+                const Float4 w2 = 1.0f - w0 - w1;
+                constexpr float kEpsilon = TriangleSetup::kEdgeEpsilon;
+                const Int4 covered = ~((w0 < -kEpsilon) | (w1 < -kEpsilon) | (w2 < -kEpsilon)) & (x >= rowMinX) & (x <= rowMaxX);
+                Int4 pixel{};
+                if (gradient)
+                {
+                    for (int c = 0; c < 4; ++c)
+                    {
+                        const float *const v = channels[c];
+                        if (v[0] == 0.0f && v[1] == 0.0f && v[2] == 0.0f)
+                            continue;
+                        Int4 value = __builtin_convertvector(v[0] * w0 + v[1] * w1 + v[2] * w2, Int4);
+                        value &= value > 0;
+                        value = (value & (value < 255)) | (255 & (value >= 255));
+                        pixel |= value << (c * 8);
+                    }
+                }
+                else
+                {
+                    pixel = pixel + static_cast<int32_t>(flat);
+                }
+                any |= covered;
+                std::memcpy(source + i, &pixel, sizeof(pixel));
+                std::memcpy(cover + i, &covered, sizeof(covered));
+            }
+            if ((any[0] | any[1] | any[2] | any[3]) == 0)
+                continue;
+            size_t first = 0u, last = count - 1u;
+            while (cover[first] == 0u)
+                ++first;
+            while (cover[last] == 0u)
+                --last;
+            // Rounding could in principle leave a gap: then every run goes
+            // by its cover.
+            bool gap = false;
+            for (size_t i = first; i <= last; ++i)
+                gap = gap || cover[i] == 0u;
+            if (gap)
+                first = count;
+            putRowAs(mode, frame24, pipe.vram, SurfaceRow(pipe.frameSurface, static_cast<uint32_t>(y)),
+                     buffers.runs.data() + firstRun, source, cover, first, last);
+        }
+        return true;
+    }
+#endif
+
+    void drawTriangle(const GSPrimitiveBatch &batch, const PixelPipe &pipe, const TexSampler &sampler,
+                      int band = 0, int bands = 1, int yMin = INT_MIN, int yMax = INT_MAX)
+    {
+#if defined(PS2_GS_PIXEL_ROWS)
+        if (drawTriangleRows(batch, pipe, band, bands, yMin, yMax))
+            return;
+#endif
+        if (withFastWriter(pipe, [&](auto &put) { rasterTriangle(batch, sampler, band, bands, yMin, yMax, put); }))
             return;
         GeneralPixelWriter put{pipe};
-        rasterTriangle(batch, sampler, band, bands, put);
+        rasterTriangle(batch, sampler, band, bands, yMin, yMax, put);
     }
 
 
@@ -2810,8 +3079,6 @@ namespace
         }
     }
 
-    // Pages a primitive may write: its bounding box, inside the scissor, in
-    // the frame and (when depth is tested) the Z buffer.
     // The pixels a primitive may write, inside the scissor, one more on each
     // side; false when that is empty.
     bool targetRect(const GSPrimitiveBatch &batch, int &x0, int &y0, int &x1, int &y1)
@@ -2835,31 +3102,27 @@ namespace
         return x0 <= x1 && y0 <= y1;
     }
 
-    PageSet targetPages(const GSPrimitiveBatch &batch, bool frame = true, bool depth = true)
+    // The pages of the pixels [x0, x1] x [y0, y1] in the frame and (when
+    // depth is tested) the Z buffer.
+    PageSet rectPages(const GSDrawState &state, int x0, int y0, int x1, int y1, bool frame = true, bool depth = true)
     {
         PageSet pages;
-        const auto &ctx = batch.state.context;
-        const float ofx = static_cast<float>(ctx.xyoffset.ofx >> 4);
-        const float ofy = static_cast<float>(ctx.xyoffset.ofy >> 4);
-        const uint32_t count = std::min<uint32_t>(batch.vertexCount, 3u);
-        float minX = 1e30f, minY = 1e30f, maxX = -1e30f, maxY = -1e30f;
-        for (uint32_t i = 0; i < count; ++i)
-        {
-            minX = std::min(minX, batch.vertices[i].x - ofx);
-            maxX = std::max(maxX, batch.vertices[i].x - ofx);
-            minY = std::min(minY, batch.vertices[i].y - ofy);
-            maxY = std::max(maxY, batch.vertices[i].y - ofy);
-        }
-        const int x0 = std::max<int>(static_cast<int>(std::floor(minX)) - 1, ctx.scissor.x0);
-        const int x1 = std::min<int>(static_cast<int>(std::ceil(maxX)) + 1, ctx.scissor.x1);
-        const int y0 = std::max<int>(static_cast<int>(std::floor(minY)) - 1, ctx.scissor.y0);
-        const int y1 = std::min<int>(static_cast<int>(std::ceil(maxY)) + 1, ctx.scissor.y1);
+        const auto &ctx = state.context;
         const uint32_t fbw = std::max<u32>(ctx.frame.fbw, 1u);
         if (frame)
             addRectPages(pages, ctx.frame.psm, GSInternal::framePageBaseToBlock(ctx.frame.fbp), fbw, x0, y0, x1, y1);
         if (depth && ((ctx.test >> 17) & 3u) != 0u)
             addRectPages(pages, ctx.zbuf.psm, GSInternal::framePageBaseToBlock(ctx.zbuf.zbp), fbw, x0, y0, x1, y1);
         return pages;
+    }
+
+    // Pages a primitive may write: its bounding box, inside the scissor.
+    PageSet targetPages(const GSPrimitiveBatch &batch, bool frame = true, bool depth = true)
+    {
+        int x0, y0, x1, y1;
+        if (!targetRect(batch, x0, y0, x1, y1))
+            return {};
+        return rectPages(batch.state, x0, y0, x1, y1, frame, depth);
     }
 
     // Texture formats that live in the top byte of 32-bit words (often the
@@ -3180,7 +3443,7 @@ namespace
             break;
         }
         default:
-            drawTriangle(batch, pipe, sampler, band, bands);
+            drawTriangle(batch, pipe, sampler, band, bands, yMin, yMax);
             break;
         }
     }
@@ -3319,11 +3582,6 @@ void GSCpuBackend::Submit(const GSPrimitiveBatch &batch)
         return;
     }
     DrawPrimitive(batch);
-}
-
-void GSCpuBackend::Flush()
-{
-    // CPU backend is immediate. GPU backends may submit command buffers here.
 }
 
 void GSCpuBackend::TextureFlush()
@@ -3660,6 +3918,14 @@ namespace
             case PixelKind::P4:
                 for (uint32_t i = 0; i < count; ++i)
                 {
+#if defined(PS2_GS_PIXEL_ROWS)
+                    if (((x + i) % 32u) == 0u && i + 32u <= count && ((first + i) & 1u) == 0u && IndexLayout::get().t4)
+                    {
+                        writeIndices4(vram, row, x + i, y, src + ((first + i) >> 1), IndexLayout::get());
+                        i += 31u;
+                        continue;
+                    }
+#endif
                     const uint32_t pix = row.pixel(x + i);
                     uint8_t &b = vram[(pix >> 1) & (kMem - 1u)];
                     const uint32_t shift = (pix & 1u) * 4u;
@@ -4533,7 +4799,7 @@ namespace
 {
     struct ThreadStats
     {
-        std::atomic<uint64_t> busyNs[4]{}, waitNs{0}, waits{0}, chunked{0}, selfAlone{0}, nonQueueable{0}, queued{0}, drains{0};
+        std::atomic<uint64_t> busyNs[4]{}, waitNs{0}, waits{0}, chunked{0}, selfAlone{0}, nonQueueable{0}, queued{0}, runs{0}, drains{0};
         std::atomic<uint64_t> afterWaitNs[4]{}, soloNs{0}, ringWaitNs{0};
         std::atomic<uint64_t> lockWaitNs{0}, presentWaits{0}, presentWaitNs{0}, sourceWaits{0}, uploadsQueued{0};
         const bool enabled = std::getenv("DQ8_GS_THREAD_STATS") != nullptr;
@@ -4549,10 +4815,10 @@ namespace
             if (now - since < std::chrono::seconds(10))
                 return;
             std::fprintf(stderr, "[gs:threads] last %.1f s: game waited %.0f ms for raster (%llu waits, %llu drains), %.0f ms for the GS lock;"
-                                 " CLUT waits %llu; uploads queued %llu; presentation waited %.0f ms (%llu); busy ms %.0f %.0f %.0f; queued %llu, chunked %llu, alone %llu, not queued %llu\n",
+                                 " CLUT waits %llu; uploads queued %llu; presentation waited %.0f ms (%llu); busy ms %.0f %.0f %.0f; queued %llu in %llu runs, chunked %llu, alone %llu, not queued %llu\n",
                          std::chrono::duration<double>(now - since).count(), waitNs / 1e6, (unsigned long long)waits,
                          (unsigned long long)drains, lockWaitNs / 1e6, (unsigned long long)sourceWaits, (unsigned long long)uploadsQueued, presentWaitNs / 1e6, (unsigned long long)presentWaits,
-                         busyNs[0] / 1e6, busyNs[1] / 1e6, busyNs[2] / 1e6, (unsigned long long)queued,
+                         busyNs[0] / 1e6, busyNs[1] / 1e6, busyNs[2] / 1e6, (unsigned long long)queued, (unsigned long long)runs,
                          (unsigned long long)chunked, (unsigned long long)selfAlone, (unsigned long long)nonQueueable);
             std::fprintf(stderr, "[gs:threads] raster threads waited for earlier jobs ms %.0f %.0f %.0f; drawing alone ms %.0f; game waited for a ring slot ms %.0f\n",
                          afterWaitNs[0] / 1e6, afterWaitNs[1] / 1e6, afterWaitNs[2] / 1e6, soloNs / 1e6, ringWaitNs / 1e6);
@@ -4562,7 +4828,7 @@ namespace
             since = now;
             for (auto &b : busyNs)
                 b = 0u;
-            waitNs = waits = chunked = selfAlone = nonQueueable = queued = drains = 0u;
+            waitNs = waits = chunked = selfAlone = nonQueueable = queued = runs = drains = 0u;
             lockWaitNs = presentWaits = presentWaitNs = sourceWaits = uploadsQueued = 0u;
         }
 
@@ -4570,8 +4836,8 @@ namespace
         {
             if (!enabled)
                 return;
-            std::fprintf(stderr, "[gs:threads] queued=%llu uploads=%llu nonqueueable=%llu chunked=%llu selfalone=%llu waits=%llu drains=%llu\n",
-                         (unsigned long long)queued, (unsigned long long)uploadsQueued, (unsigned long long)nonQueueable, (unsigned long long)chunked,
+            std::fprintf(stderr, "[gs:threads] queued=%llu runs=%llu uploads=%llu nonqueueable=%llu chunked=%llu selfalone=%llu waits=%llu drains=%llu\n",
+                         (unsigned long long)queued, (unsigned long long)runs, (unsigned long long)uploadsQueued, (unsigned long long)nonQueueable, (unsigned long long)chunked,
                          (unsigned long long)selfAlone, (unsigned long long)waits, (unsigned long long)drains);
             std::fprintf(stderr, "[gs:threads] busy ms %.0f %.0f %.0f %.0f, producer waited ms %.0f\n",
                          busyNs[0] / 1e6, busyNs[1] / 1e6, busyNs[2] / 1e6, busyNs[3] / 1e6, waitNs / 1e6);
@@ -4636,7 +4902,17 @@ struct GSCpuBackend::RasterThreads
 {
     struct Job
     {
-        GSPrimitiveBatch batch;
+        struct Primitive
+        {
+            std::array<GSVertex, 3> vertices;
+            // The pixels it can cover, for a sliceable job.
+            int x0, y0, x1, y1;
+        };
+        // The primitives of a run with the same state, vertexCount vertices
+        // each (see append).
+        std::vector<Primitive> primitives;
+        uint8_t vertexCount = 0u;
+        GSDrawState state;
         PixelPipe pipe;
         TexSampler sampler;
         int yMin = INT_MIN, yMax = INT_MAX;
@@ -4645,14 +4921,39 @@ struct GSCpuBackend::RasterThreads
         // A host-to-local transfer chunk instead of a primitive (see
         // QueueUploadIfBusy): each thread writes the rows it owns.
         bool upload = false;
+        // The palette was still being written when this was queued: the
+        // raster threads read it (jobs [0, after) write it).
+        bool clutLater = false;
         // Drawn whole by the first thread alone, in pixel order (a primitive
         // that samples what it draws); the others skip it.
         bool solo = false;
+        // Sprites or triangles that may be drawn some rows at a time, with
+        // the jobs around them in between (see drawTogether), and the rows
+        // and the number of pixels they can cover.
+        bool sliceable = false;
+        int y0 = 0, y1 = -1;
+        uint32_t area = 0u;
+        bool depth = false;
+        // One sprite that replaces what was there (replacesFrame), all of it.
+        bool replaces = false;
         std::vector<uint8_t> uploadData;
         std::vector<GSUploadSegment> uploadSegments;
         const WriteVramFunc *writeVram = nullptr;
         uint8_t *vram = nullptr;
         uint32_t vramSize = 0u;
+
+        void setState(const GSPrimitiveBatch &batch)
+        {
+            // Bytes, padding included: append compares them.
+            std::memcpy(static_cast<void *>(&state), &batch.state, sizeof(state));
+            vertexCount = batch.vertexCount;
+        }
+
+        void setSingle(const GSPrimitiveBatch &batch)
+        {
+            setState(batch);
+            primitives.push_back({batch.vertices, 0, 0, 0, 0});
+        }
     };
 
     explicit RasterThreads(unsigned count) : ring(kRingSize), done(count, 0u)
@@ -4683,6 +4984,8 @@ struct GSCpuBackend::RasterThreads
 #endif
         ThreadPlacement::apply(ThreadPlacement::Role::Other);
         uint64_t next = 0u;
+        uint64_t allDone = 0u; // jobs every thread is known to have finished
+        uint64_t told = 0u;    // the last count the game waited for that was answered
         for (;;)
         {
             uint64_t end;
@@ -4696,20 +4999,23 @@ struct GSCpuBackend::RasterThreads
                 end = head;
             }
             const auto t0 = std::chrono::steady_clock::now();
-            for (; next < end; ++next)
+            while (next < end)
             {
                 const Job &job = ring[next % kRingSize];
-                if (job.after != 0u)
+                if (job.after > allDone || answers(next, told))
                 {
+                    // Tell the game what is ready before drawing any more.
                     std::unique_lock<std::mutex> lock(mutex);
+                    told = wanted.load(std::memory_order_relaxed);
+                    done[static_cast<size_t>(band)] = next;
+                    doneCv.notify_all();
                     if (slowestLocked() < job.after)
                     {
-                        done[static_cast<size_t>(band)] = next;
-                        doneCv.notify_all();
                         const auto w0 = std::chrono::steady_clock::now();
                         doneCv.wait(lock, [&] { return slowestLocked() >= job.after; });
                         s_threadStats.afterWaitNs[band & 3] += elapsedNs(w0);
                     }
+                    allDone = slowestLocked();
                 }
                 if (job.upload)
                     runUpload(job, band, bands);
@@ -4718,15 +5024,154 @@ struct GSCpuBackend::RasterThreads
                     if (band == 0)
                     {
                         const auto s0 = std::chrono::steady_clock::now();
-                        drawQueued(job.batch, job.pipe, job.sampler, 0, 1, job.yMin, job.yMax);
+                        drawJob(job, 0, 1);
                         s_threadStats.soloNs += elapsedNs(s0);
                     }
                 }
+                else if (const uint64_t together = drawTogether(next, end, allDone, band, bands))
+                {
+                    next += together;
+                    continue;
+                }
                 else
-                    drawQueued(job.batch, job.pipe, job.sampler, band, bands, job.yMin, job.yMax);
+                    drawJob(job, band, bands);
+                ++next;
             }
             s_threadStats.busyNs[band & 3] += elapsedNs(t0);
         }
+    }
+
+    // job.sampler, or a copy of it in `own` with the palette.
+    static const TexSampler &samplerOf(const Job &job, TexSampler &own)
+    {
+        if (!job.clutLater)
+            return job.sampler;
+        own = job.sampler;
+        loadClut(own, job.state, own.vram);
+        return own;
+    }
+
+    static void drawJob(const Job &job, int band, int bands)
+    {
+        TexSampler own;
+        const TexSampler &sampler = samplerOf(job, own);
+        GSPrimitiveBatch batch;
+        batch.state = job.state;
+        batch.vertexCount = job.vertexCount;
+        for (const Job::Primitive &primitive : job.primitives)
+        {
+            batch.vertices = primitive.vertices;
+            drawQueued(batch, job.pipe, sampler, band, bands, job.yMin, job.yMax);
+        }
+    }
+
+    // The part of a sliceable job in rows [y0, y1], but for what is all under
+    // `cover`, a sprite drawn later.
+    static void drawJobRows(const Job &job, int band, int bands, int y0, int y1, const Job::Primitive *cover)
+    {
+        // A depth written shows even where the colour doesn't.
+        if (!job.pipe.zmask)
+            cover = nullptr;
+        TexSampler own;
+        const TexSampler &sampler = samplerOf(job, own);
+        GSPrimitiveBatch batch;
+        batch.state = job.state;
+        batch.vertexCount = job.vertexCount;
+        for (const Job::Primitive &primitive : job.primitives)
+        {
+            if (primitive.y1 < y0 || primitive.y0 > y1)
+                continue;
+            if (cover && primitive.x0 >= cover->x0 && primitive.x1 <= cover->x1 && std::max(primitive.y0, y0) >= cover->y0 &&
+                std::min(primitive.y1, y1) <= cover->y1)
+                continue;
+            batch.vertices = primitive.vertices;
+            drawQueued(batch, job.pipe, sampler, band, bands, std::max(job.yMin, y0), std::min(job.yMax, y1));
+        }
+    }
+
+    // Whether the game waits for jobs that this thread is past, and hasn't
+    // been told so.
+    bool answers(uint64_t next, uint64_t told) const
+    {
+        const uint64_t count = wanted.load(std::memory_order_relaxed);
+        return next >= count && told != count;
+    }
+
+    // Draws the jobs from `next` on that need nothing of each other but
+    // their order, a slice of the frame at a time: all of them in the first
+    // rows, then all of them in the next. Full-screen layers drawn over each
+    // other (DQ8's menus have ten) then find the frame in the cache instead
+    // of fetching all of it again for every layer. Each pixel still gets the
+    // jobs in order, from the thread that owns its row. Returns how many jobs
+    // that was, 0 if it isn't worth it.
+    uint64_t drawTogether(uint64_t next, uint64_t end, uint64_t allDone, int band, int bands) const
+    {
+        constexpr int kSliceRows = 64;
+        constexpr uint64_t kWorthwhile = 100000u; // pixels
+        constexpr uint32_t kCovering = 100000u;   // likewise
+        struct Rows
+        {
+            int y0, y1;
+        };
+        std::array<Rows, kRingSize> rows;
+        const Job &first = ring[next % kRingSize];
+        if (!first.sliceable)
+            return 0u;
+        uint64_t pixels = 0u;
+        size_t count = 0u, primitives = 0u;
+        int y0 = INT_MAX, y1 = INT_MIN;
+        bool depth = false;
+        for (uint64_t i = next; i < end; ++i, ++count)
+        {
+            const Job &job = ring[i % kRingSize];
+            // A later `after` means it reads or replaces something that one
+            // of these jobs writes or reads.
+            if (!job.sliceable || job.after > allDone)
+                break;
+            if (job.pipe.fbp != first.pipe.fbp || job.pipe.fbw != first.pipe.fbw || job.pipe.fpsm != first.pipe.fpsm ||
+                job.pipe.zbp != first.pipe.zbp || job.pipe.zpsm != first.pipe.zpsm)
+                break;
+            rows[count] = {job.y0, job.y1};
+            y0 = std::min(y0, job.y0);
+            y1 = std::max(y1, job.y1);
+            pixels += job.area;
+            primitives += job.primitives.size();
+            depth = depth || job.depth;
+        }
+        if (primitives < 2u || pixels < kWorthwhile)
+            return 0u;
+        if (depth)
+        {
+            // Where colour and depth share memory the order of the rows
+            // matters too. A page holds 32 rows, or more.
+            const uint32_t pages = (static_cast<uint32_t>(y1) / 32u + 1u) * first.pipe.fbw;
+            const uint32_t frame = first.pipe.fbp / 32u, z = first.pipe.zbp / 32u;
+            if (pageRangesOverlap(frame, frame + pages, z, z + pages))
+                return 0u;
+        }
+        for (int slice = y0 & ~(kSliceRows - 1); slice <= y1; slice += kSliceRows)
+        {
+            const int last = slice + kSliceRows - 1;
+            // The last sprite that replaces the frame in most of the slice:
+            // DQ8 clears the screen twice, copies a picture over it and
+            // fills it again before its menus.
+            size_t covering = count;
+            for (size_t i = count; i-- > 1u && covering == count;)
+            {
+                const Job &job = ring[(next + i) % kRingSize];
+                if (job.replaces && job.area >= kCovering && job.y0 <= std::max(slice, y0) && job.y1 >= slice)
+                    covering = i;
+            }
+            const Job::Primitive *const cover =
+                covering != count ? &ring[(next + covering) % kRingSize].primitives.front() : nullptr;
+            for (size_t i = 0u; i < count; ++i)
+            {
+                if (rows[i].y1 < slice || rows[i].y0 > last)
+                    continue;
+                drawJobRows(ring[(next + i) % kRingSize], band, bands, slice, last, i < covering ? cover : nullptr);
+            }
+        }
+        return count;
     }
 
     static void runUpload(const Job &job, int band, int bands)
@@ -4746,10 +5191,33 @@ struct GSCpuBackend::RasterThreads
         }
     }
 
-    uint64_t completed()
+    // Whether every thread has finished jobs [0, count).
+    bool isDone(uint64_t count)
     {
-        std::lock_guard<std::mutex> lock(mutex);
-        return slowestLocked();
+        if (count > knownDone)
+        {
+            std::lock_guard<std::mutex> lock(mutex);
+            knownDone = slowestLocked();
+        }
+        return count <= knownDone;
+    }
+
+    // Lets the raster threads at the published jobs. They sleep when they
+    // have none, and waking them for every primitive cost more than drawing
+    // a letter; a few at a time also gives drawTogether something to work
+    // with. Whoever waits for a job announces it, so none is forgotten.
+    void announce()
+    {
+        closeRun();
+        if (announced == published)
+            return;
+        {
+            std::lock_guard<std::mutex> lock(mutex);
+            head = published;
+        }
+        announced = published;
+        quietPrimitives = 0u;
+        workCv.notify_all();
     }
 
     uint64_t slowestLocked() const
@@ -4763,17 +5231,31 @@ struct GSCpuBackend::RasterThreads
     // Waits until jobs [0, count) are finished by every thread.
     void waitFor(uint64_t count, bool presenting = false)
     {
-        std::unique_lock<std::mutex> lock(mutex);
-        if (slowestLocked() >= count)
+        if (isDone(count))
             return;
+        if (count > announced)
+            announce();
+        std::unique_lock<std::mutex> lock(mutex);
         const auto t0 = std::chrono::steady_clock::now();
-        doneCv.wait(lock, [&] { return slowestLocked() >= count; });
+        waitLocked(lock, count);
         (presenting ? s_threadStats.presentWaitNs : s_threadStats.waitNs) += elapsedNs(t0);
         ++(presenting ? s_threadStats.presentWaits : s_threadStats.waits);
     }
 
+    void waitLocked(std::unique_lock<std::mutex> &lock, uint64_t count)
+    {
+        if (slowestLocked() >= count)
+            return;
+        // The threads otherwise tell what they finished only at the end of
+        // what they were given.
+        wanted.store(count, std::memory_order_relaxed);
+        doneCv.wait(lock, [&] { return slowestLocked() >= count; });
+        wanted.store(~0ull, std::memory_order_relaxed);
+    }
+
     void drain()
     {
+        closeRun();
         ++s_threadStats.drains;
         waitFor(published);
         // Writes outside the jobs (synchronous draws, transfers, resets)
@@ -4783,8 +5265,9 @@ struct GSCpuBackend::RasterThreads
     }
 
     // The jobs to wait for before reading / writing these pages.
-    uint64_t writersOf(const PageSet &pages) const
+    uint64_t writersOf(const PageSet &pages)
     {
+        closeRun();
         if (pages.all())
             return published;
         uint64_t need = 0u;
@@ -4793,7 +5276,14 @@ struct GSCpuBackend::RasterThreads
         return need;
     }
 
-    uint64_t readersOf(const PageSet &pages) const
+    uint64_t readersOf(const PageSet &pages)
+    {
+        closeRun();
+        return publishedReadersOf(pages);
+    }
+
+    // Without those in the open run.
+    uint64_t publishedReadersOf(const PageSet &pages) const
     {
         if (pages.all())
             return published;
@@ -4803,8 +5293,9 @@ struct GSCpuBackend::RasterThreads
         return need;
     }
 
-    uint64_t usersOf(const PageSet &pages) const
+    uint64_t usersOf(const PageSet &pages)
     {
+        closeRun();
         if (pages.all())
             return published;
         uint64_t need = 0u;
@@ -4826,16 +5317,22 @@ struct GSCpuBackend::RasterThreads
 
     Job &reserve()
     {
-        std::unique_lock<std::mutex> lock(mutex);
-        if (head - slowestLocked() >= kRingSize)
+        closeRun();
+        if (published >= kRingSize && !isDone(published - kRingSize + 1u))
         {
+            announce();
             const auto t0 = std::chrono::steady_clock::now();
-            doneCv.wait(lock, [&] { return head - slowestLocked() < kRingSize; });
+            std::unique_lock<std::mutex> lock(mutex);
+            // Not just the one slot: that would be a wait for every job.
+            waitLocked(lock, published - kRingSize + kRingSize / 8u);
             s_threadStats.waitNs += elapsedNs(t0);
             s_threadStats.ringWaitNs += elapsedNs(t0);
         }
-        Job &job = ring[head % kRingSize];
+        Job &job = ring[published % kRingSize];
         job.solo = false;
+        job.clutLater = false;
+        job.sliceable = false;
+        job.primitives.clear();
         if (job.upload)
         {
             // Every thread is past this slot: free its pixels, uploads can
@@ -4854,6 +5351,81 @@ struct GSCpuBackend::RasterThreads
         return job;
     }
 
+    // Leaves the job just filled in open for more primitives with the same
+    // state. Almost everything DQ8 draws comes in such runs (the letters of
+    // a text, the 18x18 tiles of a window, the triangles of a model), and
+    // working out the state and its pages costs more than most of them.
+    void openRun(const PageSet &reads, const PageSet &writes)
+    {
+        ++s_threadStats.runs;
+        runOpen = true;
+        runReads = reads;
+        runWrites = writes;
+    }
+
+    // Publishes the open run, if any. Everything that asks about the jobs
+    // comes through here first.
+    void closeRun()
+    {
+        if (!runOpen)
+            return;
+        runOpen = false;
+        publish(runReads, runWrites);
+    }
+
+    // Adds a primitive to the open run. False when it can't be part of it.
+    bool append(const GSPrimitiveBatch &batch)
+    {
+        if (!runOpen)
+            return false;
+        Job &job = ring[published % kRingSize];
+        // Bytes that differ only in the padding just start another run.
+        if (job.primitives.size() >= kAnnounceEvery || job.vertexCount != batch.vertexCount ||
+            std::memcmp(static_cast<const void *>(&job.state), &batch.state, sizeof(GSDrawState)) != 0)
+            return false;
+        int x0, y0, x1, y1;
+        const bool visible = targetRect(batch, x0, y0, x1, y1);
+        const PageSet writes = visible ? rectPages(batch.state, x0, y0, x1, y1) : PageSet{};
+        const PageSet more = writes & ~runWrites;
+        if (more.any())
+        {
+            if ((more & runReads).any())
+                return false; // may sample what it draws
+            const uint64_t readers = publishedReadersOf(more);
+            if (readers > job.after && !isDone(readers))
+                job.after = readers;
+            runWrites |= more;
+        }
+        addPrimitive(job, batch, visible, x0, y0, x1, y1);
+        return true;
+    }
+
+    // Puts a primitive in a job, with the pixels targetRect gives (a sprite
+    // knows its own exactly).
+    static void addPrimitive(Job &job, const GSPrimitiveBatch &batch, bool visible, int x0, int y0, int x1, int y1)
+    {
+        job.replaces = false;
+        SpriteRect rect;
+        if (batch.state.prim.type == GS_PRIM_SPRITE && visible && rect.setup(batch))
+        {
+            x0 = rect.x0;
+            y0 = rect.y0;
+            x1 = rect.x1;
+            y1 = rect.y1;
+            job.replaces = job.primitives.empty() && replacesFrame(batch, job.pipe);
+        }
+        job.primitives.push_back({batch.vertices, x0, y0, x1, y1});
+        // Pixels past the buffer's width are those of a lower row.
+        if (!visible || static_cast<uint32_t>(x1) >= job.pipe.fbw * 64u)
+        {
+            job.sliceable = false;
+            return;
+        }
+        job.y0 = std::min(job.y0, y0);
+        job.y1 = std::max(job.y1, y1);
+        job.area += static_cast<uint32_t>(x1 - x0 + 1) * static_cast<uint32_t>(y1 - y0 + 1);
+    }
+
     void publish(const PageSet &reads, const PageSet &writes)
     {
         const uint64_t count = published + 1u;
@@ -4861,15 +5433,18 @@ struct GSCpuBackend::RasterThreads
             lastRead[p] = count;
         for (size_t p = writes._Find_first(); p < writes.size(); p = writes._Find_next(p))
             lastWrite[p] = count;
+        // The pieces of a cleared screen wait for what comes after them:
+        // often a picture that covers it all (see drawTogether).
+        const Job &job = ring[published % kRingSize];
+        const bool clears = job.state.prim.type == GS_PRIM_SPRITE && !job.state.prim.tme && !job.state.prim.abe && !job.upload;
+        quietPrimitives += clears ? 0u : job.primitives.size();
         published = count;
-        {
-            std::lock_guard<std::mutex> lock(mutex);
-            head = count;
-        }
-        workCv.notify_all();
+        if (published - announced >= kAnnounceEvery || quietPrimitives >= kAnnounceEvery)
+            announce();
     }
 
     static constexpr size_t kRingSize = 512u;
+    static constexpr uint64_t kAnnounceEvery = 64u;
     std::vector<std::vector<uint8_t>> spareUploads;
     std::vector<Job> ring;
     std::vector<uint64_t> done;
@@ -4878,9 +5453,17 @@ struct GSCpuBackend::RasterThreads
     std::condition_variable workCv, doneCv;
     uint64_t head = 0u;
     bool stop = false;
+    // What the producer waits for, all ones when it doesn't.
+    std::atomic<uint64_t> wanted{~0ull};
     // Producer side, under the backend mutex: jobs published, and per page
     // the job count after the last job that writes / reads it.
-    uint64_t published = 0u;
+    uint64_t published = 0u, announced = 0u, knownDone = 0u;
+    // Primitives in the jobs published but not announced.
+    size_t quietPrimitives = 0u;
+    // The run being added to (its job is the next one to publish) and the
+    // pages it reads and writes so far.
+    bool runOpen = false;
+    PageSet runReads, runWrites;
     std::array<uint64_t, 512> lastWrite{}, lastRead{};
     uint64_t drainEpoch = 0u;
     // Tells a presentation snapshot taken from another RasterThreads apart.
@@ -4893,6 +5476,13 @@ struct GSCpuBackend::RasterThreads
 };
 
 GSCpuBackend::~GSCpuBackend() = default;
+
+void GSCpuBackend::Flush()
+{
+    std::lock_guard<std::mutex> lock(m_mutex);
+    if (m_threads)
+        m_threads->announce();
+}
 
 void GSCpuBackend::DrainUnlocked() const
 {
@@ -4916,28 +5506,42 @@ void GSCpuBackend::EnqueuePrimitive(const GSPrimitiveBatch &batch)
         return;
     }
 
-    const PageSet target = targetPages(batch);
+    if (m_threads->append(batch))
+    {
+        ++s_threadStats.queued;
+        return;
+    }
+
+    int x0, y0, x1, y1;
+    const bool visible = targetRect(batch, x0, y0, x1, y1);
+    const PageSet target = visible ? rectPages(state, x0, y0, x1, y1) : PageSet{};
     PageSet source;
     if (state.prim.tme)
         source = sourcePages(state);
-    // The CLUT is read now, so this thread waits for the jobs writing it. The
-    // texels are read by the raster threads, and what this draws may still be
-    // read by queued jobs (typically the next frame clearing the buffer the
-    // last one is still being copied from): the raster threads wait for those
-    // jobs themselves, so the game can go on with the next frame. Jobs writing
-    // the same pixels draw each row before this one anyway.
+    // The texels are read by the raster threads, and so is the CLUT when a
+    // queued job still writes it; what this draws may still be read by queued
+    // jobs (typically the next frame clearing the buffer the last one is
+    // still being copied from): the raster threads wait for those jobs
+    // themselves, so the game can go on with the next frame. Jobs writing the
+    // same pixels draw each row before this one anyway.
     uint64_t after = m_threads->readersOf(target);
+    bool clutLater = false;
     if (state.prim.tme)
     {
         PageSet clut;
         addClutPages(clut, state);
         const uint64_t clutNeed = m_threads->writersOf(clut);
-        if (s_threadStats.enabled && clutNeed > m_threads->completed())
+        clutLater = !m_threads->isDone(clutNeed);
+        // A draw onto pages it reads needs its CLUT before it starts.
+        if (clutLater && (source & target).any())
+        {
             ++s_threadStats.sourceWaits;
-        m_threads->waitFor(clutNeed);
+            m_threads->waitFor(clutNeed);
+            clutLater = false;
+        }
         after = std::max(after, m_threads->writersOf(source));
     }
-    if (after <= m_threads->completed())
+    if (m_threads->isDone(after))
         after = 0u;
 
     if ((source & target).any() && samplesWhatItDraws(batch, sourcePages(state, false)))
@@ -4951,7 +5555,7 @@ void GSCpuBackend::EnqueuePrimitive(const GSPrimitiveBatch &batch)
         // only order themselves row by row, per thread) wait for it too.
         ++s_threadStats.selfAlone;
         RasterThreads::Job &job = m_threads->reserve();
-        job.batch = batch;
+        job.setSingle(batch);
         job.yMin = INT_MIN;
         job.yMax = INT_MAX;
         job.after = m_threads->published;
@@ -4964,14 +5568,25 @@ void GSCpuBackend::EnqueuePrimitive(const GSPrimitiveBatch &batch)
 
     ++s_threadStats.queued;
     RasterThreads::Job &job = m_threads->reserve();
-    job.batch = batch;
+    job.setState(batch);
     job.yMin = INT_MIN;
     job.yMax = INT_MAX;
     job.after = after;
     setupPixelPipe(job.pipe, state, m_vram, m_readVramFuncs.data(), m_writeVramFuncs.data());
+    job.clutLater = clutLater;
     if (state.prim.tme)
-        setupTexSampler(job.sampler, state, m_vram, m_readVramFuncs.data());
-    m_threads->publish(source, target);
+        setupTexSampler(job.sampler, state, m_vram, m_readVramFuncs.data(), !clutLater);
+    job.sliceable = type != GS_PRIM_LINE && type != GS_PRIM_LINESTRIP && type != GS_PRIM_POINT &&
+                    (source & target).none();
+    job.depth = ((state.context.test >> 17) & 3u) > 1u || !state.context.zbuf.zmask;
+    job.y0 = INT_MAX;
+    job.y1 = INT_MIN;
+    job.area = 0u;
+    RasterThreads::addPrimitive(job, batch, visible, x0, y0, x1, y1);
+    if ((source & target).none())
+        m_threads->openRun(source, target);
+    else
+        m_threads->publish(source, target);
 }
 
 // A sprite that samples pages it draws: queued in row chunks, each started
@@ -5002,7 +5617,7 @@ bool GSCpuBackend::EnqueueSpriteChunks(const GSPrimitiveBatch &batch)
     for (int c0 = first; c0 <= rows.y1; c0 += chunkRows)
     {
         RasterThreads::Job &job = m_threads->reserve();
-        job.batch = batch;
+        job.setSingle(batch);
         job.pipe = pipe;
         job.sampler = sampler;
         job.yMin = c0;
@@ -5033,7 +5648,7 @@ bool GSCpuBackend::QueueUploadIfBusy(const uint8_t *data, uint32_t sizeBytes)
         const uint64_t users = m_threads->usersOf(pages);
         if (!m_pendingUpload.active)
         {
-            if (users <= m_threads->completed())
+            if (m_threads->isDone(users))
                 return false;
             m_pendingUpload.active = true;
             m_pendingUpload.data.clear();

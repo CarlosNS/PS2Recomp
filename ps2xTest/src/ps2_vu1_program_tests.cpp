@@ -4,9 +4,12 @@
 #include "runtime/ps2_memory.h"
 #include "runtime/ps2_vu1.h"
 #include "../../ps2xRuntime/src/lib/vu/ps2_vu1_program.h"
+#include "../../ps2xRuntime/src/lib/vu/ps2_vu1_static.h"
 
 #include <algorithm>
+#include <cfenv>
 #include <cstdint>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
@@ -310,6 +313,67 @@ namespace
                      describe(entry, budget, oracle) + ": sliced run ends like the uninterrupted one");
         }
     }
+
+    // Programs whose timing was resolved at compile time leave MAC, STATUS and
+    // the clock alone. One that reaches a register jump to code it doesn't
+    // hold stops there and the interpreter goes on, as in the game.
+    bool checkStaticEntry(TestCase &t, const ProgramEntry &entry)
+    {
+        Side oracle;
+        if (!oracle.initialize(entry.code, false))
+        {
+            t.Fail("VU1 fixtures should initialize");
+            return false;
+        }
+        const auto program = ps2_vu_static::find(oracle.mem.getVU1Code(), PS2_VU1_CODE_SIZE, entry.pc,
+                                                 oracle.mem.getVU1CodeGeneration());
+        if (!program.run)
+            return false;
+        Side native;
+        if (!native.initialize(entry.code, true))
+        {
+            t.Fail("VU1 fixtures should initialize");
+            return false;
+        }
+        const std::vector<uint8_t> data = initialData();
+        VU1State state = initialState();
+        state.pc = entry.pc;
+        uint32_t workingClip = state.clip;
+        native.reset(state, data);
+        const int rounding = std::fegetround();
+        std::fesetround(FE_TOWARDZERO);
+        const bool ended = ps2_vu_static::run(program, state, workingClip, native.mem.getVU1Data(), &native.mem);
+        std::fesetround(rounding);
+        if (!ended)
+        {
+            // This one stops with a division under way and then reads Q
+            // before it would be ready: see ps2_vu1_static.h.
+            if (entry.name == "a2e897f9b008c931" && entry.pc == 0x658u)
+                return false;
+            const uint32_t from = state.pc;
+            state.clip = workingClip;
+            native.vu.state() = state;
+            native.vu.setCompiledExecutionEnabled(false);
+            native.start(from, kWideBudget);
+            state = native.vu.state();
+        }
+        oracle.reset(initialState(), data);
+        oracle.start(entry.pc, kWideBudget);
+
+        const VU1State &expected = oracle.vu.state();
+        native.vu.state() = expected;
+        VU1State &result = native.vu.state();
+        std::memcpy(result.vf, state.vf, sizeof(state.vf));
+        std::memcpy(result.vi, state.vi, sizeof(state.vi));
+        std::memcpy(result.acc, state.acc, sizeof(state.acc));
+        result.q = state.q;
+        result.p = state.p;
+        result.i = state.i;
+        result.clip = state.clip;
+        result.pc = state.pc;
+        matches(t, native, oracle, describe(entry, kWideBudget, oracle) + ": with static timing");
+        return true;
+    }
 }
 
 void register_ps2_vu1_program_tests()
@@ -324,8 +388,26 @@ void register_ps2_vu1_program_tests()
             const bool require = std::getenv("PS2_VU_REQUIRE_PROGRAMS") != nullptr;
             if (require)
                 t.IsTrue(!entries.empty(), "PS2_VU_PROGRAM_FIXTURES names the compiled programs");
+            const auto mode = ps2_vu_static::mode();
+            ps2_vu_static::setMode(ps2_vu_static::Mode::Off);
             for (const auto &entry : entries)
                 checkEntry(t, entry, require);
+            ps2_vu_static::setMode(mode);
+        });
+
+        tc.Run("programs with static timing match the interpreter", [](TestCase &t)
+        {
+            std::string error;
+            const auto entries = loadEntries(error);
+            t.IsTrue(error.empty(), error);
+            uint32_t checked = 0u;
+            for (const auto &entry : entries)
+                checked += checkStaticEntry(t, entry) ? 1u : 0u;
+            if (std::getenv("PS2_VU_REQUIRE_PROGRAMS") && ps2_vu_static::available())
+            {
+                std::printf("    %u of %zu entries ran with static timing\n", checked, entries.size());
+                t.IsTrue(checked != 0u, "some entries run with static timing");
+            }
         });
 
         tc.Run("a recording notes where register jumps land", [](TestCase &t)

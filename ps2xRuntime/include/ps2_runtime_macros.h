@@ -788,4 +788,32 @@ static inline void Ps2SetGprLow64(R5900Context *ctx, int reg, __m128i new_low)
             ctx_ptr->r[reg_idx] = (val);   \
     } while (0)
 
+// At the head of a copy loop (see copy_loop_analyzer.h in ps2xRecomp): does all
+// the iterations but the last with one memcpy, so that the last one leaves the
+// registers as the loop would. Only for plain RAM that does not overlap, and
+// only as many iterations as pass without an event for the EE: the cycles are
+// charged as if each had run.
+template <int Source, int Dest, int Counter, uint32_t Step, uint32_t Width>
+static inline void Ps2SkipCopyLoop(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
+{
+    const int64_t left = GPR_S64(ctx, Counter);
+    if (left <= 2 || left > static_cast<int64_t>(PS2_RAM_SIZE / Step))
+        return;
+    const uint32_t source = GPR_U32(ctx, Source);
+    const uint32_t dest = GPR_U32(ctx, Dest);
+    const uint32_t whole = static_cast<uint32_t>(left) * Step;
+    const uint32_t from = source & 0x1FFFFFFFu;
+    const uint32_t to = dest & 0x1FFFFFFFu;
+    if (((source | dest) & (Width - 1u)) != 0u ||
+        !(PS2_DIRECT_RAM(source, whole) || PS2_MIRROR_RAM(source, whole)) ||
+        !(PS2_DIRECT_RAM(dest, whole) || PS2_MIRROR_RAM(dest, whole)) ||
+        (from < to + whole && to < from + whole))
+        return;
+    const uint32_t count = runtime->chargeQuietCheckpoints(static_cast<uint32_t>(left) - 1u);
+    std::memcpy(rdram + to, rdram + from, static_cast<size_t>(count) * Step);
+    SET_GPR_S32(ctx, Source, source + count * Step);
+    SET_GPR_S32(ctx, Dest, dest + count * Step);
+    SET_GPR_S32(ctx, Counter, static_cast<uint32_t>(left) - count);
+}
+
 #endif // PS2_RUNTIME_MACROS_H

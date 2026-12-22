@@ -327,6 +327,57 @@ void register_code_generator_tests()
                  "constant RDRAM SW should not go through WRITE32 address classification");
     });
 
+    tc.Run("struct copy loops start with a call that does all but the last iteration", [](TestCase &t) {
+        // DQ8's 0x2FFF80: 594 bytes, two at a time.
+        const auto loopAt = [](uint32_t head) {
+            Instruction branch = makeIType(head + 0x18, OPCODE_BGTZ, 4, 0, static_cast<uint16_t>(-7));
+            branch.isBranch = true;
+            branch.hasDelaySlot = true;
+            return std::vector<Instruction>{
+                makeAddiu(head - 4, 4, 0, 0x129),
+                makeIType(head + 0x00, OPCODE_LB, 6, 3, 0),
+                makeAddiu(head + 0x04, 4, 4, 0xFFFF),
+                makeIType(head + 0x08, OPCODE_LB, 6, 2, 1),
+                makeIType(head + 0x0C, OPCODE_SB, 5, 3, 0),
+                makeIType(head + 0x10, OPCODE_SB, 5, 2, 1),
+                makeAddiu(head + 0x14, 6, 6, 2),
+                branch,
+                makeAddiu(head + 0x1C, 5, 5, 2),
+            };
+        };
+        Function func;
+        func.name = "copy_loop";
+        func.start = 0x5000;
+        func.end = 0x5024;
+        func.isRecompiled = true;
+
+        const auto generate = [&](const std::vector<Instruction> &instructions) {
+            CodeGenerator gen({}, {});
+            return gen.generateFunction(func, instructions, false);
+        };
+        const std::string generated = generate(loopAt(0x5004));
+        printGeneratedCode("struct copy loops start with a call that does all but the last iteration", generated);
+        t.IsTrue(generated.find("label_5004:\n    Ps2SkipCopyLoop<6, 5, 4, 2, 1>(rdram, ctx, runtime);\n") != std::string::npos,
+                 "the copy should be skipped at the loop head");
+        t.IsTrue(generated.find("goto label_5004;") != std::string::npos,
+                 "the loop itself should stay for the last iteration");
+
+        const auto unchanged = [&](size_t index, uint16_t immediate, const char *why) {
+            std::vector<Instruction> instructions = loopAt(0x5004);
+            instructions[index].immediate = immediate;
+            instructions[index].simmediate = signExtend16(immediate);
+            t.IsTrue(generate(instructions).find("Ps2SkipCopyLoop") == std::string::npos, why);
+        };
+        unchanged(2, 0xFFFE, "a counter that steps by two is another loop");
+        unchanged(5, 2, "a store at another offset is not a copy");
+        unchanged(6, 4, "a source that skips bytes is not a copy");
+        unchanged(8, 1, "a destination that repeats bytes is not a copy");
+        std::vector<Instruction> instructions = loopAt(0x5004);
+        instructions[5].rt = 7;
+        t.IsTrue(generate(instructions).find("Ps2SkipCopyLoop") == std::string::npos,
+                 "a store of something that wasn't loaded is not a copy");
+    });
+
     tc.Run("known GIF DMA MMIO sequence emits native kick helper", [](TestCase &t) {
         Function func;
         func.name = "gif_dma_kick";

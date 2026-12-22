@@ -753,14 +753,14 @@ namespace
         bool abe = false, pabe = false, fba = false, zmask = false;
         uint8_t asel = 0, bsel = 0, csel = 0, dsel = 0, fix = 0;
         uint32_t fbmsk = 0;
-        Surface frameSurface, zSurface, zNibbleSurface;
+        Surface frameSurface, zSurface;
         bool fastFrame = false, fastZ = false;
         // The sprite fast path (drawSpriteFast) applies: every pixel passes
         // the alpha, destination alpha and depth tests and writes all of
         // RGBA, blending (if at all) as Cs*As + Cd*(1-As).
         bool simple = false;
         // How the fast path writes depth: none (ZMASK), through zSurface, or
-        // like WriteZ24 (also the P4HH nibble at the CT32 address).
+        // like WriteZ24 (the low 24 bits, whole columns at once).
         enum ZWrite : uint8_t { ZNone, ZSurface, ZWriteZ24 } zWrite = ZNone;
 
         inline uint32_t readFrameAt(int x, int y, uint32_t pix) const
@@ -1075,11 +1075,11 @@ namespace
         pipe.fbmsk = ctx.frame.fbmsk;
         pipe.zmask = ctx.zbuf.zmask;
         // Direct addressing where it does exactly what the GSMem functions
-        // do. Not for Z24: WriteZ24 also writes the P4HH nibble.
+        // do. Z24 has its own way (ZWriteZ24).
         pipe.fastFrame = writableKind(pixelKindOf(pipe.fpsm)) && pipe.frameSurface.setup(pipe.fpsm, pipe.fbp, pipe.fbw);
         const bool zSurface = writableKind(pixelKindOf(pipe.zpsm)) && pipe.zSurface.setup(pipe.zpsm, pipe.zbp, pipe.fbw);
         pipe.fastZ = pipe.zpsm != GS_PSM_Z24 && zSurface;
-        const bool z24 = pipe.zpsm == GS_PSM_Z24 && zSurface && pipe.zNibbleSurface.setup(GS_PSM_T4HH, pipe.zbp, pipe.fbw);
+        const bool z24 = pipe.zpsm == GS_PSM_Z24 && zSurface;
 
         pipe.zWrite = pipe.zmask ? PixelPipe::ZNone : pipe.fastZ ? PixelPipe::ZSurface : PixelPipe::ZWriteZ24;
         const bool standardBlend = !pipe.pabe && pipe.asel == 0 && pipe.bsel == 1 && pipe.csel == 0 && pipe.dsel == 1;
@@ -1321,7 +1321,7 @@ namespace
     // x alone is worked out once instead of once per row.
     struct SpriteColumns
     {
-        std::vector<SurfaceRow::Column> frame, z, nibble, tex0, tex1;
+        std::vector<SurfaceRow::Column> frame, z, tex0, tex1;
         std::vector<int> u0;
         std::vector<uint32_t> wx;
         // pair[i]: pixels i and i+1 are adjacent 32-bit words in the frame
@@ -1562,8 +1562,6 @@ namespace
         pagesOf(0u, pipe.frameSurface);
         if constexpr (ZW != PixelPipe::ZNone)
             pagesOf(2u, pipe.zSurface);
-        if constexpr (ZW == PixelPipe::ZWriteZ24)
-            pagesOf(4u, pipe.zNibbleSurface);
         if constexpr (Tex)
         {
             pagesOf(6u, sampler.surface);
@@ -1586,8 +1584,6 @@ namespace
             cols.frame.resize(n);
             if constexpr (ZW != PixelPipe::ZNone)
                 cols.z.resize(n);
-            if constexpr (ZW == PixelPipe::ZWriteZ24)
-                cols.nibble.resize(n);
             if constexpr (Tex)
             {
                 cols.tex0.resize(n);
@@ -1608,8 +1604,6 @@ namespace
                 cols.frame[i] = SurfaceRow::column(pipe.frameSurface, static_cast<uint32_t>(x));
                 if constexpr (ZW != PixelPipe::ZNone)
                     cols.z[i] = SurfaceRow::column(pipe.zSurface, static_cast<uint32_t>(x));
-                if constexpr (ZW == PixelPipe::ZWriteZ24)
-                    cols.nibble[i] = SurfaceRow::column(pipe.zNibbleSurface, static_cast<uint32_t>(x));
                 if constexpr (Tex)
                 {
                     const float tx = (static_cast<float>(x - span.unclippedX0) + 0.5f) / span.spriteW;
@@ -1729,14 +1723,13 @@ namespace
                 colFill = false;
             if constexpr (ZW == PixelPipe::ZWriteZ24)
             {
-                colFill = colFill && surfaceColumns16(pipe.zSurface) && surfaceColumns16(pipe.zNibbleSurface);
+                colFill = colFill && surfaceColumns16(pipe.zSurface);
                 if (colFill)
                 {
-                    uint32_t flo, fhi, zlo, zhi, nlo, nhi;
+                    uint32_t flo, fhi, zlo, zhi;
                     surfacePageSpan(pipe.frameSurface, span.drawX0, span.drawY0, span.drawX1, span.drawY1, flo, fhi);
                     surfacePageSpan(pipe.zSurface, span.drawX0, span.drawY0, span.drawX1, span.drawY1, zlo, zhi);
-                    surfacePageSpan(pipe.zNibbleSurface, span.drawX0, span.drawY0, span.drawX1, span.drawY1, nlo, nhi);
-                    colFill = !pageRangesOverlap(flo, fhi, zlo, zhi) && !pageRangesOverlap(flo, fhi, nlo, nhi);
+                    colFill = !pageRangesOverlap(flo, fhi, zlo, zhi);
                 }
             }
         }
@@ -1752,16 +1745,12 @@ namespace
                 {
                     const uint32_t color = pack32(span.r, span.g, span.b, span.a);
                     const uint32_t zval = span.z & 0x00FFFFFFu;
-                    const uint8_t nib = static_cast<uint8_t>((span.z & 0x0Fu) << 4);
-                    SurfaceRow fr[2], zr[2], nr[2];
+                    SurfaceRow fr[2], zr[2];
                     for (int j = 0; j < 2; ++j)
                     {
                         fr[j] = SurfaceRow(pipe.frameSurface, static_cast<uint32_t>(y + j));
                         if constexpr (ZW == PixelPipe::ZWriteZ24)
-                        {
                             zr[j] = SurfaceRow(pipe.zSurface, static_cast<uint32_t>(y + j));
-                            nr[j] = SurfaceRow(pipe.zNibbleSurface, static_cast<uint32_t>(y + j));
-                        }
                     }
                     auto putFrame = [&](uint32_t pix)
                     {
@@ -1775,15 +1764,13 @@ namespace
                         }
                         std::memcpy(p, &v, 4u);
                     };
-                    auto putZ = [&](uint32_t zpix, uint32_t npix)
+                    auto putZ = [&](uint32_t zpix)
                     {
                         uint8_t *const zp = vram + ((zpix * 4u) & (kMem - 4u));
                         uint32_t zold;
                         std::memcpy(&zold, zp, 4u);
                         const uint32_t zv = (zold & 0xFF000000u) | zval;
                         std::memcpy(zp, &zv, 4u);
-                        uint8_t &nibble = vram[(npix * 4u + 3u) & (kMem - 1u)];
-                        nibble = static_cast<uint8_t>((nibble & 0x0Fu) | nib);
                     };
                     size_t i = 0;
                     while (i < n)
@@ -1793,9 +1780,6 @@ namespace
                         {
                             // The column is one aligned 64-byte block
                             // (surfaceColumns16): fill it as 16 words.
-                            // The depth word keeps its top byte and the
-                            // nibble write touches only that byte's top
-                            // half, so the two orders give the same bytes.
                             const uint32_t fbase = fr[0].pixel(cols.frame[i]);
                             uint8_t *const fp = vram + ((fbase * 4u) & (kMem - 4u));
                             uint32_t words[16];
@@ -1814,18 +1798,11 @@ namespace
                             if constexpr (ZW == PixelPipe::ZWriteZ24)
                             {
                                 const uint32_t zbase = zr[0].pixel(cols.z[i]);
-                                const uint32_t nbase = nr[0].pixel(cols.nibble[i]);
                                 uint8_t *const zp = vram + ((zbase * 4u) & (kMem - 4u));
                                 std::memcpy(words, zp, sizeof(words));
                                 for (uint32_t k = 0; k < 16u; ++k)
                                     words[k] = (words[k] & 0xFF000000u) | zval;
                                 std::memcpy(zp, words, sizeof(words));
-                                uint8_t *const np = vram + ((nbase * 4u) & (kMem - 4u));
-                                std::memcpy(words, np, sizeof(words));
-                                const uint32_t nibWord = static_cast<uint32_t>(nib) << 24;
-                                for (uint32_t k = 0; k < 16u; ++k)
-                                    words[k] = (words[k] & 0x0FFFFFFFu) | nibWord;
-                                std::memcpy(np, words, sizeof(words));
                             }
                             i += 8u;
                         }
@@ -1835,7 +1812,7 @@ namespace
                             {
                                 putFrame(fr[j].pixel(cols.frame[i]));
                                 if constexpr (ZW == PixelPipe::ZWriteZ24)
-                                    putZ(zr[j].pixel(cols.z[i]), nr[j].pixel(cols.nibble[i]));
+                                    putZ(zr[j].pixel(cols.z[i]));
                             }
                             ++i;
                         }
@@ -1845,11 +1822,9 @@ namespace
                 }
             }
             const SurfaceRow frameRow(pipe.frameSurface, static_cast<uint32_t>(y));
-            SurfaceRow zRow, nibbleRow;
+            SurfaceRow zRow;
             if constexpr (ZW != PixelPipe::ZNone)
                 zRow = SurfaceRow(pipe.zSurface, static_cast<uint32_t>(y));
-            if constexpr (ZW == PixelPipe::ZWriteZ24)
-                nibbleRow = SurfaceRow(pipe.zNibbleSurface, static_cast<uint32_t>(y));
 
             SurfaceRow row0, row1;
             uint32_t wy = 0u;
@@ -1895,28 +1870,21 @@ namespace
                     std::memcpy(&zold, zptr, 4u);
                     const uint32_t zvalue = (zold & 0xFF000000u) | (span.z & 0x00FFFFFFu);
                     std::memcpy(zptr, &zvalue, 4u);
-                    uint8_t &nibble = vram[(nibbleRow.pixel(cols.nibble[i]) * 4u + 3u) & (kMem - 1u)];
-                    nibble = static_cast<uint8_t>((nibble & ~(0x0Fu << 4)) | ((span.z & 0x0Fu) << 4));
                 }
                 else
                 {
                     (void)i;
                 }
             };
-            // Byte offset of the 32-bit word pixel i's depth write touches
-            // (the nibble's word for the second write of ZWriteZ24).
-            auto zWord = [&](size_t i, bool nibble) -> uint32_t
+            // Byte offset of the 32-bit word pixel i's depth write touches.
+            auto zWord = [&](size_t i) -> uint32_t
             {
-                if constexpr (ZW == PixelPipe::ZWriteZ24)
-                    if (nibble)
-                        return (nibbleRow.pixel(cols.nibble[i]) * 4u) & (kMem - 4u);
                 if constexpr (ZW != PixelPipe::ZNone)
                 {
                     const uint32_t pix = zRow.pixel(cols.z[i]);
                     return pipe.zSurface.kind == PixelKind::P16 ? ((pix * 2u) & (kMem - 4u)) : ((pix * 4u) & (kMem - 4u));
                 }
                 (void)i;
-                (void)nibble;
                 return 0u;
             };
 
@@ -2012,11 +1980,7 @@ namespace
                     {
                         // Writing pixel i+1's colour before pixel i's depth
                         // is only the same where they touch different words.
-                        const uint32_t zi = zWord(i, false) & ~7u;
-                        bool clash = zi == pairOffset;
-                        if constexpr (ZW == PixelPipe::ZWriteZ24)
-                            clash = clash || (zWord(i, true) & ~7u) == pairOffset;
-                        pairHere = !clash;
+                        pairHere = (zWord(i) & ~7u) != pairOffset;
                     }
                 }
 #if defined(__aarch64__)
@@ -2110,8 +2074,6 @@ namespace
                     std::memcpy(pptr, &pair, 8u);
                     if constexpr (ZW == PixelPipe::ZWriteZ24)
                     {
-                        // The 24-bit depth and the nibble write different
-                        // bits, so both depth words may go first.
                         if (zPairs && columnsPair(cols.z[i], cols.z[i + 1u]))
                         {
                             uint8_t *const zptr = vram + ((zRow.pixel(cols.z[i]) * 4u) & (kMem - 8u));
@@ -2120,11 +2082,6 @@ namespace
                             const uint64_t z = span.z & 0x00FFFFFFu;
                             const uint64_t zvalue = (zold & 0xFF000000FF000000ull) | z | (z << 32);
                             std::memcpy(zptr, &zvalue, 8u);
-                            for (size_t k = i; k <= i + 1u; ++k)
-                            {
-                                uint8_t &nibble = vram[(nibbleRow.pixel(cols.nibble[k]) * 4u + 3u) & (kMem - 1u)];
-                                nibble = static_cast<uint8_t>((nibble & ~(0x0Fu << 4)) | ((span.z & 0x0Fu) << 4));
-                            }
                         }
                         else
                         {
@@ -3117,6 +3074,45 @@ namespace
         return pages;
     }
 
+    // For each page, which thread writes what of it, as a number that is the
+    // same only when it is the same (see ownsRow). The threads keep their
+    // order on a page without waiting for each other as long as it doesn't
+    // change: the same rows of the same format.
+    using PageOwners = std::array<uint16_t, 512>;
+
+    void addRectOwners(PageOwners &owners, uint32_t psm, uint32_t bp, uint32_t bw, int y0, int y1, const PageSet &pages, int bands)
+    {
+        const GSMem::SwizzleTable swizzle = GSMem::GetSwizzleTable(psm);
+        const uint32_t pagesPerRow = swizzle.table ? (bw * 64u) / swizzle.pageWidth : 0u;
+        if (pagesPerRow == 0u)
+            return;
+        // The 24-bit formats lie as the 32-bit ones.
+        const uint32_t format = psm == GS_PSM_CT24 ? GS_PSM_CT32 : psm == GS_PSM_Z24 ? GS_PSM_Z32 : psm;
+        const uint32_t pageRows = swizzle.pageHeight / 8u;
+        for (uint32_t py = static_cast<uint32_t>(std::max(y0, 0)) / swizzle.pageHeight; py <= static_cast<uint32_t>(std::max(y1, 0)) / swizzle.pageHeight; ++py)
+        {
+            const uint16_t owner = static_cast<uint16_t>(1u + (format & 63u) + (((py * pageRows) % static_cast<uint32_t>(bands)) << 7u));
+            for (uint32_t px = 0u; px < pagesPerRow; ++px)
+            {
+                const uint32_t page = (bp / 32u + py * pagesPerRow + px) & 511u;
+                if (pages[page])
+                    owners[page] = owner;
+            }
+        }
+    }
+
+    // What rectPages gives, with the owners of each page in `owners`.
+    PageSet rectPages(const GSDrawState &state, int x0, int y0, int x1, int y1, PageOwners &owners, int bands)
+    {
+        const auto &ctx = state.context;
+        const uint32_t fbw = std::max<u32>(ctx.frame.fbw, 1u);
+        const PageSet depth = rectPages(state, x0, y0, x1, y1, false, true);
+        const PageSet frame = rectPages(state, x0, y0, x1, y1, true, false);
+        addRectOwners(owners, ctx.zbuf.psm, GSInternal::framePageBaseToBlock(ctx.zbuf.zbp), fbw, y0, y1, depth, bands);
+        addRectOwners(owners, ctx.frame.psm, GSInternal::framePageBaseToBlock(ctx.frame.fbp), fbw, y0, y1, frame, bands);
+        return frame | depth;
+    }
+
     // Pages a primitive may write: its bounding box, inside the scissor.
     PageSet targetPages(const GSPrimitiveBatch &batch, bool frame = true, bool depth = true)
     {
@@ -3856,7 +3852,7 @@ namespace
 {
     // write(x, y, value) for one transfer's destination: the GSMem write
     // function, or direct addressing where Surface does exactly the same
-    // (not Z24: WriteZ24 also writes the P4HH nibble).
+    // (not Z24).
     struct UploadWriter
     {
         using Fn = void (*)(uint8_t *, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t);
@@ -5329,6 +5325,24 @@ struct GSCpuBackend::RasterThreads
         return need;
     }
 
+    // The jobs that wrote these pages with the rows dealt otherwise: their
+    // threads aren't the ones that write them next.
+    uint64_t otherWritersOf(const PageSet &pages, const PageOwners &owners) const
+    {
+        uint64_t need = 0u;
+        for (size_t p = pages._Find_first(); p < pages.size(); p = pages._Find_next(p))
+            if (lastOwners[p] != owners[p])
+                need = std::max(need, lastWrite[p]);
+        return need;
+    }
+
+    // Once a job that writes them is filled in.
+    void setOwners(const PageSet &pages, const PageOwners &owners)
+    {
+        for (size_t p = pages._Find_first(); p < pages.size(); p = pages._Find_next(p))
+            lastOwners[p] = owners[p];
+    }
+
     uint64_t usersOf(const PageSet &pages)
     {
         closeRun();
@@ -5338,6 +5352,60 @@ struct GSCpuBackend::RasterThreads
         for (size_t p = pages._Find_first(); p < pages.size(); p = pages._Find_next(p))
             need = std::max({need, lastWrite[p], lastRead[p]});
         return need;
+    }
+
+    // Whether another thread would write some block of this transfer than the
+    // one that writes it for an earlier transfer of the same pending job:
+    // nothing orders the two then. DQ8 uploads a texture and, over its unused
+    // end, the palettes of its characters.
+    bool uploadClashes(const GSTransferCommand &transfer) const
+    {
+        return !forUploadBlocks(transfer, [&](uint32_t block, uint32_t owner) {
+            return uploadOwners[block] >> 8u != uploadSerial || (uploadOwners[block] & 0xffu) == owner;
+        });
+    }
+
+    void addUpload(const GSTransferCommand &transfer)
+    {
+        forUploadBlocks(transfer, [&](uint32_t block, uint32_t owner) {
+            uploadOwners[block] = uploadSerial << 8u | owner;
+            return true;
+        });
+    }
+
+    // Calls check(block, owner) for each 256-byte block of a transfer until
+    // that is false. `owner` tells which threads write which of its rows.
+    template <class Check>
+    bool forUploadBlocks(const GSTransferCommand &transfer, Check &&check) const
+    {
+        const auto &bitblt = transfer.bitbltbuf;
+        const GSMem::SwizzleTable swizzle = GSMem::GetSwizzleTable(bitblt.dpsm);
+        if (!swizzle.table)
+            return false;
+        if (transfer.trxreg.rrw == 0u || transfer.trxreg.rrh == 0u)
+            return true;
+        const uint32_t pagePixels = swizzle.pageWidth * swizzle.pageHeight;
+        const uint32_t blockPixels = pagePixels / 32u;
+        const uint32_t blockHeight = blockPixels <= 128u ? 8u : 16u;
+        const uint32_t blockWidth = blockPixels / blockHeight;
+        const u16 *const table = swizzle.table + (bitblt.dbp % 32u) * pagePixels;
+        const uint32_t pagesPerRow = std::max<uint32_t>(bitblt.dbw, 1u) * 64u / swizzle.pageWidth;
+        const uint32_t x0 = transfer.trxpos.dsax, x1 = x0 + transfer.trxreg.rrw - 1u;
+        const uint32_t y0 = transfer.trxpos.dsay, y1 = y0 + transfer.trxreg.rrh - 1u;
+        for (uint32_t by = y0 / blockHeight; by <= y1 / blockHeight; ++by)
+        {
+            const uint32_t y = by * blockHeight;
+            const uint32_t owner = (blockHeight == 8u ? 0u : 64u) + (y / 8u) % static_cast<uint32_t>(threads.size());
+            for (uint32_t bx = x0 / blockWidth; bx <= x1 / blockWidth; ++bx)
+            {
+                const uint32_t x = bx * blockWidth;
+                const uint32_t page = bitblt.dbp / 32u + (y / swizzle.pageHeight) * pagesPerRow + x / swizzle.pageWidth;
+                const uint32_t pixel = page * pagePixels + table[(y % swizzle.pageHeight) * swizzle.pageWidth + x % swizzle.pageWidth];
+                if (!check((pixel / blockPixels) % kBlocks, owner))
+                    return false;
+            }
+        }
+        return true;
     }
 
     // The slot for the next job, once every thread is past its last use.
@@ -5421,15 +5489,17 @@ struct GSCpuBackend::RasterThreads
             return false;
         int x0, y0, x1, y1;
         const bool visible = targetRect(batch, x0, y0, x1, y1);
-        const PageSet writes = visible ? rectPages(batch.state, x0, y0, x1, y1) : PageSet{};
+        PageOwners owners;
+        const PageSet writes = visible ? rectPages(batch.state, x0, y0, x1, y1, owners, static_cast<int>(threads.size())) : PageSet{};
         const PageSet more = writes & ~runWrites;
         if (more.any())
         {
             if ((more & runReads).any())
                 return false; // may sample what it draws
-            const uint64_t readers = publishedReadersOf(more);
-            if (readers > job.after && !isDone(readers))
-                job.after = readers;
+            const uint64_t before = std::max(publishedReadersOf(more), otherWritersOf(more, owners));
+            if (before > job.after && !isDone(before))
+                job.after = before;
+            setOwners(more, owners);
             runWrites |= more;
         }
         addPrimitive(job, batch, visible, x0, y0, x1, y1);
@@ -5480,6 +5550,10 @@ struct GSCpuBackend::RasterThreads
     }
 
     static constexpr size_t kRingSize = 512u;
+    static constexpr uint32_t kBlocks = 16384u;
+    // Per block, the pending upload that writes it last and how.
+    std::vector<uint32_t> uploadOwners = std::vector<uint32_t>(kBlocks);
+    uint32_t uploadSerial = 1u;
     static constexpr uint64_t kAnnounceEvery = 64u;
     std::vector<std::vector<uint8_t>> spareUploads;
     std::vector<Job> ring;
@@ -5501,6 +5575,7 @@ struct GSCpuBackend::RasterThreads
     bool runOpen = false;
     PageSet runReads, runWrites;
     std::array<uint64_t, 512> lastWrite{}, lastRead{};
+    PageOwners lastOwners{}; // of the last job that writes it
     uint64_t drainEpoch = 0u;
     // Tells a presentation snapshot taken from another RasterThreads apart.
     const uint64_t instance = nextInstance();
@@ -5550,7 +5625,8 @@ void GSCpuBackend::EnqueuePrimitive(const GSPrimitiveBatch &batch)
 
     int x0, y0, x1, y1;
     const bool visible = targetRect(batch, x0, y0, x1, y1);
-    const PageSet target = visible ? rectPages(state, x0, y0, x1, y1) : PageSet{};
+    PageOwners owners;
+    const PageSet target = visible ? rectPages(state, x0, y0, x1, y1, owners, static_cast<int>(m_threadCount)) : PageSet{};
     PageSet source;
     if (state.prim.tme)
         source = sourcePages(state);
@@ -5559,8 +5635,10 @@ void GSCpuBackend::EnqueuePrimitive(const GSPrimitiveBatch &batch)
     // jobs (typically the next frame clearing the buffer the last one is
     // still being copied from): the raster threads wait for those jobs
     // themselves, so the game can go on with the next frame. Jobs writing the
-    // same pixels draw each row before this one anyway.
-    uint64_t after = m_threads->readersOf(target);
+    // same pixels draw each row before this one anyway, unless another thread
+    // has it now.
+    uint64_t after = std::max(m_threads->readersOf(target), m_threads->otherWritersOf(target, owners));
+    m_threads->setOwners(target, owners);
     bool clutLater = false;
     if (state.prim.tme)
     {
@@ -5678,6 +5756,8 @@ bool GSCpuBackend::QueueUploadIfBusy(const uint8_t *data, uint32_t sizeBytes)
                             m_transferState.copiedPixels != 0u;
     if (!continuing)
     {
+        if (m_pendingUpload.active && m_threads->uploadClashes(m_transfer))
+            FlushPendingUploadUnlocked();
         const PageSet pages = transferPages(m_transfer.bitbltbuf.dbp, m_transfer.bitbltbuf.dbw, m_transfer.bitbltbuf.dpsm,
                                             m_transfer.trxpos.dsax, m_transfer.trxpos.dsay,
                                             m_transfer.trxreg.rrw, m_transfer.trxreg.rrh);
@@ -5692,7 +5772,9 @@ bool GSCpuBackend::QueueUploadIfBusy(const uint8_t *data, uint32_t sizeBytes)
                 m_pendingUpload.data = m_threads->takeSpareUpload();
             m_pendingUpload.segments.clear();
             m_pendingUpload.after = 0u;
+            m_threads->uploadSerial = m_threads->uploadSerial % 0xffffffu + 1u;
         }
+        m_threads->addUpload(m_transfer);
         m_pendingUpload.after = std::max(m_pendingUpload.after, users);
         GSUploadSegment segment;
         segment.transfer = m_transfer;

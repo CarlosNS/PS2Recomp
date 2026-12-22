@@ -103,19 +103,28 @@ void GifArbiter::drain()
     if (!m_processFn)
         return;
 
-    std::stable_sort(m_queue.begin(), m_queue.end(),
-                     [](const GifArbiterPacket &a, const GifArbiterPacket &b)
-                     {
-                         // DIRECTHL cannot preempt PATH3 IMAGE transfers.
-                         if (a.path2DirectHl != b.path2DirectHl || a.path3Image != b.path3Image)
+    // Nearly always one path's packets, already in order.
+    bool ordered = true, image = false, directHl = false;
+    for (size_t i = 0; i < m_queue.size(); ++i)
+    {
+        ordered = ordered && (i == 0 || pathPriority(m_queue[i - 1].pathId) <= pathPriority(m_queue[i].pathId));
+        image = image || m_queue[i].path3Image;
+        directHl = directHl || m_queue[i].path2DirectHl;
+    }
+    if (!ordered || (image && directHl))
+        std::stable_sort(m_queue.begin(), m_queue.end(),
+                         [](const GifArbiterPacket &a, const GifArbiterPacket &b)
                          {
-                             if (a.path3Image && b.path2DirectHl)
-                                 return true;
-                             if (a.path2DirectHl && b.path3Image)
-                                 return false;
-                         }
-                         return pathPriority(a.pathId) < pathPriority(b.pathId);
-                     });
+                             // DIRECTHL cannot preempt PATH3 IMAGE transfers.
+                             if (a.path2DirectHl != b.path2DirectHl || a.path3Image != b.path3Image)
+                             {
+                                 if (a.path3Image && b.path2DirectHl)
+                                     return true;
+                                 if (a.path2DirectHl && b.path3Image)
+                                     return false;
+                             }
+                             return pathPriority(a.pathId) < pathPriority(b.pathId);
+                         });
 
     for (size_t i = 0; i < m_queue.size(); ++i)
     {

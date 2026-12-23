@@ -5,7 +5,9 @@
 #include "runtime/ee_scheduler.h"
 #include "runtime/ps2_save_state.h"
 
+#include <condition_variable>
 #include <map>
+#include <thread>
 
 namespace ps2_stubs
 {
@@ -63,7 +65,151 @@ namespace ps2_stubs
             g_lastCdError = lastError;
             g_nextPseudoLbn = nextLbn;
         }
-        const ps2x::save::Section g_discSection("disc", 1u, &serializeDisc);
+
+        // sceCdRead with its reading done on a thread of its own, as the drive
+        // does it: the game asks, and only sceCdSync waits. A read of a card is
+        // no small thing: far into a disc image on exFAT a TrimUI Smart Pro
+        // took over half a second, and with it the whole game. The guest's
+        // memory changes on its own thread, when it learns that the read is
+        // over.
+        class DiscReader
+        {
+        public:
+            ~DiscReader()
+            {
+                {
+                    std::lock_guard lock(m_mutex);
+                    m_quit = true;
+                }
+                m_wake.notify_all();
+                if (m_thread.joinable())
+                    m_thread.join();
+            }
+
+            // Guest thread, with no read under way.
+            void start(std::filesystem::path path, uint64_t offsetBytes, uint8_t *destination, size_t byteCount)
+            {
+                std::unique_lock lock(m_mutex);
+                m_path = std::move(path);
+                m_offset = offsetBytes;
+                m_destination = destination;
+                m_bytes.resize(byteCount);
+                m_state = State::Asked;
+                m_waiter = nullptr;
+                ++m_token;
+                if (!m_thread.joinable())
+                    m_thread = std::thread([this] { run(); });
+                lock.unlock();
+                m_wake.notify_all();
+            }
+
+            [[nodiscard]] bool underWay() const
+            {
+                std::lock_guard lock(m_mutex);
+                return m_state != State::Idle;
+            }
+
+            // Hands the data over if it is there within `patience`.
+            bool finish(std::chrono::microseconds patience)
+            {
+                std::unique_lock lock(m_mutex);
+                if (m_state == State::Idle)
+                    return true;
+                if (!m_done.wait_for(lock, patience, [this] { return m_state == State::Read; }))
+                    return false;
+                handOver();
+                return true;
+            }
+
+            void finish()
+            {
+                std::unique_lock lock(m_mutex);
+                if (m_state == State::Idle)
+                    return;
+                m_done.wait(lock, [this] { return m_state == State::Read; });
+                handOver();
+            }
+
+            // False: it is over already. True: the event comes for the token.
+            bool tellWhenRead(EeScheduler &scheduler, uint64_t &token)
+            {
+                std::lock_guard lock(m_mutex);
+                if (m_state != State::Asked)
+                    return false;
+                m_waiter = &scheduler;
+                token = m_token;
+                return true;
+            }
+
+        private:
+            enum class State
+            {
+                Idle,
+                Asked,
+                Read,
+            };
+
+            void handOver()
+            {
+                ps2GuestMemoryAboutToChange(m_destination, m_bytes.size());
+                std::memcpy(m_destination, m_bytes.data(), m_bytes.size());
+                g_lastCdError = m_ok ? 0 : -1;
+                m_state = State::Idle;
+            }
+
+            void run()
+            {
+                std::unique_lock lock(m_mutex);
+                for (;;)
+                {
+                    m_wake.wait(lock, [this] { return m_quit || m_state == State::Asked; });
+                    if (m_quit)
+                        return;
+                    lock.unlock();
+                    // Nobody else touches these while it is asked for.
+                    const bool ok = readHostBytes(m_path, m_offset, m_bytes.data(), m_bytes.size());
+                    lock.lock();
+                    m_ok = ok;
+                    m_state = State::Read;
+                    m_done.notify_all();
+                    if (m_waiter)
+                        m_waiter->postEvent(EeEvent{EeEventType::ExternalWake, kWaitType, m_token});
+                }
+            }
+
+        public:
+            static constexpr uint32_t kWaitType = 0x44495343u; // 'DISC'
+
+        private:
+            mutable std::mutex m_mutex;
+            std::condition_variable m_wake, m_done;
+            std::thread m_thread;
+            std::filesystem::path m_path;
+            uint64_t m_offset = 0u;
+            uint8_t *m_destination = nullptr;
+            std::vector<uint8_t> m_bytes;
+            State m_state = State::Idle;
+            EeScheduler *m_waiter = nullptr;
+            uint64_t m_token = 0u;
+            bool m_ok = false, m_quit = false;
+        };
+        DiscReader g_discReader;
+
+        // PS2X_DISC_THREAD=0: the game's thread reads, to compare.
+        bool discThreadUsed()
+        {
+            static const bool used = [] {
+                const char *value = std::getenv("PS2X_DISC_THREAD");
+                return !value || std::strcmp(value, "0") != 0;
+            }();
+            return used;
+        }
+
+        const char *discBusy(uint64_t)
+        {
+            return g_discReader.underWay() ? "the disc is being read" : nullptr;
+        }
+        const ps2x::save::Section g_discSection("disc", 1u, &serializeDisc, &discBusy);
 
         uint64_t currentCdStreamTick(PS2Runtime *runtime)
         {
@@ -207,6 +353,7 @@ namespace ps2_stubs
 
     void resetCdStubState()
     {
+        g_discReader.finish();
         g_cdFilesByKey.clear();
         g_nextPseudoLbn = kCdPseudoLbnStart;
         g_lastCdError = 0;
@@ -288,8 +435,16 @@ namespace ps2_stubs
                 return true;
             }
 
+            std::filesystem::path path;
+            uint64_t offsetBytes = 0u;
+            if (runtime != nullptr && discThreadUsed() && locateCdSectors(args.lbn, args.sectors, path, offsetBytes))
+            {
+                g_discReader.start(std::move(path), offsetBytes, rdram + offset, bytes);
+                return true;
+            }
             return readCdSectors(args.lbn, args.sectors, rdram + offset, bytes);
         };
+        g_discReader.finish(); // the drive reads one thing at a time
 
         CdReadArgs selected{a0, a1, a2, "a0/a1/a2"};
         bool ok = tryRead(selected);
@@ -373,11 +528,33 @@ namespace ps2_stubs
 
     void sceCdSync(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
     {
-        setReturnS32(ctx, 0); // 0 = completed/not busy
+        // Most reads are over by now, and worth no change of thread.
+        constexpr std::chrono::microseconds kPatience{500};
+        const bool blocking = (getRegU32(ctx, 4) & 1u) == 0u;
+        const bool finished = g_discReader.finish(blocking ? kPatience : std::chrono::microseconds{0});
+        setReturnS32(ctx, finished ? 0 : 1); // 0 = completed/not busy
+        if (finished || !blocking)
+        {
+            return;
+        }
+        uint64_t token = 0u;
+        const GuestThread *thread = runtime ? runtime->eeScheduler().currentThread() : nullptr;
+        if (thread && thread->invocations.empty() && g_discReader.tellWhenRead(runtime->eeScheduler(), token))
+        {
+            runtime->eeScheduler().waitExternal(EeWaitReason::External, DiscReader::kWaitType, token,
+                                                [](R5900Context &resumed)
+                                                {
+                                                    g_discReader.finish();
+                                                    setReturnS32(&resumed, 0);
+                                                });
+        }
+        g_discReader.finish();
+        setReturnS32(ctx, 0);
     }
 
     void sceCdGetError(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
     {
+        g_discReader.finish();
         setReturnS32(ctx, g_lastCdError);
     }
 
@@ -517,6 +694,7 @@ namespace ps2_stubs
     {
         uint32_t chainAddr = getRegU32(ctx, 4);
         bool ok = true;
+        g_discReader.finish();
 
         for (int i = 0; i < 64; ++i)
         {
@@ -776,6 +954,7 @@ namespace ps2_stubs
                 return;
             }
 
+            g_discReader.finish();
             for (;;)
             {
                 uint32_t remaining = state.requestedSectors - state.sectorsRead;

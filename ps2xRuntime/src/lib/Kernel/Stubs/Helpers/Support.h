@@ -555,6 +555,53 @@ namespace
         return true;
     }
 
+    // Any thread. Bytes past the end of the file are left at zero.
+    bool readHostBytes(const std::filesystem::path &path, uint64_t offsetBytes, uint8_t *dst, size_t byteCount)
+    {
+        std::memset(dst, 0, byteCount);
+#if defined(__unix__) || defined(__APPLE__)
+        // Disc reads come in thousands per second (streamed movies and
+        // audio): keep the files open and read with pread instead of
+        // building an ifstream (open, locale, close) for each one.
+        static std::mutex fdMutex;
+        static std::unordered_map<std::string, int> fds;
+        int fd = -1;
+        {
+            std::lock_guard<std::mutex> lock(fdMutex);
+            const std::string key = path.string();
+            auto it = fds.find(key);
+            if (it == fds.end())
+            {
+                const int opened = ::open(key.c_str(), O_RDONLY | O_CLOEXEC);
+                if (opened < 0)
+                    return false;
+                it = fds.emplace(key, opened).first;
+            }
+            fd = it->second;
+        }
+        size_t done = 0;
+        while (done < byteCount)
+        {
+            const ssize_t got = ::pread(fd, dst + done, byteCount - done, static_cast<off_t>(offsetBytes + done));
+            if (got < 0 && errno == EINTR)
+                continue;
+            if (got <= 0)
+                break;
+            done += static_cast<size_t>(got);
+        }
+        return true;
+#else
+        std::ifstream file(path, std::ios::binary);
+        if (!file.is_open())
+            return false;
+        file.seekg(static_cast<std::streamoff>(offsetBytes), std::ios::beg);
+        if (!file.good())
+            return false;
+        file.read(reinterpret_cast<char *>(dst), static_cast<std::streamsize>(byteCount));
+        return true;
+#endif
+    }
+
     bool readHostRange(const std::filesystem::path &path, uint64_t offsetBytes, uint8_t *dst, size_t byteCount)
     {
         if (!dst)
@@ -569,67 +616,13 @@ namespace
         }
 
         ps2GuestMemoryAboutToChange(dst, byteCount);
-        std::memset(dst, 0, byteCount);
-#if defined(__unix__) || defined(__APPLE__)
-        // Disc reads come in thousands per second (streamed movies and
-        // audio): keep the files open and read with pread instead of
-        // building an ifstream (open, locale, close) for each one.
-        // Same result: bytes past the end stay zero.
-        {
-            static std::mutex fdMutex;
-            static std::unordered_map<std::string, int> fds;
-            int fd = -1;
-            {
-                std::lock_guard<std::mutex> lock(fdMutex);
-                const std::string key = path.string();
-                auto it = fds.find(key);
-                if (it == fds.end())
-                {
-                    const int opened = ::open(key.c_str(), O_RDONLY | O_CLOEXEC);
-                    if (opened < 0)
-                    {
-                        g_lastCdError = -1;
-                        return false;
-                    }
-                    it = fds.emplace(key, opened).first;
-                }
-                fd = it->second;
-            }
-            size_t done = 0;
-            while (done < byteCount)
-            {
-                const ssize_t got = ::pread(fd, dst + done, byteCount - done, static_cast<off_t>(offsetBytes + done));
-                if (got < 0 && errno == EINTR)
-                    continue;
-                if (got <= 0)
-                    break;
-                done += static_cast<size_t>(got);
-            }
-            g_lastCdError = 0;
-            return true;
-        }
-#else
-        std::ifstream file(path, std::ios::binary);
-        if (!file.is_open())
-        {
-            g_lastCdError = -1;
-            return false;
-        }
-
-        file.seekg(static_cast<std::streamoff>(offsetBytes), std::ios::beg);
-        if (!file.good())
-        {
-            g_lastCdError = -1;
-            return false;
-        }
-
-        file.read(reinterpret_cast<char *>(dst), static_cast<std::streamsize>(byteCount));
-        g_lastCdError = 0;
-        return true;
-#endif
+        const bool ok = readHostBytes(path, offsetBytes, dst, byteCount);
+        g_lastCdError = ok ? 0 : -1;
+        return ok;
     }
 
-    bool readCdSectors(uint32_t lbn, uint32_t sectors, uint8_t *dst, size_t byteCount)
+    // Where the sectors are on this machine.
+    bool locateCdSectors(uint32_t lbn, uint32_t sectors, std::filesystem::path &path, uint64_t &offsetBytes)
     {
         for (const auto &[key, entry] : g_cdFilesByKey)
         {
@@ -639,28 +632,38 @@ namespace
                 continue;
             }
 
-            const uint64_t relativeLbn = static_cast<uint64_t>(lbn - entry.baseLbn);
-            const uint64_t offset = entry.hostOffsetBytes + relativeLbn * kCdSectorSize;
-            return readHostRange(entry.hostPath, offset, dst, byteCount);
+            path = entry.hostPath;
+            offsetBytes = entry.hostOffsetBytes + static_cast<uint64_t>(lbn - entry.baseLbn) * kCdSectorSize;
+            return true;
         }
 
-        const std::filesystem::path cdImage = getCdImagePath();
-        if (!cdImage.empty())
+        path = getCdImagePath();
+        if (path.empty())
         {
-            uint64_t totalSectors = 0;
-            if (tryGetCdImageTotalSectors(totalSectors))
-            {
-                const uint64_t start = static_cast<uint64_t>(lbn);
-                const uint64_t end = start + static_cast<uint64_t>(sectors);
-                if (start >= totalSectors || end > totalSectors)
-                {
-                    g_lastCdError = -1;
-                    return false;
-                }
-            }
+            return false;
+        }
+        uint64_t totalSectors = 0;
+        if (tryGetCdImageTotalSectors(totalSectors) &&
+            (lbn >= totalSectors || static_cast<uint64_t>(lbn) + sectors > totalSectors))
+        {
+            return false;
+        }
+        offsetBytes = static_cast<uint64_t>(lbn) * kCdSectorSize;
+        return true;
+    }
 
-            const uint64_t offset = static_cast<uint64_t>(lbn) * kCdSectorSize;
-            return readHostRange(cdImage, offset, dst, byteCount);
+    bool readCdSectors(uint32_t lbn, uint32_t sectors, uint8_t *dst, size_t byteCount)
+    {
+        std::filesystem::path path;
+        uint64_t offset = 0;
+        if (locateCdSectors(lbn, sectors, path, offset))
+        {
+            return readHostRange(path, offset, dst, byteCount);
+        }
+        if (!getCdImagePath().empty())
+        {
+            g_lastCdError = -1;
+            return false;
         }
 
         std::cerr << "sceCdRead unresolved LBN 0x" << std::hex << lbn

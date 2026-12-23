@@ -60,7 +60,9 @@ struct GSThreadedBackend::Impl
     struct Run
     {
         GSDrawState state;
-        std::vector<GSRunPrimitive> primitives;
+        uint32_t corners = 3u; // of each
+        size_t first = 0u, count = 0u; // in the lot
+        size_t bytes = 0u;
     };
     struct Command
     {
@@ -72,7 +74,7 @@ struct GSThreadedBackend::Impl
         {
             return sizeof(Command) +
                    (op == Op::Upload ? uploadBytes()
-                    : op == Op::Run  ? std::get<Run>(data).primitives.size() * sizeof(GSRunPrimitive)
+                    : op == Op::Run  ? std::get<Run>(data).bytes
                                      : 0u);
         }
         size_t uploadBytes() const
@@ -80,6 +82,24 @@ struct GSThreadedBackend::Impl
             if (const auto *kept = std::get_if<GSKeptBytes>(&data))
                 return kept->size;
             return std::get<std::vector<uint8_t>>(data).size();
+        }
+    };
+
+    // Commands on their way from thread to thread, handed over whole: nothing
+    // in it moves, and its lists are filled again once the worker is done.
+    // The vertices of its runs lie together, those of a strip there once.
+    struct Lot
+    {
+        std::vector<Command> commands;
+        std::vector<GSVertex> vertices;
+        std::vector<uint32_t> firsts;
+        size_t bytes = 0u;
+        void clear()
+        {
+            commands.clear();
+            vertices.clear();
+            firsts.clear();
+            bytes = 0u;
         }
     };
 
@@ -128,12 +148,12 @@ struct GSThreadedBackend::Impl
             rethrow();
         }
         const size_t size = command.bytes();
-        staged.push_back(std::move(command));
-        stagedBytes += size;
+        staged.commands.push_back(std::move(command));
+        staged.bytes += size;
         // Handed over in groups: per-command locking and wakeups cost more
         // than the copies. An idle worker gets them at once.
-        if (flush || staged.size() >= kStageCommands ||
-            stagedBytes >= std::min(kStageBytes, capacity) || idle.load(std::memory_order_acquire))
+        if (flush || staged.commands.size() >= kStageCommands ||
+            staged.bytes >= std::min(kStageBytes, capacity) || idle.load(std::memory_order_acquire))
             publishStaged(flush);
     }
 
@@ -152,30 +172,52 @@ struct GSThreadedBackend::Impl
         }
         const int mode = std::fegetround();
         Run *run = nullptr;
-        if (!staged.empty() && staged.back().op == Op::Run && staged.back().rounding == mode)
+        if (!staged.commands.empty() && staged.commands.back().op == Op::Run && staged.commands.back().rounding == mode)
         {
-            run = &std::get<Run>(staged.back().data);
-            if (std::memcmp(&run->state, &batch.state, sizeof(batch.state)) != 0)
+            run = &std::get<Run>(staged.commands.back().data);
+            if (run->corners != batch.vertexCount ||
+                std::memcmp(&run->state, &batch.state, sizeof(batch.state)) != 0)
                 run = nullptr;
         }
         if (!run)
         {
-            staged.push_back({Op::Run, Run{}});
-            run = &std::get<Run>(staged.back().data);
+            run = &staged.commands.emplace_back(Op::Run).data.emplace<Run>();
             // Padding too, for the comparison.
             std::memcpy(&run->state, &batch.state, sizeof(batch.state));
-            if (spares.empty())
-                run->primitives.reserve(16u);
-            else
-            {
-                run->primitives = std::move(spares.back());
-                spares.pop_back();
-            }
-            stagedBytes += sizeof(Command);
+            run->corners = batch.vertexCount;
+            run->first = staged.firsts.size();
+            staged.bytes += sizeof(Command);
         }
-        run->primitives.push_back({batch.vertices, batch.vertexCount});
-        stagedBytes += sizeof(GSRunPrimitive);
-        if (stagedBytes >= std::min(kStageRunBytes, capacity) || idle.load(std::memory_order_acquire))
+        add(*run, batch.vertices.data(), false);
+    }
+
+    // The last command is the run of the submit before, unless it went to the
+    // worker or something else came in between.
+    bool submitMore(const GSVertex *vertices, uint32_t corners, bool goesOn)
+    {
+        std::lock_guard submitLock(submission);
+        if (staged.commands.empty() || staged.commands.back().op != Op::Run ||
+            staged.commands.back().rounding != std::fegetround() || failed.load(std::memory_order_acquire))
+            return false;
+        Run &run = std::get<Run>(staged.commands.back().data);
+        if (run.corners != corners)
+            return false;
+        add(run, vertices, goesOn);
+        return true;
+    }
+
+    // One more for the run at the end. Caller holds `submission`.
+    void add(Run &run, const GSVertex *vertices, bool goesOn)
+    {
+        const uint32_t end = static_cast<uint32_t>(staged.vertices.size());
+        const uint32_t shared = goesOn ? 2u : 0u;
+        staged.firsts.push_back(end - shared);
+        staged.vertices.insert(staged.vertices.end(), vertices + shared, vertices + run.corners);
+        ++run.count;
+        const size_t size = (run.corners - shared) * sizeof(GSVertex) + sizeof(uint32_t);
+        run.bytes += size;
+        staged.bytes += size;
+        if (staged.bytes >= std::min(kStageRunBytes, capacity) || idle.load(std::memory_order_acquire))
             publishStaged(false);
     }
 
@@ -191,17 +233,17 @@ struct GSThreadedBackend::Impl
             kept = nullptr;
         {
             std::lock_guard submitLock(submission);
-            Command *last = joining != 0u && !staged.empty() && staged.back().op == Op::Upload &&
-                            staged.back().uploadBytes() < joining ? &staged.back() : nullptr;
+            Command *last = joining != 0u && !staged.commands.empty() && staged.commands.back().op == Op::Upload &&
+                            staged.commands.back().uploadBytes() < joining ? &staged.commands.back() : nullptr;
             if (last)
             {
                 if (kept ? !joinKept(*last, *kept, data, size) : !std::holds_alternative<std::vector<uint8_t>>(last->data))
                     copyKept(*last);
                 if (auto *bytes = std::get_if<std::vector<uint8_t>>(&last->data))
                     bytes->insert(bytes->end(), data, data + size);
-                stagedBytes += size;
+                staged.bytes += size;
                 if (last->uploadBytes() >= joining &&
-                    (stagedBytes >= std::min(kStageBytes, capacity) || idle.load(std::memory_order_acquire)))
+                    (staged.bytes >= std::min(kStageBytes, capacity) || idle.load(std::memory_order_acquire)))
                     publishStaged(false);
                 return;
             }
@@ -210,7 +252,7 @@ struct GSThreadedBackend::Impl
                 // The rest comes next; an idle worker fetches it if not.
                 if (kept)
                 {
-                    staged.push_back({Op::Upload, GSKeptBytes{data, size, kept->version, kept->lease}});
+                    staged.commands.push_back({Op::Upload, GSKeptBytes{data, size, kept->version, kept->lease}});
                 }
                 else
                 {
@@ -219,9 +261,9 @@ struct GSThreadedBackend::Impl
                     if (!keptBackend)
                         bytes.reserve(joining);
                     bytes.assign(data, data + size);
-                    staged.push_back({Op::Upload, std::move(bytes)});
+                    staged.commands.push_back({Op::Upload, std::move(bytes)});
                 }
-                stagedBytes += staged.back().bytes();
+                staged.bytes += staged.commands.back().bytes();
                 return;
             }
         }
@@ -279,51 +321,48 @@ struct GSThreadedBackend::Impl
         return bytes <= kMostJoined ? bytes : 0u;
     }
 
-    // Caller holds `submission` and `mutex`. No reserve() for the exact size:
-    // behind a busy worker it would move everything already waiting each time.
-    void appendStaged()
+    // Caller holds `submission` and `mutex`.
+    void handOver()
     {
-        pending.insert(pending.end(), std::make_move_iterator(staged.begin()), std::make_move_iterator(staged.end()));
+        outstandingBytes += staged.bytes;
+        pendingCommands += staged.commands.size();
+        pending.push_back(std::move(staged));
+        staged = Lot{};
+        if (!spares.empty())
+        {
+            staged = std::move(spares.back());
+            spares.pop_back();
+        }
     }
 
     // The worker's side of publishStaged, when it is idle: nothing outstanding,
     // so no capacity to wait for. Caller holds `submission`, not `mutex`.
     void takeStaged()
     {
-        if (staged.empty())
+        if (staged.commands.empty())
             return;
         std::lock_guard lock(mutex);
-        appendStaged();
-        staged.clear();
-        outstandingBytes += stagedBytes;
-        stagedBytes = 0u;
+        handOver();
     }
 
     // Caller holds `submission`.
     void publishStaged(bool flush)
     {
-        if (staged.empty() && !flush)
+        if (staged.commands.empty() && !flush)
             return;
         std::unique_lock lock(mutex);
-        if (outstandingBytes != 0u && stagedBytes > capacity - std::min(capacity, outstandingBytes))
+        if (outstandingBytes != 0u && staged.bytes > capacity - std::min(capacity, outstandingBytes))
         {
             urgent = true;
             work.notify_one();
             progress.wait(lock, [&] {
                 return error || outstandingBytes == 0u ||
-                       stagedBytes <= capacity - std::min(capacity, outstandingBytes);
+                       staged.bytes <= capacity - std::min(capacity, outstandingBytes);
             });
         }
         rethrow();
-        if (pending.empty())
-            pending.swap(staged);
-        else
-            appendStaged();
-        staged.clear();
-        outstandingBytes += stagedBytes;
-        stagedBytes = 0u;
-        if (spares.empty())
-            spares.swap(returned);
+        if (!staged.commands.empty())
+            handOver();
         urgent = urgent || flush;
         work.notify_one();
     }
@@ -349,7 +388,7 @@ struct GSThreadedBackend::Impl
             std::rethrow_exception(error);
     }
 
-    void execute(Command &command)
+    void execute(Command &command, const Lot &lot)
     {
         // XGKICK submits while the VU has selected rounding toward zero.
         if (rounding != command.rounding)
@@ -363,7 +402,7 @@ struct GSThreadedBackend::Impl
         case Op::Run:
         {
             const auto &run = std::get<Run>(command.data);
-            runBackend->SubmitRun(run.state, run.primitives.data(), run.primitives.size());
+            runBackend->SubmitRun(run.state, {lot.vertices.data(), lot.firsts.data() + run.first, run.count, run.corners});
             break;
         }
         case Op::Transfer: backend->BeginTransfer(std::get<GSTransferCommand>(command.data)); break;
@@ -404,9 +443,8 @@ struct GSThreadedBackend::Impl
     {
         rounding = std::fegetround();
         ThreadNaming::SetCurrentThreadName("GSWorker");
-        std::vector<Command> batch;
+        std::vector<Lot> lots;
         std::vector<const GSPrimitiveBatch *> run;
-        std::vector<std::vector<GSRunPrimitive>> used;
         for (;;)
         {
             size_t bytes = 0u;
@@ -434,65 +472,70 @@ struct GSThreadedBackend::Impl
                     return;
                 // Batch small primitives without stranding a short final packet.
                 work.wait_for(lock, std::chrono::milliseconds(1), [&] {
-                    return stopping || urgent || pending.size() >= 64u || outstandingBytes >= kStageRunBytes;
+                    return stopping || urgent || pendingCommands >= 64u || outstandingBytes >= kStageRunBytes;
                 });
-                batch.swap(pending);
+                lots.swap(pending);
+                pendingCommands = 0u;
                 urgent = false;
             }
             try
             {
-                for (size_t index = 0u; index < batch.size(); ++index)
+                for (Lot &lot : lots)
                 {
-                    const auto &command = batch[index];
-                    // Consecutive primitives under one rounding mode go to the
-                    // backend as a run: DQ8 sends over a million a second.
-                    if (command.op == Op::Submit)
+                    std::vector<Command> &batch = lot.commands;
+                    for (size_t index = 0u; index < batch.size(); ++index)
                     {
-                        size_t end = index + 1u;
-                        while (end < batch.size() && batch[end].op == Op::Submit &&
-                               batch[end].rounding == command.rounding &&
-                               bytes + (end - index) * sizeof(Command) < kReleaseBytes)
-                            ++end;
-                        if (end - index > 1u)
+                        const auto &command = batch[index];
+                        // Consecutive primitives under one rounding mode go to the
+                        // backend as a run: DQ8 sends over a million a second.
+                        if (command.op == Op::Submit)
                         {
-                            if (rounding != command.rounding)
+                            size_t end = index + 1u;
+                            while (end < batch.size() && batch[end].op == Op::Submit &&
+                                   batch[end].rounding == command.rounding &&
+                                   bytes + (end - index) * sizeof(Command) < kReleaseBytes)
+                                ++end;
+                            if (end - index > 1u)
                             {
-                                std::fesetround(command.rounding);
-                                rounding = command.rounding;
-                            }
-                            run.clear();
-                            for (size_t i = index; i < end; ++i)
-                                run.push_back(&std::get<GSPrimitiveBatch>(batch[i].data));
-                            backend->SubmitMany(run.data(), run.size());
-                            for (size_t i = index; i < end; ++i)
-                                bytes += batch[i].bytes();
-                            index = end - 1u;
-                            if (bytes >= kReleaseBytes)
-                            {
+                                if (rounding != command.rounding)
                                 {
-                                    std::lock_guard lock(mutex);
-                                    outstandingBytes -= bytes;
+                                    std::fesetround(command.rounding);
+                                    rounding = command.rounding;
                                 }
-                                bytes = 0u;
-                                progress.notify_all();
+                                run.clear();
+                                for (size_t i = index; i < end; ++i)
+                                    run.push_back(&std::get<GSPrimitiveBatch>(batch[i].data));
+                                backend->SubmitMany(run.data(), run.size());
+                                for (size_t i = index; i < end; ++i)
+                                    bytes += batch[i].bytes();
+                                index = end - 1u;
+                                if (bytes >= kReleaseBytes)
+                                {
+                                    {
+                                        std::lock_guard lock(mutex);
+                                        outstandingBytes -= bytes;
+                                    }
+                                    bytes = 0u;
+                                    progress.notify_all();
+                                }
+                                continue;
                             }
-                            continue;
                         }
-                    }
-                    // Before it runs: the backend may take an upload's bytes.
-                    bytes += command.bytes();
-                    execute(batch[index]);
-                    // A batch can hold most of a frame. Returning its space as
-                    // it drains keeps the producer going instead of stopping
-                    // it for the whole batch and then leaving this thread idle.
-                    if (bytes >= kReleaseBytes)
-                    {
+                        // Before it runs: the backend may take an upload's bytes.
+                        bytes += command.bytes();
+                        execute(batch[index], lot);
+                        // A batch can hold most of a frame. Returning its space as
+                        // it drains keeps the producer going instead of stopping
+                        // it for the whole batch and then leaving this thread idle.
+                        if (bytes >= kReleaseBytes)
                         {
-                            std::lock_guard lock(mutex);
-                            outstandingBytes -= bytes;
+                            {
+                                std::lock_guard lock(mutex);
+                                outstandingBytes -= bytes;
+                            }
+                            bytes = 0u;
+                            progress.notify_all();
                         }
-                        bytes = 0u;
-                        progress.notify_all();
                     }
                 }
             }
@@ -501,31 +544,26 @@ struct GSThreadedBackend::Impl
                 std::lock_guard lock(mutex);
                 error = std::current_exception();
                 failed.store(true, std::memory_order_release);
-                for (const auto &command : batch)
-                    if (command.op == Op::Prepare)
-                        std::get<Prepare>(command.data).result->fail(error);
-                for (const auto &command : pending)
-                    if (command.op == Op::Prepare)
-                        std::get<Prepare>(command.data).result->fail(error);
+                for (const auto *waiting : {&lots, &pending})
+                    for (const Lot &lot : *waiting)
+                        for (const Command &command : lot.commands)
+                            if (command.op == Op::Prepare)
+                                std::get<Prepare>(command.data).result->fail(error);
                 pending.clear();
                 outstandingBytes = 0u;
                 progress.notify_all();
                 return;
             }
-            // The lists of the runs go back to be filled again.
-            for (auto &command : batch)
-                if (command.op == Op::Run && used.size() < kSpareLists)
-                {
-                    used.push_back(std::move(std::get<Run>(command.data).primitives));
-                    used.back().clear();
-                }
-            batch.clear();
+            for (Lot &lot : lots)
+                lot.clear();
             {
                 std::lock_guard lock(mutex);
                 outstandingBytes -= bytes;
-                if (returned.empty())
-                    returned.swap(used);
+                for (Lot &lot : lots)
+                    if (spares.size() < kSpareLots)
+                        spares.push_back(std::move(lot));
             }
+            lots.clear();
             progress.notify_all();
         }
     }
@@ -539,14 +577,11 @@ struct GSThreadedBackend::Impl
     const size_t capacity;
     std::mutex submission, mutex;
     std::condition_variable work, progress;
-    std::vector<Command> pending;
-    std::vector<Command> staged;  // guarded by `submission`
-    size_t stagedBytes = 0u;
+    std::vector<Lot> pending, spares; // the spare ones are empty
+    size_t pendingCommands = 0u;
+    static constexpr size_t kSpareLots = 32u;
+    Lot staged; // guarded by `submission`
     size_t joining = 0u; // size of the upload under way, guarded by `submission`
-    // Lists for the runs to come: allocating one for each run was 4 % of the
-    // thread that submits. `spares` is guarded by `submission`, `returned` by `mutex`.
-    std::vector<std::vector<GSRunPrimitive>> spares, returned;
-    static constexpr size_t kSpareLists = 512u;
     std::atomic<bool> idle{false}; // the worker is waiting for commands
     std::atomic<bool> failed{false}; // set with `error`, read without `mutex`
     static constexpr size_t kStageCommands = 128u;
@@ -571,6 +606,10 @@ void GSThreadedBackend::Reset() { m_impl->observe([](auto &b) { b.Reset(); }); }
 void GSThreadedBackend::Submit(const GSPrimitiveBatch &batch)
 {
     m_impl->submit(batch);
+}
+bool GSThreadedBackend::SubmitMore(const GSVertex *vertices, uint32_t corners, bool goesOn)
+{
+    return m_impl->submitMore(vertices, corners, goesOn);
 }
 void GSThreadedBackend::BeginTransfer(const GSTransferCommand &command)
 {

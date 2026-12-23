@@ -65,6 +65,25 @@ namespace
         return fromVsync != 0u && regs.vsyncTick.load(std::memory_order_relaxed) < fromVsync;
     }
 
+    // Those that say something of the next vertices only.
+    bool isVertexRegister(uint8_t regAddr)
+    {
+        switch (regAddr)
+        {
+        case GS_REG_RGBAQ:
+        case GS_REG_ST:
+        case GS_REG_UV:
+        case GS_REG_XYZF2:
+        case GS_REG_XYZ2:
+        case GS_REG_FOG:
+        case GS_REG_XYZF3:
+        case GS_REG_XYZ3:
+            return true;
+        default:
+            return false;
+        }
+    }
+
     GSPrimReg decodePrimRegister(uint64_t value)
     {
         GSPrimReg prim{};
@@ -178,6 +197,7 @@ void GS::reset()
     std::lock_guard<std::recursive_mutex> lock(m_stateMutex);
     std::lock_guard<std::mutex> backendLock(m_backendLifetimeMutex);
     std::memset(m_ctx, 0, sizeof(m_ctx));
+    m_sent = Sent::Nothing;
     m_prim = {};
     m_primRegister = {};
     m_prmodeRegister = {};
@@ -1807,6 +1827,9 @@ void GS::writeRegisterUnlocked(uint8_t regAddr, uint64_t value)
         }
     });
 
+    if (!isVertexRegister(regAddr))
+        m_sent = Sent::Nothing;
+
     switch (regAddr)
     {
     case GS_REG_PRIM:
@@ -2265,15 +2288,29 @@ void GS::vertexKick(bool drawing)
     if (m_vtxCount < needed)
         return;
 
+    // Most triangles: the state is that of the one before.
+    const bool goesOn = m_sent == Sent::LastKick && m_prim.type == GS_PRIM_TRISTRIP;
+    const bool sameState = needed == 3 && m_sent != Sent::Nothing;
+    if (m_sent == Sent::LastKick)
+        m_sent = Sent::Primitive;
     if (drawing && m_backend && !(m_privRegs && drawsSuppressed(*m_privRegs)) && !skipDrawForFrameSkip())
     {
-        GSPrimitiveBatch batch = buildDrawBatch(needed);
-        if (m_prim.type == GS_PRIM_SPRITE)
-            wrapSpriteCorner(batch);
-        updatePreferredDisplaySourceForDraw(batch);
-        if (m_privRegs)
-            noteDisplayedBufferDraw(*m_privRegs, batch.state.context.frame.fbp);
-        m_backend->Submit(batch);
+        if (sameState && m_backend->SubmitMore(m_vtxQueue, 3u, goesOn))
+        {
+            if (m_privRegs)
+                noteDisplayedBufferDraw(*m_privRegs, activeContext().frame.fbp);
+        }
+        else
+        {
+            GSPrimitiveBatch batch = buildDrawBatch(needed);
+            if (m_prim.type == GS_PRIM_SPRITE)
+                wrapSpriteCorner(batch);
+            updatePreferredDisplaySourceForDraw(batch);
+            if (m_privRegs)
+                noteDisplayedBufferDraw(*m_privRegs, batch.state.context.frame.fbp);
+            m_backend->Submit(batch);
+        }
+        m_sent = Sent::LastKick;
         recordDrawDebugEventUnlocked(needed);
     }
 
@@ -2336,6 +2373,7 @@ void GS::setRasterBackend(std::unique_ptr<GSRasterBackend> backend)
 
     std::lock_guard<std::recursive_mutex> lock(m_stateMutex);
     std::lock_guard<std::mutex> backendLock(m_backendLifetimeMutex);
+    m_sent = Sent::Nothing;
     if (m_backend)
     {
         m_backend->Flush();

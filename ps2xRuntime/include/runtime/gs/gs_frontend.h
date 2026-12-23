@@ -289,6 +289,13 @@ private:
     uint32_t m_debugFrameIndex = 0;
     uint64_t m_debugLastVsyncTick = UINT64_MAX;
     bool m_debugHistoryPaused = true;
+    // Here because it takes no room: the recompiled game knows this layout.
+    enum class Sent : uint8_t
+    {
+        Nothing,  // since a register other than the vertices' was written
+        Primitive, // with the state as it is now
+        LastKick, // and by the last vertex
+    } m_sent = Sent::Nothing;
 
     std::unique_ptr<GSRasterBackend> m_backend;
 };

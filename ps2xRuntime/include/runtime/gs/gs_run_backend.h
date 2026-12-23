@@ -10,14 +10,18 @@
 
 #include "runtime/gs/gs_types.h"
 
-#include <array>
 #include <cstddef>
 #include <cstdint>
 
-struct GSRunPrimitive
+// The primitives of a run. Each is `corners` vertices from its place in
+// `firsts`; one that goes on a strip starts at the second vertex of the one
+// before, so what they share is there once.
+struct GSRunPrimitives
 {
-    std::array<GSVertex, 3> vertices;
-    uint8_t vertexCount;
+    const GSVertex *vertices;
+    const uint32_t *firsts;
+    size_t count;
+    uint32_t corners;
 };
 
 class GSRunBackend
@@ -26,5 +30,5 @@ public:
     virtual ~GSRunBackend() = default;
 
     // The same as a Submit() for each primitive, in order.
-    virtual void SubmitRun(const GSDrawState &state, const GSRunPrimitive *primitives, size_t count) = 0;
+    virtual void SubmitRun(const GSDrawState &state, const GSRunPrimitives &primitives) = 0;
 };

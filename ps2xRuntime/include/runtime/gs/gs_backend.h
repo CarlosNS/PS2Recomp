@@ -68,4 +68,9 @@ public:
     virtual PresentationFrame DisplayPreparedPresentation(const GSPresentationTicket &) { return {}; }
     // Shutdown must wake a producer blocked waiting for a free snapshot slot.
     virtual void CancelPreparedPresentations() noexcept {}
+
+    // One more primitive with the state and the number of vertices of the last
+    // Submit(). `goesOn`: a strip's, whose first two vertices are the last two
+    // of the one before. False, with nothing done: it needs a Submit().
+    virtual bool SubmitMore(const GSVertex *, uint32_t, bool) { return false; }
 };

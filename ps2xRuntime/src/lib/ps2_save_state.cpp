@@ -411,6 +411,7 @@ namespace ps2x::save
                gs.m_bitbltbuf, gs.m_trxpos, gs.m_trxreg, gs.m_trxdir, gs.m_vtxQueue, gs.m_vtxCount, gs.m_vtxIndex,
                gs.m_lastDisplayBaseBytes, gs.m_preferredDisplaySourceFrame, gs.m_preferredDisplayDestFbp,
                gs.m_hasPreferredDisplaySource);
+            gs.m_sent = GS::Sent::Nothing;
             if (gs.m_vtxCount < 0 || gs.m_vtxCount > GS::kMaxVerts)
                 throw Error("the graphics chip has an impossible vertex queue");
 

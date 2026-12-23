@@ -421,7 +421,24 @@ namespace GSMem
             {
                 const u32 segment = count < (PageW - xInPage) ? count : (PageW - xInPage);
                 const u32 pageAddress = page * kPixelsPerPage;
-                for (u32 i = 0; i < segment; ++i)
+                u32 i = 0;
+                if constexpr (BytesPerPixel == 4)
+                {
+                    // Pixels come in neighbouring pairs, and the four pairs of a
+                    // block's row lie 16 bytes apart.
+                    if ((xInPage & 7u) == 0u)
+                    {
+                        for (; i + 8u <= segment; i += 8u, dst += 32)
+                        {
+                            const u8* const from = data + (((pageAddress + row[xInPage + i]) * 4u) & kAddressMask);
+                            std::memcpy(dst, from, 8);
+                            std::memcpy(dst + 8, from + 16, 8);
+                            std::memcpy(dst + 16, from + 32, 8);
+                            std::memcpy(dst + 24, from + 48, 8);
+                        }
+                    }
+                }
+                for (; i < segment; ++i)
                 {
                     const u32 byteAddress =
                         ((pageAddress + row[xInPage + i]) * BytesPerPixel) & kAddressMask;

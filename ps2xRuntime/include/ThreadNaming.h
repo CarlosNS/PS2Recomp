@@ -1,5 +1,7 @@
 #pragma once
 
+#include "ThreadPlacement.h"
+
 #include <string_view>
 #include <string>
 
@@ -48,6 +50,7 @@ namespace ThreadNaming
 
 #elif defined(__linux__)
         pthread_setname_np(pthread_self(), name.data());
+        ThreadPlacement::applyNamed(name);
 #endif
     }
 }

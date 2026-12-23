@@ -1,11 +1,102 @@
 #include "cpu.h"
 #include "bus.h"
 
+#include <algorithm>
+#include <cstring>
+
 namespace ps2x::iop::lle
 {
     namespace
     {
         inline int32_t signExtend16(uint32_t value) { return static_cast<int16_t>(value & 0xFFFFu); }
+
+        // The loop sound drivers spend nearly all their time in: one channel
+        // of 16-bit samples, scaled by a volume, added to a buffer and
+        // clamped. Known by its first instruction, then by a checksum of all
+        // of them that leaves out which register holds the volume.
+        constexpr uint32_t kMixLoopStart = 0x85020000u;
+        constexpr uint32_t kMixLoopWords = 21u;
+        constexpr uint32_t kMixLoopVolume = 3u; // the multiply, with the volume in rt
+        constexpr uint64_t kMixLoopSum = 0x5605C21BED1B410Full;
+    }
+
+    // Runs as many whole turns of that loop as the budget allows, leaving
+    // registers, memory and cycles as the interpreter would. False when this
+    // is another loop, or when nothing could be done here.
+    bool Cpu::mixLoop(CpuContext &c, uint64_t &cycles, uint64_t budget)
+    {
+        uint32_t *const r = c.gpr;
+        const uint32_t code = c.pc & 0x1FFFFFFFu;
+        const uint32_t from = r[8] & 0x1FFFFFFFu;
+        const uint32_t to = r[7] & 0x1FFFFFFFu;
+        const int32_t left = static_cast<int32_t>(r[4]);
+        const uint64_t room = (budget - cycles) / kMixLoopWords;
+        if (left <= 0 || left > 0x8000 || room == 0u || ((from | to) & 1u) != 0u)
+            return false;
+        const uint32_t turns = static_cast<uint32_t>(std::min<uint64_t>(static_cast<uint32_t>(left), room));
+        const uint32_t bytes = turns * 2u;
+        const uint32_t codeBytes = kMixLoopWords * 4u;
+        if (code + codeBytes > Bus::kRamBytes || from + bytes > Bus::kRamBytes || to + bytes > Bus::kRamBytes ||
+            (to < code + codeBytes && code < to + bytes))
+            return false;
+
+        uint8_t *const ram = m_bus.ram();
+        uint32_t volumeRegister = 0;
+        uint64_t sum = 0xCBF29CE484222325ull;
+        for (uint32_t index = 0; index < kMixLoopWords; ++index)
+        {
+            uint32_t word;
+            std::memcpy(&word, ram + code + index * 4u, 4u);
+            if (index == kMixLoopVolume)
+            {
+                volumeRegister = (word >> 16) & 31u;
+                word &= ~(31u << 16);
+            }
+            sum = (sum ^ word) * 0x100000001B3ull;
+        }
+        // The loop itself writes 1 to 4, 7 and 8.
+        if (sum != kMixLoopSum || volumeRegister < 5u || volumeRegister == 7u || volumeRegister == 8u)
+            return false;
+
+        const uint32_t volume = r[volumeRegister];
+        const auto sample = [ram](uint32_t address) {
+            int16_t value;
+            std::memcpy(&value, ram + address, 2u);
+            return static_cast<int32_t>(value);
+        };
+        // Each clamp left out skips one instruction.
+        uint32_t skipped = 0;
+        int32_t added = 0;
+        int32_t before = 0;
+        uint32_t under = 0;
+        int32_t mixed = 0;
+        for (uint32_t offset = 0; offset < bytes; offset += 2u)
+        {
+            added = sample(from + offset);
+            before = sample(to + offset);
+            const int32_t scaled = static_cast<int32_t>(static_cast<uint32_t>(added) * volume) >> 15;
+            mixed = before + scaled;
+            const uint32_t over = mixed >= 32768 ? 1u : 0u;
+            under = mixed < -32768 ? 1u : 0u;
+            skipped += 2u - over - under;
+            mixed = std::clamp(mixed, -32768, 32767);
+            const int16_t stored = static_cast<int16_t>(mixed);
+            std::memcpy(ram + to + offset, &stored, 2u);
+        }
+
+        const int64_t product = static_cast<int64_t>(added) * static_cast<int32_t>(volume);
+        c.lo = static_cast<uint32_t>(product);
+        c.hi = static_cast<uint32_t>(static_cast<uint64_t>(product) >> 32);
+        r[1] = under;
+        r[2] = static_cast<uint32_t>(mixed);
+        r[3] = static_cast<uint32_t>(before);
+        r[4] -= turns;
+        r[7] += bytes;
+        r[8] += bytes;
+        if (r[4] == 0u)
+            c.pc += codeBytes;
+        cycles += static_cast<uint64_t>(turns) * kMixLoopWords - skipped;
+        return true;
     }
 
     StopReason Cpu::run(CpuContext &c, uint64_t &cycles, uint64_t budget)
@@ -15,6 +106,8 @@ namespace ps2x::iop::lle
         {
             const uint32_t pc = c.pc;
             const uint32_t op = m_bus.fetch(pc);
+            if (op == kMixLoopStart && !c.branchPending && c.loadRegister == 0u && mixLoop(c, cycles, budget))
+                continue;
             ++cycles;
 
             // Leaving a delay slot takes the branch; otherwise fall through.

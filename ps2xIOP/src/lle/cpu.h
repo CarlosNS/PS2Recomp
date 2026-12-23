@@ -48,6 +48,8 @@ namespace ps2x::iop::lle
         void serialize(save::Archive &ar) { ar(m_syscallCode, m_faultPc, m_status); }
 
     private:
+        bool mixLoop(CpuContext &context, uint64_t &cycles, uint64_t budget);
+
         Bus &m_bus;
         uint32_t m_syscallCode = 0;
         uint32_t m_faultPc = 0;

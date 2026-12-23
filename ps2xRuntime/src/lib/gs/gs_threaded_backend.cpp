@@ -1,5 +1,6 @@
 #include "runtime/gs/gs_threaded_backend.h"
 #include "runtime/gs/gs_run_backend.h"
+#include "runtime/gs/ps2_gs_memory.h"
 
 #include <algorithm>
 #include <array>
@@ -168,6 +169,61 @@ struct GSThreadedBackend::Impl
         stagedBytes += sizeof(GSRunPrimitive);
         if (stagedBytes >= std::min(kStageRunBytes, capacity) || idle.load(std::memory_order_acquire))
             publishStaged(false);
+    }
+
+    // An upload comes in pieces: DQ8 sends most textures as a few quadwords
+    // and then the rest. While nothing else came in between they join into one,
+    // so the backend names, checks and keeps each texture at once.
+    void upload(const uint8_t *data, uint32_t size)
+    {
+        if (size == 0u)
+            return;
+        {
+            std::lock_guard submitLock(submission);
+            if (joining != 0u && !staged.empty() && staged.back().op == Op::Upload)
+            {
+                auto &bytes = std::get<std::vector<uint8_t>>(staged.back().data);
+                if (bytes.size() < joining)
+                {
+                    bytes.insert(bytes.end(), data, data + size);
+                    stagedBytes += size;
+                    if (bytes.size() >= joining &&
+                        (stagedBytes >= std::min(kStageBytes, capacity) || idle.load(std::memory_order_acquire)))
+                        publishStaged(false);
+                    return;
+                }
+            }
+            if (size < joining && !failed.load(std::memory_order_acquire))
+            {
+                // The rest comes next; an idle worker fetches it if not.
+                std::vector<uint8_t> bytes;
+                bytes.reserve(joining);
+                bytes.assign(data, data + size);
+                staged.push_back({Op::Upload, std::move(bytes)});
+                stagedBytes += staged.back().bytes();
+                return;
+            }
+        }
+        enqueue({Op::Upload, std::vector<uint8_t>(data, data + size)});
+    }
+
+    void transfer(const GSTransferCommand &command)
+    {
+        enqueue({Op::Transfer, command});
+        std::lock_guard submitLock(submission);
+        joining = joinedBytes(command);
+    }
+
+    // What a host write takes when complete, if its pieces may join: where a
+    // pixel can lie across two quadwords they stay as they came.
+    static size_t joinedBytes(const GSTransferCommand &command)
+    {
+        constexpr size_t kMostJoined = 512u * 1024u;
+        if (command.direction != 0u || (command.bitbltbuf.dpsm & 0xFu) == (GS_PSM_CT24 & 0xFu))
+            return 0u;
+        const uint64_t bits = GSMem::BitsPerPixel(static_cast<GSMem::PixelStorageMode>(command.bitbltbuf.dpsm & 0x3Fu));
+        const size_t bytes = static_cast<size_t>((uint64_t(command.trxreg.rrw) * command.trxreg.rrh * bits + 7u) / 8u);
+        return bytes <= kMostJoined ? bytes : 0u;
     }
 
     // Caller holds `submission` and `mutex`. No reserve() for the exact size:
@@ -429,6 +485,7 @@ struct GSThreadedBackend::Impl
     std::vector<Command> pending;
     std::vector<Command> staged;  // guarded by `submission`
     size_t stagedBytes = 0u;
+    size_t joining = 0u; // size of the upload under way, guarded by `submission`
     // Lists for the runs to come: allocating one for each run was 4 % of the
     // thread that submits. `spares` is guarded by `submission`, `returned` by `mutex`.
     std::vector<std::vector<GSRunPrimitive>> spares, returned;
@@ -460,18 +517,13 @@ void GSThreadedBackend::Submit(const GSPrimitiveBatch &batch)
 }
 void GSThreadedBackend::BeginTransfer(const GSTransferCommand &command)
 {
-    m_impl->enqueue({Impl::Op::Transfer, command});
+    m_impl->transfer(command);
 }
 void GSThreadedBackend::UploadImage(const uint8_t *data, uint32_t size)
 {
-    std::vector<uint8_t> bytes;
-    if (size != 0u)
-    {
-        if (!data)
-            throw std::invalid_argument("GS upload data is null");
-        bytes.assign(data, data + size);
-    }
-    m_impl->enqueue({Impl::Op::Upload, std::move(bytes)});
+    if (size != 0u && !data)
+        throw std::invalid_argument("GS upload data is null");
+    m_impl->upload(data, size);
 }
 void GSThreadedBackend::Flush() { m_impl->enqueue({Impl::Op::Flush, {}}, true); }
 void GSThreadedBackend::TextureFlush() { m_impl->enqueue({Impl::Op::TextureFlush, {}}); }

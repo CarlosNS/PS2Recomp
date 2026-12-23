@@ -167,7 +167,7 @@ namespace ps2_stubs
                         return;
                     lock.unlock();
                     // Nobody else touches these while it is asked for.
-                    const bool ok = readHostBytes(m_path, m_offset, m_bytes.data(), m_bytes.size());
+                    const bool ok = readDiscBytes(m_path, m_offset, m_bytes.data(), m_bytes.size());
                     lock.lock();
                     m_ok = ok;
                     m_state = State::Read;

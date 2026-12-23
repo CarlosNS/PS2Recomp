@@ -1,4 +1,5 @@
 #include "../../Syscalls/Interrupt.h"
+#include "runtime/ps2_disc_filter.h"
 #include "runtime/ps2_guest_sources.h"
 #include <algorithm>
 #include <cerrno>
@@ -603,6 +604,22 @@ namespace
 #endif
     }
 
+    bool readCdImageBytes(uint64_t offset, uint8_t *dst, size_t byteCount)
+    {
+        return readHostBytes(getCdImagePath(), offset, dst, byteCount);
+    }
+
+    // The game's reads: what the program changes in the disc image included.
+    bool readDiscBytes(const std::filesystem::path &path, uint64_t offsetBytes, uint8_t *dst, size_t byteCount)
+    {
+        if (!readHostBytes(path, offsetBytes, dst, byteCount))
+            return false;
+        const ps2x::disc::ReadFilter filter = ps2x::disc::readFilter().load(std::memory_order_acquire);
+        if (filter && path == getCdImagePath())
+            filter(offsetBytes, dst, byteCount, &readCdImageBytes);
+        return true;
+    }
+
     bool readHostRange(const std::filesystem::path &path, uint64_t offsetBytes, uint8_t *dst, size_t byteCount)
     {
         if (!dst)
@@ -617,7 +634,7 @@ namespace
         }
 
         ps2GuestMemoryAboutToChange(dst, byteCount);
-        const bool ok = readHostBytes(path, offsetBytes, dst, byteCount);
+        const bool ok = readDiscBytes(path, offsetBytes, dst, byteCount);
         g_lastCdError = ok ? 0 : -1;
         return ok;
     }

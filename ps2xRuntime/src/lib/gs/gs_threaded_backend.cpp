@@ -1,6 +1,7 @@
 #include "runtime/gs/gs_threaded_backend.h"
 #include "runtime/gs/gs_kept_upload.h"
 #include "runtime/gs/gs_run_backend.h"
+#include "runtime/gs/gs_submission_hold.h"
 #include "runtime/gs/ps2_gs_memory.h"
 
 #include <algorithm>
@@ -150,7 +151,7 @@ struct GSThreadedBackend::Impl
         backend->CancelPreparedPresentations();
         {
             // Whatever is still staged runs before the worker stops.
-            std::lock_guard submitLock(submission);
+            const GSSubmissionHold::Lock submitLock(submission);
             try
             {
                 publishStaged(false);
@@ -171,7 +172,7 @@ struct GSThreadedBackend::Impl
     {
         // A presenter may also submit. Holding this lock across a drain keeps
         // newer commands behind the synchronous operation, not merely its fence.
-        std::lock_guard submitLock(submission);
+        const GSSubmissionHold::Lock submitLock(submission);
         // A failed worker takes nothing more: report it now, as an unbatched
         // submit would, instead of at the next flush.
         if (failed.load(std::memory_order_acquire))
@@ -196,7 +197,7 @@ struct GSThreadedBackend::Impl
             enqueue({Op::Submit, batch});
             return;
         }
-        std::lock_guard submitLock(submission);
+        const GSSubmissionHold::Lock submitLock(submission);
         if (failed.load(std::memory_order_acquire))
         {
             std::lock_guard lock(mutex);
@@ -227,7 +228,7 @@ struct GSThreadedBackend::Impl
     // worker or something else came in between.
     bool submitMore(const GSVertex *vertices, uint32_t corners, bool goesOn)
     {
-        std::lock_guard submitLock(submission);
+        const GSSubmissionHold::Lock submitLock(submission);
         if (staged.commands.empty() || staged.commands.back().op != Op::Run ||
             staged.commands.back().rounding != std::fegetround() || failed.load(std::memory_order_acquire))
             return false;
@@ -265,7 +266,7 @@ struct GSThreadedBackend::Impl
         if (kept && (data < kept->data || data + size > kept->data + kept->size))
             kept = nullptr;
         {
-            std::lock_guard submitLock(submission);
+            const GSSubmissionHold::Lock submitLock(submission);
             Command *last = joining != 0u && !staged.commands.empty() && staged.commands.back().op == Op::Upload &&
                             staged.commands.back().uploadBytes() < joining ? &staged.commands.back() : nullptr;
             if (last)
@@ -338,7 +339,7 @@ struct GSThreadedBackend::Impl
     void transfer(const GSTransferCommand &command)
     {
         enqueue({Op::Transfer, command});
-        std::lock_guard submitLock(submission);
+        const GSSubmissionHold::Lock submitLock(submission);
         joining = joinedBytes(command);
     }
 
@@ -411,7 +412,7 @@ struct GSThreadedBackend::Impl
     template <class F>
     auto observe(F &&fn)
     {
-        std::lock_guard submitLock(submission);
+        const GSSubmissionHold::Lock submitLock(submission);
         publishStaged(true);
         {
             std::unique_lock lock(mutex);

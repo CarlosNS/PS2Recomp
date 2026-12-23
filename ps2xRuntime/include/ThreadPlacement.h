@@ -15,9 +15,14 @@
 //                     not there runs anywhere; one without a name starts with
 //                     what the thread that created it has.
 //
+//   PS2X_GROUP_NICE=n  nice value of the whole session. Where the system shares
+//                     the CPU between sessions first (sched_autogroup), the
+//                     other two only count among the programs of the same one.
+//
 // Linux only; elsewhere, or with the variables unset, nothing changes.
 
 #include <algorithm>
+#include <cstdio>
 #include <cstdlib>
 #include <string>
 #include <string_view>
@@ -76,6 +81,21 @@ namespace ThreadPlacement
         }
 #else
         (void)role;
+#endif
+    }
+
+    // Once, when the program starts.
+    inline void applyGroup()
+    {
+#if defined(__linux__)
+        const char *nice = std::getenv("PS2X_GROUP_NICE");
+        if (nice == nullptr || *nice == '\0')
+            return;
+        if (std::FILE *file = std::fopen("/proc/self/autogroup", "w"))
+        {
+            std::fprintf(file, "%d", std::atoi(nice));
+            std::fclose(file);
+        }
 #endif
     }
 

@@ -1,6 +1,7 @@
 #include "runtime/gs/gs_frontend.h"
 #include "runtime/gs/gs_cpu_backend.h"
 #include "runtime/gs/gs_frame_stats.h"
+#include "runtime/gs/gs_submission_hold.h"
 #include "runtime/gs/frame_skip.h"
 #include "runtime/host_options.h"
 #include "ps2_log.h"
@@ -1112,6 +1113,7 @@ void GS::processGIFPacket(const uint8_t *data, uint32_t sizeBytes)
     std::lock_guard<std::recursive_mutex> lock(m_stateMutex);
     if (!data || sizeBytes < 16 || !m_backend)
         return;
+    const GSSubmissionHold hold;
 
     if (tryProcessNativeImageUploadPacket(data, sizeBytes))
         return;
@@ -1299,6 +1301,7 @@ void GS::processGIFPacketSegments(const GifSegment *segments, size_t count)
     std::lock_guard<std::recursive_mutex> lock(m_stateMutex);
     if (!segments || sizeBytes < 16 || !m_backend)
         return;
+    const GSSubmissionHold hold;
 
     // The packet that tryProcessNativeImageUploadPacket takes as one native
     // upload: an A+D setup tag with the four transfer registers, then one

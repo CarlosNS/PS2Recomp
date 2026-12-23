@@ -1318,6 +1318,39 @@ void PS2Runtime::setFunctionRegionResolver(FunctionRegionResolver resolver, void
     g_functionRegionResolver.store(resolver, std::memory_order_release);
 }
 
+namespace
+{
+    // The functions called last, by guest PC. The table has a slot for every
+    // word of guest code, so each function's lies in a page of its own: a game
+    // frame makes tens of thousands of calls, and a small core waited for the
+    // memory in most of them. One word per entry (guest PC, and where the code
+    // is within the program), so that it is never seen half written.
+    constexpr uint32_t kCallTargets = 1024u;
+    std::array<std::atomic<uint64_t>, kCallTargets> g_callTargets{};
+
+    std::atomic<uint64_t> &callTargetEntry(uint32_t pc)
+    {
+        return g_callTargets[((pc >> 2) ^ (pc >> 12)) % kCallTargets];
+    }
+
+    uintptr_t callTargetOrigin()
+    {
+        return reinterpret_cast<uintptr_t>(&callTargetOrigin) - 0x40000000u; // the program lies on both sides
+    }
+
+    __attribute__((noinline)) PS2Runtime::RecompiledFunction findCallTarget(uint32_t pc)
+    {
+        const PS2Runtime::RecompiledFunction *const slot = functionTableSlotPointer(pc);
+        const PS2Runtime::RecompiledFunction target = slot ? *slot : nullptr;
+        // An overlay's table changes when another one is loaded.
+        uint32_t index = 0u;
+        const uintptr_t offset = reinterpret_cast<uintptr_t>(target) - callTargetOrigin();
+        if (target && generatedFunctionTableSlot(pc, index) && offset <= 0xFFFFFFFFu)
+            callTargetEntry(pc).store(uint64_t(pc) << 32 | offset, std::memory_order_relaxed);
+        return target;
+    }
+}
+
 bool PS2Runtime::replaceFunction(uint32_t address, RecompiledFunction func)
 {
     RecompiledFunction *slot = functionTableSlotPointer(address);
@@ -1332,6 +1365,7 @@ bool PS2Runtime::replaceFunction(uint32_t address, RecompiledFunction func)
     }
 
     *slot = func;
+    callTargetEntry(address).store(0u, std::memory_order_relaxed);
     return true;
 }
 
@@ -1575,17 +1609,37 @@ static_assert(EeScheduler::kGuestDispatchCycles == 8u, "keep the inline dispatch
 
 bool PS2Runtime::callGuest(uint8_t *rdram, PS2_NOESCAPE R5900Context *ctx, uint32_t targetPc, uint32_t fallthroughPc)
 {
-    const RecompiledFunction *const slot = functionTableSlotPointer(targetPc);
-    if (__builtin_expect(slot == nullptr || *slot == nullptr, 0))
+    const uint64_t known = callTargetEntry(targetPc).load(std::memory_order_relaxed);
+    const RecompiledFunction target =
+        __builtin_expect(static_cast<uint32_t>(known >> 32) == targetPc && targetPc != 0u, 1)
+            ? reinterpret_cast<RecompiledFunction>(callTargetOrigin() + static_cast<uint32_t>(known))
+            : findCallTarget(targetPc);
+    if (__builtin_expect(target == nullptr, 0))
     {
         // Reports the missing function and follows the policy for it.
         return dispatchGuestBranchSlow(rdram, ctx, targetPc, fallthroughPc - 8u, fallthroughPc,
                                        GuestBranchKind::DirectCall, "call");
     }
-    const RecompiledFunction target = *slot;
     ctx->pc = targetPc;
-    if (eeCheckpointDue(8u /* EeScheduler::kGuestDispatchCycles */))
+
+    // eeCheckpointDue(), when nothing is due.
+    constexpr uint32_t cycles = 8u; // EeScheduler::kGuestDispatchCycles
+    EeCheckpointClock &clock = m_eeClock;
+    const uint64_t elapsed = cycles * clock.cycleScale;
+    const uint64_t cycle = clock.cycle + elapsed;
+    const uint64_t nextEvent = clock.nextDeadlineCycle.load(std::memory_order_relaxed);
+    if (__builtin_expect(clock.pendingTimerInterrupts == 0u && !clock.checkpointPending.load(std::memory_order_relaxed) &&
+                             !clock.stopRequested.load(std::memory_order_relaxed) &&
+                             cycle <= nextEvent - 1u && // 0: no event
+                             cycle < clock.sliceEndCycle && m_memory.tryChargeEeTimers(elapsed),
+                         1))
+    {
+        clock.cycle = cycle;
+    }
+    else if (eeCheckpointDue(cycles))
+    {
         return false;
+    }
     target(rdram, ctx, this);
     if (m_stopRequested.load(std::memory_order_relaxed) || ctx->pc == 0u)
         return false;

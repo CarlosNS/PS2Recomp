@@ -2291,14 +2291,15 @@ void GS::vertexKick(bool drawing)
     if (m_vtxCount < needed)
         return;
 
-    // Most triangles: the state is that of the one before.
+    // Most triangles and lines: the state is that of the one before.
     const bool goesOn = m_sent == Sent::LastKick && m_prim.type == GS_PRIM_TRISTRIP;
-    const bool sameState = needed == 3 && m_sent != Sent::Nothing;
+    const bool sameState = m_sent != Sent::Nothing &&
+                           (needed == 3 || m_prim.type == GS_PRIM_LINE || m_prim.type == GS_PRIM_LINESTRIP);
     if (m_sent == Sent::LastKick)
         m_sent = Sent::Primitive;
     if (drawing && m_backend && !(m_privRegs && drawsSuppressed(*m_privRegs)) && !skipDrawForFrameSkip())
     {
-        if (sameState && m_backend->SubmitMore(m_vtxQueue, 3u, goesOn))
+        if (sameState && m_backend->SubmitMore(m_vtxQueue, static_cast<uint32_t>(needed), goesOn))
         {
             if (m_privRegs)
                 noteDisplayedBufferDraw(*m_privRegs, activeContext().frame.fbp);

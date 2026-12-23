@@ -28,7 +28,12 @@
 namespace
 {
     std::atomic<uint64_t> g_displayFrames{0u};
-    uint64_t g_lastDisplayDrawTick = std::numeric_limits<uint64_t>::max(); // GS producer thread only
+    // GS producer thread only.
+    uint64_t g_lastDisplayDrawTick = std::numeric_limits<uint64_t>::max();
+    // Where the vblanks pass through that thread too, in order with the draws:
+    // the guest's own count runs ahead of the draws it sent, and a frame that
+    // spans two of its ticks would count twice.
+    bool g_vblanksInOrder = false, g_drawnSinceVBlank = false;
 
     // Counts the first draw into a displayed buffer in each vsync interval.
     void noteDisplayedBufferDraw(const GSRegisters &regs, uint32_t fbp)
@@ -39,8 +44,9 @@ namespace
         if (!shown)
             return;
         const uint64_t tick = regs.vsyncTick.load(std::memory_order_relaxed);
-        if (tick == g_lastDisplayDrawTick)
+        if (g_vblanksInOrder ? g_drawnSinceVBlank : tick == g_lastDisplayDrawTick)
             return;
+        g_drawnSinceVBlank = true;
         g_lastDisplayDrawTick = tick;
         g_displayFrames.fetch_add(1u, std::memory_order_relaxed);
     }
@@ -593,14 +599,12 @@ namespace
 {
     struct QueuedPresentation
     {
-        // Set by the thread the draws go through, in order with them.
-        std::atomic<bool> passed{false};
-        GSPresentationTicket ticket; // none: nothing new to show
+        GSPresentationTicket ticket;
         std::exception_ptr error;
-        std::chrono::steady_clock::time_point asked = std::chrono::steady_clock::now();
+        std::chrono::steady_clock::time_point asked{}; // its vblank
 
         ~QueuedPresentation();
-        bool ready() const { return passed.load(std::memory_order_acquire) && (!ticket || ticket->Ready()); }
+        bool ready() const { return !ticket || ticket->Ready(); }
     };
     struct PresentationQueue
     {
@@ -619,15 +623,15 @@ namespace
             g_heldSnapshots.fetch_sub(1u, std::memory_order_relaxed);
     }
     std::atomic<uint64_t> g_merged{0u}, g_refused{0u}, g_shown{0u}, g_delayNanos{0u};
+    // Without a guest that has vblanks (a replay, the tests) the window
+    // thread goes on asking for its pictures.
+    std::atomic<bool> g_vblanksAsk{false};
     // Counts the backends there have been: a new one may get the address of the
     // last, and has shown nothing.
     std::atomic<uint64_t> g_backendSerial{1u};
     // Fewer than the snapshots a backend keeps, so that preparing one does not
     // wait for the window.
     constexpr size_t kMostPresentations = 7u;
-    // One is asked for every vsync, and most of them find nothing new: these
-    // are only on their way, a third of a second of them on that console.
-    constexpr size_t kMostAsked = 32u;
 
     // DQ8_GFX_PICTURES_AHEAD: fewer, to compare.
     size_t mostPresentations()
@@ -691,40 +695,34 @@ void GS::askForPicture(const InOrder &inOrder)
     // before this frame are through.
     GSPresentationRequest request{};
     fillDisplayRegisters(m_privRegs, request);
-    GSRasterBackend *backend = nullptr;
-    auto picture = std::make_shared<QueuedPresentation>();
+    // Without the mutex over the backend: the window thread keeps it for tens
+    // of milliseconds while it shows a picture, and the guest would wait.
+    const uint64_t serial = g_backendSerial.load(std::memory_order_acquire);
     {
-        std::lock_guard<std::mutex> backendLock(m_backendLifetimeMutex);
-        backend = m_privRegs ? m_backend.get() : nullptr;
-        const uint64_t serial = g_backendSerial.load(std::memory_order_relaxed);
         std::lock_guard lock(g_presentations.mutex);
-        if (g_presentations.backend != serial)
-        {
-            g_presentations.pictures.clear();
-            g_presentations.tick = std::numeric_limits<uint64_t>::max();
-            g_presentations.backend = serial;
-        }
-        const bool queued = backend && backend->QueuesPreparedPresentation();
-        g_presentations.queued.store(queued, std::memory_order_relaxed);
-        if (!queued || request.vsyncTick == g_presentations.tick || g_presentations.pictures.size() >= kMostAsked)
+        if (g_presentations.backend == serial && request.vsyncTick == g_presentations.tick)
             return;
+        if (g_presentations.backend != serial)
+            g_presentations.pictures.clear();
+        g_presentations.backend = serial;
         g_presentations.tick = request.vsyncTick;
-        g_presentations.pictures.push_back(picture);
     }
-    inOrder([this, backend, request, picture]() mutable {
+    inOrder([this, serial, request, asked = std::chrono::steady_clock::now()]() mutable {
+        auto picture = std::make_shared<QueuedPresentation>();
+        picture->asked = asked;
         try
         {
             // Like a draw: the window thread keeps the other mutex
             // while it shows a picture.
             std::lock_guard<std::recursive_mutex> lock(m_stateMutex);
-            if (m_backend.get() == backend)
+            if (m_backend && g_backendSerial.load(std::memory_order_relaxed) == serial)
             {
                 if (g_heldSnapshots.load(std::memory_order_relaxed) >= mostPresentations())
                     g_refused.fetch_add(1u, std::memory_order_relaxed);
                 else if (displayChanged(request.vsyncTick))
                 {
                     fillDisplaySourceUnlocked(request);
-                    picture->ticket = backend->PreparePresentation(request);
+                    picture->ticket = m_backend->PreparePresentation(request);
                     if (picture->ticket)
                         g_heldSnapshots.fetch_add(1u, std::memory_order_relaxed);
                 }
@@ -734,7 +732,14 @@ void GS::askForPicture(const InOrder &inOrder)
         {
             picture->error = std::current_exception();
         }
-        picture->passed.store(true, std::memory_order_release);
+        if (picture->ticket || picture->error)
+        {
+            std::lock_guard lock(g_presentations.mutex);
+            if (g_presentations.backend == serial)
+                g_presentations.pictures.push_back(std::move(picture));
+        }
+        g_vblanksInOrder = g_vblanksAsk.load(std::memory_order_relaxed);
+        g_drawnSinceVBlank = false;
     });
 }
 
@@ -750,9 +755,6 @@ namespace
         }();
         return asked;
     }
-    // Without a guest that has vblanks (a replay, the tests) the window
-    // thread goes on asking for its pictures.
-    std::atomic<bool> g_vblanksAsk{false};
 }
 
 void gsVBlank(GS &gs, const std::function<void(const std::function<void()> &)> &inOrder)

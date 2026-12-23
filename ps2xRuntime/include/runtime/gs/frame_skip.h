@@ -15,9 +15,9 @@ namespace ps2x
     // sound go on. Games that draw straight into the displayed buffer never
     // start an off-screen frame and are never skipped.
     //
-    // A setting of N skips N frames after each drawn one. kFrameSkipAuto draws
-    // every other frame while the emulation cannot keep real time with all of
-    // them, and tries them all again from time to time.
+    // A setting of N skips N frames after each drawn one. kFrameSkipAuto skips
+    // one whenever the emulation has fallen behind real time, and never two in
+    // a row.
     //
     // Not thread safe: everything here belongs to the thread that feeds the GS.
     class FrameSkipper
@@ -54,10 +54,7 @@ namespace ps2x
         Clock::time_point m_frameHost{};
 
         // kFrameSkipAuto.
-        bool m_alternating = false;
-        double m_lag = 1.0;                    // host time / emulated time, smoothed
-        Clock::time_point m_modeSince{};       // when m_alternating last changed
-        std::chrono::milliseconds m_hold{1000}; // how long to alternate before trying every frame
+        double m_behind = 0.0; // microseconds behind real time
     };
 
     // The one of the GS frontend.

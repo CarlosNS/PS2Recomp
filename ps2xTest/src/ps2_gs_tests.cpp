@@ -4748,7 +4748,9 @@ void register_ps2_gs_tests()
             };
             t.Equals(run(5.0, 25, 5), 0.0, "a light scene is drawn whole");
             const double heavy = run(20.0, 60, 10);
-            t.IsTrue(heavy > 0.42 && heavy <= 0.5, "a heavy one skips every other frame, but for a few tries");
+            t.IsTrue(heavy > 0.42 && heavy <= 0.51, "a heavy one skips every other frame");
+            const double middling = run(20.0, 48, 20);
+            t.IsTrue(middling > 0.25 && middling < 0.4, "one a little too heavy skips about one in three");
             run(20.0, 25, 5);
             t.Equals(run(5.0, 25, 5), 0.0, "and it draws them all again once they fit");
         });

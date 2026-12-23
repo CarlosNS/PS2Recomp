@@ -9,12 +9,15 @@ namespace ps2x
 {
     namespace
     {
-        constexpr double kBehind = 1.05;
-        constexpr double kKeepsUp = 1.02;
-        constexpr std::chrono::milliseconds kShortestHold{1000};
-        constexpr std::chrono::milliseconds kLongestHold{16000};
-        // Every frame drawn for this long without falling behind: it works now.
-        constexpr std::chrono::milliseconds kSettled{3000};
+        // Behind real time by this much, the next frame is not drawn. More than
+        // the frames of a scene that fits come early or late.
+        constexpr double kBehindMicros = 12000.0;
+        // The game makes up for a vblank at most: what it falls behind beyond
+        // that is lost, and skipping more would not bring it back.
+        constexpr double kMostMicros = 20000.0;
+        // Forgotten in every frame, so that an early one is not held against
+        // all those after it.
+        constexpr double kForgivenMicros = 500.0;
         // Frames further apart than this belong to a pause, not to a slow scene.
         constexpr double kPauseMicros = 1000000.0;
     }
@@ -36,10 +39,7 @@ namespace ps2x
         if (wanted != m_setting)
         {
             m_setting = wanted;
-            m_alternating = false;
-            m_lag = 1.0;
-            m_modeSince = now;
-            m_hold = kShortestHold;
+            m_behind = 0.0;
         }
         else if (wanted == kFrameSkipAuto)
         {
@@ -48,51 +48,23 @@ namespace ps2x
         m_frameTick = tick;
         m_frameHost = now;
 
-        const int inRow = m_setting == kFrameSkipAuto ? (m_alternating ? 1 : 0) : std::max(m_setting, 0);
+        const int inRow = m_setting == kFrameSkipAuto ? (m_behind > kBehindMicros ? 1 : 0) : std::max(m_setting, 0);
         m_skippedInRow = m_skipping ? m_skippedInRow + 1 : 0;
         m_skipping = m_skippedInRow < inRow;
         if (!m_skipping)
             m_skippedInRow = 0;
     }
 
-    // While every frame is drawn, falling behind real time is what tells that
-    // it is too much. While alternating, the game keeps up and that says
-    // nothing about drawing them all, so that is tried again after a while,
-    // and less and less often if it keeps failing. A drawn frame that takes
-    // too long on its own (a renderer that works on this thread) puts it off.
+    // What a frame takes over its own time adds up, and a skipped one, which
+    // takes less, makes up for it. So as many are drawn as fit: two in three
+    // where every other one would leave time over.
     void FrameSkipper::followLoad(uint64_t tick, uint64_t vblankMicros, Clock::time_point now)
     {
         const double host = std::chrono::duration<double, std::micro>(now - m_frameHost).count();
         if (tick <= m_frameTick || host > kPauseMicros)
             return;
-        const double ratio = host / (static_cast<double>(tick - m_frameTick) * static_cast<double>(vblankMicros));
-        m_lag = m_lag * 0.75 + ratio * 0.25;
-
-        const auto inMode = now - m_modeSince;
-        if (!m_alternating)
-        {
-            if (m_lag <= kBehind)
-            {
-                if (inMode >= kSettled)
-                    m_hold = kShortestHold;
-                return;
-            }
-            m_alternating = true;
-        }
-        else
-        {
-            if (!m_skipping && ratio > kBehind)
-            {
-                m_modeSince = now;
-                return;
-            }
-            if (inMode < m_hold || m_lag > kKeepsUp)
-                return;
-            m_alternating = false;
-            m_hold = std::min(m_hold * 2, kLongestHold);
-        }
-        m_lag = 1.0;
-        m_modeSince = now;
+        const double own = static_cast<double>(tick - m_frameTick) * static_cast<double>(vblankMicros);
+        m_behind = std::clamp(m_behind + host - own - kForgivenMicros, 0.0, kMostMicros);
     }
 
     FrameSkipper &frameSkipper()

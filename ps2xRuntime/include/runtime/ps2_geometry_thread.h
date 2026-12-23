@@ -39,6 +39,16 @@ public:
                   bool *keptFits = nullptr);
         void setCycle(uint32_t cycle) { m_cycle = cycle; }
 
+        // The same bit by bit, while the data is being put together.
+        struct Place
+        {
+            uint64_t position = 0u; // of the next command
+            size_t kept = 0u;       // pieces gone by
+            bool found = false;
+        };
+        // Through the commands that start before `end`, all there by now.
+        void advance(const uint8_t *data, uint64_t end, const std::vector<PS2KeptPiece> *kept, Place &place);
+
     private:
         uint32_t m_cycle = 0u; // STCYCL, which sizes an UNPACK's data
     };

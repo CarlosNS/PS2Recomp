@@ -70,41 +70,134 @@ namespace
         return chosen;
     }
 
-    // Takes out of a VIF1 chain the pieces that need no copy (see
-    // PS2GuestSources): the texels of its DIRECT commands, each of them a
-    // piece of its own because the command lies in the DMA tag before it.
-    void keepSources(PS2GuestSources &sources, std::vector<GifSegment> &chain, std::vector<PS2KeptPiece> &kept,
-                     std::shared_ptr<const void> &lease)
+    // Puts a DMA chain together, piece by piece as its tags are read: their
+    // data often lies beside them, and nothing has to be fetched from memory
+    // twice. DQ8's list for a frame is 6,500 pieces, most of 16 bytes.
+    //
+    // What a DIRECT command sends can be left out: `sources` keeps a copy of
+    // guest pages that do not change, which is where textures are.
+    class ChainCopy
     {
-        constexpr uint32_t kSmallest = 512u;
-        std::shared_ptr<PS2GuestSources::Lease> held;
-        uint32_t position = 0u;
-        for (size_t i = 0u; i < chain.size(); ++i)
+    public:
+        ChainCopy(PS2GeometryThread *geometry, bool vif1)
+            : m_sources(vif1 && geometry ? geometry->sources().get() : nullptr),
+              m_scanning(vif1 && geometry != nullptr), m_geometry(geometry)
         {
-            GifSegment &piece = chain[i];
-            if (piece.size >= kSmallest && i != 0u && chain[i - 1u].data && chain[i - 1u].size >= 4u)
+            if (m_scanning)
+                scan = geometry->interruptScan();
+        }
+
+        void append(const uint8_t *from, uint32_t size)
+        {
+            if (m_count != 0u)
             {
-                uint32_t command = 0u;
-                std::memcpy(&command, chain[i - 1u].data + chain[i - 1u].size - 4u, sizeof(command));
-                const uint32_t quadwords = (command & 0xFFFFu) == 0u ? 65536u : command & 0xFFFFu;
-                if (((command >> 24) & 0x7Eu) == 0x50u && quadwords * 16u == piece.size)
+                GifSegment &last = m_ahead[(m_first + m_count - 1u) % kAhead];
+                if (last.data + last.size == from)
                 {
-                    if (!held)
-                        held = sources.lease();
-                    uint64_t version = 0u;
-                    if (const uint8_t *copy = held ? sources.find(piece.data, piece.size, version, *held) : nullptr)
-                    {
-                        kept.push_back({position, piece.size, copy, version});
-                        piece = {nullptr, 0u};
-                        continue;
-                    }
+                    last.size += size;
+                    return;
                 }
             }
-            position += piece.size;
+            if (m_count == kAhead)
+                settleFirst();
+            m_ahead[(m_first + m_count++) % kAhead] = {from, size};
+            // On its way while the pieces before it are copied. The large
+            // ones may be left out, and the processor sees those coming.
+            if (size < kSmallestKept)
+                for (uint32_t offset = 0u; offset < size; offset += kLine)
+                    __builtin_prefetch(from + offset);
         }
-        if (!kept.empty())
-            lease = std::move(held);
-    }
+
+        void finish()
+        {
+            while (m_count != 0u)
+                settleFirst();
+            if (m_scanning)
+                scan.advance(data.data(), data.size(), &kept, place);
+            if (!kept.empty())
+                lease = std::move(m_held);
+            if (data.size() > kShort)
+                s_long = std::max(data.size(), s_long - s_long / 16u);
+        }
+
+        std::vector<uint8_t> data;
+        std::vector<PS2KeptPiece> kept;
+        std::shared_ptr<const void> lease;
+        PS2GeometryThread::InterruptScan scan; // where it is after the chain
+        PS2GeometryThread::InterruptScan::Place place;
+
+    private:
+        void settleFirst()
+        {
+            const GifSegment piece = m_ahead[m_first];
+            m_first = (m_first + 1u) % kAhead;
+            --m_count;
+            const size_t before = data.size();
+            if (piece.size >= kSmallestKept && m_sources && m_lastCopied && keep(piece))
+            {
+                m_lastCopied = false;
+            }
+            else
+            {
+                makeRoom(data.size() + piece.size);
+                data.insert(data.end(), piece.data, piece.data + piece.size);
+                m_lastCopied = piece.size >= 4u;
+            }
+            // While it is still in the cache. Not the last piece: whether what
+            // its command takes is left out is known with the next one.
+            if (m_scanning && before >= place.position + kScanned)
+                scan.advance(data.data(), before, &kept, place);
+        }
+
+        // Most chains are short. The others take a buffer that held one like
+        // them, for growing means copying.
+        void makeRoom(size_t bytes)
+        {
+            if (bytes <= data.capacity())
+                return;
+            std::vector<uint8_t> wider = acquireBufferFor(
+                m_geometry, bytes <= kShort ? kShort : std::max({bytes, s_long, data.capacity() * 2u}));
+            wider.insert(wider.end(), data.begin(), data.end());
+            data = std::move(wider);
+        }
+
+        bool keep(const GifSegment &piece)
+        {
+            uint32_t command = 0u;
+            std::memcpy(&command, data.data() + data.size() - 4u, sizeof(command));
+            const uint32_t quadwords = (command & 0xFFFFu) == 0u ? 65536u : command & 0xFFFFu;
+            if (((command >> 24) & 0x7Eu) != 0x50u || quadwords * 16u != piece.size)
+                return false;
+            if (!m_held)
+                m_held = m_sources->lease();
+            uint64_t version = 0u;
+            const uint8_t *copy = m_held ? m_sources->find(piece.data, piece.size, version, *m_held) : nullptr;
+            if (!copy)
+                return false;
+            kept.push_back({static_cast<uint32_t>(data.size()), piece.size, copy, version});
+            return true;
+        }
+
+        static constexpr uint32_t kSmallestKept = 512u, kLine = 64u;
+        static constexpr size_t kAhead = 8u, kScanned = 8192u, kShort = 4096u;
+        static inline thread_local size_t s_long = 0u; // bytes of the longest chain lately
+        std::array<GifSegment, kAhead> m_ahead{};
+        size_t m_first = 0u, m_count = 0u;
+        bool m_lastCopied = false;
+        PS2GuestSources *m_sources;
+        std::shared_ptr<PS2GuestSources::Lease> m_held;
+        const bool m_scanning;
+        PS2GeometryThread *m_geometry;
+    };
+
+    // What the search for interrupts found in the chain just put together.
+    struct ChainScan
+    {
+        const uint8_t *data = nullptr;
+        PS2GeometryThread::InterruptScan after;
+        bool found = false, keptFits = false;
+    };
+    thread_local ChainScan g_chainScan;
 
     // The transfer as if nothing had been left out.
     void putBack(PS2GeometryThread::Transfer &transfer)
@@ -1557,9 +1650,6 @@ bool PS2Memory::writeIORegister(uint32_t address, uint32_t value)
                     std::array<uint32_t, 4> cycleCheckpoint{tagAddr, asr0, asr1, asp};
                     uint64_t cyclePower = 1u;
                     uint64_t cycleDistance = 0u;
-                    std::vector<uint8_t> chainBuf;
-                    std::vector<PS2KeptPiece> chainKept;
-                    std::shared_ptr<const void> chainLease;
                     // A GIF chain is parsed where it lies: the arbiter is
                     // drained before this write returns to the game, so the
                     // memory cannot change underneath it. DQ8 sends ~1 MB a
@@ -1569,17 +1659,15 @@ bool PS2Memory::writeIORegister(uint32_t address, uint32_t value)
                     std::vector<GifSegment> chainSegments;
                     if (gifSegments)
                         chainSegments = m_gifArbiter->acquireSegmentList();
-                    // Any other chain is copied, but only once all of it is
-                    // known, into a buffer that need not grow on the way.
-                    static thread_local std::vector<GifSegment> gathered;
-                    gathered.clear();
-                    std::vector<GifSegment> &segments = gifSegments ? chainSegments : gathered;
-                    const auto appendSegment = [&segments](const uint8_t *data, uint32_t size)
+                    ChainCopy chain(m_geometry.get(), channelBase == 0x10009000u);
+                    const auto appendSegment = [&](const uint8_t *data, uint32_t size)
                     {
-                        if (!segments.empty() && segments.back().data + segments.back().size == data)
-                            segments.back().size += size;
+                        if (!gifSegments)
+                            chain.append(data, size);
+                        else if (!chainSegments.empty() && chainSegments.back().data + chainSegments.back().size == data)
+                            chainSegments.back().size += size;
                         else
-                            segments.push_back(GifSegment{data, size});
+                            chainSegments.push_back(GifSegment{data, size});
                     };
 
                     auto appendData = [&](uint32_t srcAddr, uint32_t qwCount)
@@ -1777,33 +1865,25 @@ bool PS2Memory::writeIORegister(uint32_t address, uint32_t value)
                         pt.chainSegments = std::move(chainSegments);
                         m_pendingGifTransfers.push_back(std::move(pt));
                     }
-                    if (!gathered.empty())
-                    {
-                        if (channelBase == 0x10009000u && m_geometry && m_geometry->sources())
-                            keepSources(*m_geometry->sources(), gathered, chainKept, chainLease);
-                        size_t chainBytes = 0u;
-                        for (const GifSegment &segment : gathered)
-                            chainBytes += segment.size;
-                        chainBuf = acquireBufferFor(m_geometry.get(), chainBytes);
-                        for (const GifSegment &segment : gathered)
-                            if (segment.data)
-                                chainBuf.insert(chainBuf.end(), segment.data, segment.data + segment.size);
-                    }
-                    if (!chainBuf.empty())
+                    chain.finish();
+                    if (!chain.data.empty())
                     {
                         PendingTransfer pt;
                         pt.fromScratchpad = false;
                         pt.srcAddr = 0;
                         pt.qwc = 0;
-                        pt.chainData = std::move(chainBuf);
-                        pt.kept = std::move(chainKept);
-                        pt.lease = std::move(chainLease);
+                        pt.chainData = std::move(chain.data);
+                        pt.kept = std::move(chain.kept);
+                        pt.lease = std::move(chain.lease);
                         if (channelBase == 0x1000A000)
                         {
                             m_pendingGifTransfers.push_back(std::move(pt));
                         }
                         else if (channelBase == 0x10009000u)
                         {
+                            if (m_geometry && m_pendingVif1Transfers.empty())
+                                g_chainScan = {pt.chainData.data(), chain.scan, chain.place.found,
+                                               chain.place.kept == pt.kept.size()};
                             m_pendingVif1Transfers.push_back(std::move(pt));
                         }
                         else if (channelBase == 0x10008000u)
@@ -1915,9 +1995,19 @@ void PS2Memory::queueGeometry()
                 transfer.lease = std::move(p.lease);
                 auto &scan = m_geometry->interruptScan();
                 const auto before = scan;
-                bool fits = true;
-                bool interrupt = scan.find(transfer.data.data(), static_cast<uint32_t>(transfer.data.size()),
-                                           &transfer.kept, &fits);
+                bool fits = true, interrupt = false;
+                if (g_chainScan.data == transfer.data.data())
+                {
+                    scan = g_chainScan.after;
+                    fits = g_chainScan.keptFits;
+                    interrupt = g_chainScan.found;
+                }
+                else
+                {
+                    interrupt = scan.find(transfer.data.data(), static_cast<uint32_t>(transfer.data.size()),
+                                          &transfer.kept, &fits);
+                }
+                g_chainScan.data = nullptr;
                 if (!fits)
                 {
                     putBack(transfer);

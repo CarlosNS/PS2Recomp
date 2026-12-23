@@ -346,10 +346,20 @@ void PS2Memory::processVIF0Data(const uint8_t *data, uint32_t sizeBytes)
 bool PS2GeometryThread::InterruptScan::find(const uint8_t *data, uint32_t sizeBytes,
                                             const std::vector<PS2KeptPiece> *kept, bool *keptFits)
 {
-    bool found = false;
-    size_t nextKept = 0u;
-    uint64_t pos = 0u;
-    while (pos + 4u <= sizeBytes)
+    Place place;
+    advance(data, sizeBytes, kept, place);
+    if (keptFits)
+        *keptFits = !kept || place.kept == kept->size();
+    return place.found;
+}
+
+void PS2GeometryThread::InterruptScan::advance(const uint8_t *data, uint64_t end,
+                                               const std::vector<PS2KeptPiece> *kept, Place &place)
+{
+    bool found = place.found;
+    size_t nextKept = place.kept;
+    uint64_t pos = place.position;
+    while (pos + 4u <= end)
     {
         uint32_t cmd;
         std::memcpy(&cmd, data + pos, sizeof(cmd));
@@ -391,9 +401,7 @@ bool PS2GeometryThread::InterruptScan::find(const uint8_t *data, uint32_t sizeBy
         default: break;
         }
     }
-    if (keptFits)
-        *keptFits = !kept || nextKept == kept->size();
-    return found;
+    place = {pos, nextKept, found};
 }
 
 void PS2Memory::processVIF1Data(uint32_t srcPhys, uint32_t sizeBytes)

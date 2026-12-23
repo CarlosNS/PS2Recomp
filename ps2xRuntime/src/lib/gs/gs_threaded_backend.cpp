@@ -15,6 +15,7 @@
 #include <mutex>
 #include <stdexcept>
 #include <thread>
+#include <utility>
 #include <variant>
 
 #include "ThreadNaming.h"
@@ -212,7 +213,8 @@ struct GSThreadedBackend::Impl
         const uint32_t end = static_cast<uint32_t>(staged.vertices.size());
         const uint32_t shared = goesOn ? 2u : 0u;
         staged.firsts.push_back(end - shared);
-        staged.vertices.insert(staged.vertices.end(), vertices + shared, vertices + run.corners);
+        for (uint32_t i = shared; i < run.corners; ++i)
+            staged.vertices.push_back(vertices[i]);
         ++run.count;
         const size_t size = (run.corners - shared) * sizeof(GSVertex) + sizeof(uint32_t);
         run.bytes += size;
@@ -330,8 +332,15 @@ struct GSThreadedBackend::Impl
         staged = Lot{};
         if (!spares.empty())
         {
+            // The last one the worker finished: some of it is still in the cache.
             staged = std::move(spares.back());
             spares.pop_back();
+        }
+        else
+        {
+            staged.commands.reserve(kStageCommands);
+            if (runBackend)
+                staged.vertices.reserve(kStageRunBytes / sizeof(GSVertex));
         }
     }
 
@@ -537,6 +546,14 @@ struct GSThreadedBackend::Impl
                             progress.notify_all();
                         }
                     }
+                    lot.clear();
+                    {
+                        std::lock_guard lock(mutex);
+                        outstandingBytes -= std::exchange(bytes, 0u);
+                        if (spares.size() < kSpareLots)
+                            spares.push_back(std::move(lot));
+                    }
+                    progress.notify_all();
                 }
             }
             catch (...)
@@ -554,17 +571,7 @@ struct GSThreadedBackend::Impl
                 progress.notify_all();
                 return;
             }
-            for (Lot &lot : lots)
-                lot.clear();
-            {
-                std::lock_guard lock(mutex);
-                outstandingBytes -= bytes;
-                for (Lot &lot : lots)
-                    if (spares.size() < kSpareLots)
-                        spares.push_back(std::move(lot));
-            }
             lots.clear();
-            progress.notify_all();
         }
     }
 
@@ -579,7 +586,7 @@ struct GSThreadedBackend::Impl
     std::condition_variable work, progress;
     std::vector<Lot> pending, spares; // the spare ones are empty
     size_t pendingCommands = 0u;
-    static constexpr size_t kSpareLots = 32u;
+    static constexpr size_t kSpareLots = 64u;
     Lot staged; // guarded by `submission`
     size_t joining = 0u; // size of the upload under way, guarded by `submission`
     std::atomic<bool> idle{false}; // the worker is waiting for commands

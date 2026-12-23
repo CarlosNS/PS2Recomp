@@ -147,6 +147,10 @@ public:
     // display registers are the ones in force at the call.
     using InOrder = std::function<void(const std::function<void()> &)>;
     void latchHostPresentationFrame(const InOrder &inOrder);
+    // For the guest's thread at each vblank: a picture of what the display
+    // holds once what the game has sent so far is drawn. The window thread
+    // shows them. With a backend that does not queue pictures, nothing.
+    void askForPicture(const InOrder &inOrder);
 
     // The game has written SIGNAL, FINISH or LABEL at some point.
     static bool eventsUsed();

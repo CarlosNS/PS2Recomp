@@ -597,16 +597,17 @@ namespace
         std::atomic<bool> passed{false};
         GSPresentationTicket ticket; // none: nothing new to show
         std::exception_ptr error;
+        std::chrono::steady_clock::time_point asked = std::chrono::steady_clock::now();
 
         ~QueuedPresentation();
         bool ready() const { return passed.load(std::memory_order_acquire) && (!ticket || ticket->Ready()); }
     };
-    // The window thread's.
     struct PresentationQueue
     {
+        std::mutex mutex; // over the pictures, their backend and the last tick
         uint64_t backend = 0u;
-        bool queued = false;
-        std::deque<std::shared_ptr<QueuedPresentation>> pictures;
+        std::atomic<bool> queued{false};
+        std::deque<std::shared_ptr<QueuedPresentation>> pictures; // only the window thread takes one out
         uint64_t tick = std::numeric_limits<uint64_t>::max();
     };
     PresentationQueue g_presentations;
@@ -617,6 +618,7 @@ namespace
         if (ticket)
             g_heldSnapshots.fetch_sub(1u, std::memory_order_relaxed);
     }
+    std::atomic<uint64_t> g_merged{0u}, g_refused{0u}, g_shown{0u}, g_delayNanos{0u};
     // Counts the backends there have been: a new one may get the address of the
     // last, and has shown nothing.
     std::atomic<uint64_t> g_backendSerial{1u};
@@ -653,6 +655,8 @@ namespace
             return false;
         if (backend != s_backend || frames != s_frames)
             s_changedAt = tick;
+        if (backend == s_backend && frames > s_frames + 1u)
+            g_merged.fetch_add(frames - s_frames - 1u, std::memory_order_relaxed);
         s_backend = backend;
         s_frames = frames;
         return true;
@@ -661,12 +665,19 @@ namespace
 
 bool gsPresentationsQueued()
 {
-    return g_presentations.queued;
+    return g_presentations.queued.load(std::memory_order_relaxed);
 }
 
 bool gsPresentationReady()
 {
+    std::lock_guard lock(g_presentations.mutex);
     return !g_presentations.pictures.empty() && g_presentations.pictures.front()->ready();
+}
+
+GSPictureStats gsPictureStats()
+{
+    return {g_merged.load(std::memory_order_relaxed), g_refused.load(std::memory_order_relaxed),
+            g_shown.load(std::memory_order_relaxed), g_delayNanos.load(std::memory_order_relaxed)};
 }
 
 void GS::latchHostPresentationFrame()
@@ -674,56 +685,104 @@ void GS::latchHostPresentationFrame()
     latchHostPresentationFrame([](const std::function<void()> &call) { call(); });
 }
 
-void GS::latchHostPresentationFrame(const InOrder &inOrder)
+void GS::askForPicture(const InOrder &inOrder)
 {
     // What the display shows now, not what it shows by the time the draws
     // before this frame are through.
     GSPresentationRequest request{};
     fillDisplayRegisters(m_privRegs, request);
-    GSPresentationTicket ticket;
     GSRasterBackend *backend = nullptr;
+    auto picture = std::make_shared<QueuedPresentation>();
     {
         std::lock_guard<std::mutex> backendLock(m_backendLifetimeMutex);
         backend = m_privRegs ? m_backend.get() : nullptr;
         const uint64_t serial = g_backendSerial.load(std::memory_order_relaxed);
+        std::lock_guard lock(g_presentations.mutex);
         if (g_presentations.backend != serial)
         {
-            g_presentations = {};
+            g_presentations.pictures.clear();
+            g_presentations.tick = std::numeric_limits<uint64_t>::max();
             g_presentations.backend = serial;
         }
+        const bool queued = backend && backend->QueuesPreparedPresentation();
+        g_presentations.queued.store(queued, std::memory_order_relaxed);
+        if (!queued || request.vsyncTick == g_presentations.tick || g_presentations.pictures.size() >= kMostAsked)
+            return;
+        g_presentations.tick = request.vsyncTick;
+        g_presentations.pictures.push_back(picture);
     }
-    g_presentations.queued = backend && backend->QueuesPreparedPresentation();
-    if (g_presentations.queued)
-    {
-        auto &pictures = g_presentations.pictures;
-        if (request.vsyncTick != g_presentations.tick && pictures.size() < kMostAsked)
+    inOrder([this, backend, request, picture]() mutable {
+        try
         {
-            g_presentations.tick = request.vsyncTick;
-            auto picture = std::make_shared<QueuedPresentation>();
-            pictures.push_back(picture);
-            inOrder([this, backend, request, picture]() mutable {
-                try
+            // Like a draw: the window thread keeps the other mutex
+            // while it shows a picture.
+            std::lock_guard<std::recursive_mutex> lock(m_stateMutex);
+            if (m_backend.get() == backend)
+            {
+                if (g_heldSnapshots.load(std::memory_order_relaxed) >= mostPresentations())
+                    g_refused.fetch_add(1u, std::memory_order_relaxed);
+                else if (displayChanged(request.vsyncTick))
                 {
-                    // Like a draw: the window thread keeps the other mutex
-                    // while it shows a picture.
-                    std::lock_guard<std::recursive_mutex> lock(m_stateMutex);
-                    if (m_backend.get() == backend &&
-                        g_heldSnapshots.load(std::memory_order_relaxed) < mostPresentations() &&
-                        displayChanged(request.vsyncTick))
-                    {
-                        fillDisplaySourceUnlocked(request);
-                        picture->ticket = backend->PreparePresentation(request);
-                        if (picture->ticket)
-                            g_heldSnapshots.fetch_add(1u, std::memory_order_relaxed);
-                    }
+                    fillDisplaySourceUnlocked(request);
+                    picture->ticket = backend->PreparePresentation(request);
+                    if (picture->ticket)
+                        g_heldSnapshots.fetch_add(1u, std::memory_order_relaxed);
                 }
-                catch (...)
-                {
-                    picture->error = std::current_exception();
-                }
-                picture->passed.store(true, std::memory_order_release);
-            });
+            }
         }
+        catch (...)
+        {
+            picture->error = std::current_exception();
+        }
+        picture->passed.store(true, std::memory_order_release);
+    });
+}
+
+namespace
+{
+    // PS2X_PICTURES_AT_VBLANK=0: the window thread asks for them, whenever it
+    // looks; to compare.
+    bool askedAtVBlank()
+    {
+        static const bool asked = [] {
+            const char *value = std::getenv("PS2X_PICTURES_AT_VBLANK");
+            return !value || std::strcmp(value, "0") != 0;
+        }();
+        return asked;
+    }
+    // Without a guest that has vblanks (a replay, the tests) the window
+    // thread goes on asking for its pictures.
+    std::atomic<bool> g_vblanksAsk{false};
+}
+
+void gsVBlank(GS &gs, const std::function<void(const std::function<void()> &)> &inOrder)
+{
+    if (!askedAtVBlank() || !gsPresentationsQueued())
+        return;
+    g_vblanksAsk.store(true, std::memory_order_relaxed);
+    gs.askForPicture(inOrder);
+}
+
+void GS::latchHostPresentationFrame(const InOrder &inOrder)
+{
+    GSPresentationRequest request{};
+    fillDisplayRegisters(m_privRegs, request);
+    GSPresentationTicket ticket;
+    std::chrono::steady_clock::time_point asked{};
+    GSRasterBackend *backend = nullptr;
+    {
+        std::lock_guard<std::mutex> backendLock(m_backendLifetimeMutex);
+        backend = m_privRegs ? m_backend.get() : nullptr;
+        g_presentations.queued.store(backend && backend->QueuesPreparedPresentation(), std::memory_order_relaxed);
+    }
+    if (gsPresentationsQueued())
+    {
+        if (!g_vblanksAsk.load(std::memory_order_relaxed))
+            askForPicture(inOrder);
+        std::lock_guard lock(g_presentations.mutex);
+        auto &pictures = g_presentations.pictures;
+        if (g_presentations.backend != g_backendSerial.load(std::memory_order_relaxed))
+            pictures.clear(); // of a backend that is gone
         while (!pictures.empty() && pictures.front()->ready() && !ticket)
         {
             if (pictures.front()->error)
@@ -732,6 +791,7 @@ void GS::latchHostPresentationFrame(const InOrder &inOrder)
             {
                 ticket = std::move(pictures.front()->ticket);
                 pictures.front()->ticket = nullptr;
+                asked = pictures.front()->asked;
                 g_heldSnapshots.fetch_sub(1u, std::memory_order_relaxed);
             }
             pictures.pop_front();
@@ -762,7 +822,13 @@ void GS::latchHostPresentationFrame(const InOrder &inOrder)
 
     PresentationFrame frame{};
     if (ticket)
+    {
         frame = m_backend->DisplayPreparedPresentation(ticket);
+        const auto delay = std::chrono::steady_clock::now() - asked;
+        g_delayNanos.fetch_add(static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(delay).count()),
+                               std::memory_order_relaxed);
+        g_shown.fetch_add(1u, std::memory_order_relaxed);
+    }
     else
     {
         m_backend->Flush();

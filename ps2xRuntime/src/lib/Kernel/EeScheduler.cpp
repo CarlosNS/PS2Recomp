@@ -1,4 +1,6 @@
 #include "runtime/ee_scheduler.h"
+#include "runtime/gs/gs_frame_stats.h"
+#include "runtime/ps2_geometry_thread.h"
 #include "runtime/video_mode.h"
 #include "runtime/ps2_native_iop.h"
 #include "runtime/ps2_save_state.h"
@@ -2685,6 +2687,12 @@ void EeScheduler::processEvent(const EeEvent &event)
         {
             m_runtime.memory().gs().csr.fetch_and(~0x2000ull, std::memory_order_acq_rel);
         }
+        gsVBlank(m_runtime.gsPresentation(), [this](const std::function<void()> &call) {
+            if (PS2GeometryThread *geometry = m_runtime.memory().geometryThread())
+                geometry->post(call);
+            else
+                call();
+        });
         writeGuestU32(m_vsyncFlagAddress, 1u);
         if (m_vsyncTickAddress != 0u)
         {

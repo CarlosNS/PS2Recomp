@@ -1,4 +1,5 @@
 #include "MiniTest.h"
+#include "runtime/ps2_guest_sources.h"
 #include "runtime/ps2_memory.h"
 #include "runtime/gs/gs_frontend.h"
 #include "runtime/gs/ps2_gs_psmct32.h"
@@ -1411,6 +1412,66 @@ void register_ps2_memory_tests()
             t.IsTrue(onThread, "the packets should come from the geometry thread");
             t.IsTrue(!PS2GeometryThread::isCurrent(), "the test is not the geometry thread");
             mem.stopGeometryThread();
+        });
+
+        tc.Run("geometry thread sends textures that stay the same without a copy", [](TestCase &t)
+        {
+            constexpr uint32_t kVif1Ch = 0x10009000u;
+            constexpr uint32_t kList = 0x00024000u, kTexels = 0x00031100u;
+            constexpr uint32_t kQuadwords = 64u;
+            PS2Memory mem;
+            t.IsTrue(mem.initialize(), "PS2Memory initialize should succeed");
+            std::vector<std::vector<uint8_t>> seen;
+            GifArbiter arbiter([&](const uint8_t *data, uint32_t sizeBytes)
+            {
+                std::this_thread::sleep_for(std::chrono::milliseconds(2));
+                if (sizeBytes >= kQuadwords * 16u)
+                    seen.emplace_back(data + sizeBytes - kQuadwords * 16u, data + sizeBytes);
+            });
+            mem.setGifArbiter(&arbiter);
+            mem.startGeometryThread({});
+
+            uint8_t *rdram = mem.getRDRAM();
+            // A chain as DQ8 builds them: the IMAGE tag in a DIRECT of its
+            // own, then the texels, the DIRECT for them in the DMA tag.
+            const auto word = [&](uint32_t at, uint32_t value) { std::memcpy(rdram + at, &value, sizeof(value)); };
+            std::memset(rdram + kList, 0, 0x60u);
+            word(kList, 0x10000001u);                              // CNT, 1 QW
+            word(kList + 12u, makeVifCmd(0x50u, 0u, 1u));
+            word(kList + 16u, 0x8000u | kQuadwords);               // IMAGE, EOP
+            word(kList + 20u, 2u << 26u);
+            word(kList + 32u, 0x30000000u | kQuadwords);           // REF
+            word(kList + 36u, kTexels);
+            word(kList + 44u, makeVifCmd(0x50u, 0u, kQuadwords));
+            word(kList + 48u, 0x70000000u);                        // END
+            const auto before = ps2GuestSourceStats();
+            std::vector<std::vector<uint8_t>> expected;
+            std::vector<uint8_t> texels(kQuadwords * 16u);
+            for (uint32_t list = 0u; list < 60u; ++list)
+            {
+                // Written to now and then, right after a list left.
+                if (list == 0u || list == 20u || list == 21u)
+                {
+                    for (size_t i = 0u; i < texels.size(); ++i)
+                        texels[i] = static_cast<uint8_t>(i * 7u + list);
+                    std::memcpy(rdram + kTexels, texels.data(), texels.size());
+                }
+                expected.push_back(texels);
+                mem.writeIORegister(kVif1Ch + 0x30u, kList);
+                mem.writeIORegister(kVif1Ch + 0x20u, 0u);
+                mem.writeIORegister(kVif1Ch + 0x00u, 0x145u); // STR, TTE, chain, from memory
+                mem.processPendingTransfers();
+            }
+            mem.syncGeometry();
+            t.Equals(seen.size(), expected.size(), "every list should arrive once");
+            t.IsTrue(seen == expected, "the texels should be those of the moment they were sent");
+            const auto after = ps2GuestSourceStats();
+#if defined(__linux__)
+            t.IsTrue(after.bytes > before.bytes, "some of them should have needed no copy");
+            t.IsTrue(after.writtenPages > before.writtenPages, "the writes should have been noticed");
+#endif
+            mem.stopGeometryThread();
+            rdram[kTexels] = 1u; // and nothing is read only any more
         });
 
         tc.Run("geometry thread finishes before the game reads VU1 memory", [](TestCase &t)

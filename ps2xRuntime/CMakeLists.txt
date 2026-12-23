@@ -390,6 +390,7 @@ add_library(ps2_runtime STATIC
     src/lib/gs/gs_threaded_backend.cpp
     src/lib/host_options.cpp
     src/lib/ps2_geometry_thread.cpp
+    src/lib/ps2_guest_sources.cpp
     src/lib/ps2_iop_host.cpp
     src/lib/ps2_memory.cpp
     src/lib/ps2_native_iop.cpp

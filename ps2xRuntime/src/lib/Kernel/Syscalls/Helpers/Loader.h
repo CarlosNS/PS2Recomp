@@ -170,6 +170,7 @@ namespace
             return false;
         }
 
+        ps2GuestMemoryAboutToChange(dst, byteCount);
         file.read(reinterpret_cast<char *>(dst), static_cast<std::streamsize>(byteCount));
         return file.gcount() == static_cast<std::streamsize>(byteCount);
     }

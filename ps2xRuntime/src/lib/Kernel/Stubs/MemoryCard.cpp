@@ -1,3 +1,4 @@
+#include "runtime/ps2_guest_sources.h"
 #include "Common.h"
 #include "MemoryCard.h"
 #include "runtime/ps2_save_state.h"
@@ -1122,6 +1123,7 @@ namespace ps2_stubs
             }
             else
             {
+                ps2GuestMemoryAboutToChange(dst, static_cast<size_t>(size));
                 const size_t bytesRead = std::fread(dst, 1u, static_cast<size_t>(size), it->second.file);
                 result = std::ferror(it->second.file) ? kMcResultDeniedPermit : static_cast<int32_t>(bytesRead);
                 if (std::ferror(it->second.file))

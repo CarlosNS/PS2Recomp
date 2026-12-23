@@ -108,7 +108,11 @@ void PS2GeometryThread::submit(std::vector<Transfer> &&transfers)
 {
     Job job;
     for (const Transfer &transfer : transfers)
+    {
         job.bytes += transfer.data.size();
+        for (const PS2KeptPiece &piece : transfer.kept)
+            job.bytes += piece.size;
+    }
     job.transfers = std::move(transfers);
     push(std::move(job), true);
 }

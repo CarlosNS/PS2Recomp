@@ -1,3 +1,4 @@
+#include "runtime/ps2_guest_sources.h"
 #include "ps2_runtime.h"
 #include "runtime/video_mode.h"
 #include "ps2_log.h"
@@ -1083,6 +1084,7 @@ bool PS2Runtime::loadELF(const std::string &elfPath)
         if (ph.filesz > 0u)
         {
             file.seekg(static_cast<std::streamoff>(ph.offset), std::ios::beg);
+            ps2GuestMemoryAboutToChange(dest, ph.filesz);
             if (!file.read(reinterpret_cast<char *>(dest), ph.filesz))
             {
                 std::cerr << "Failed to read ELF segment " << i << " payload." << std::endl;

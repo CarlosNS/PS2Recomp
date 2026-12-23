@@ -8,9 +8,12 @@
 #include <cstdint>
 #include <exception>
 #include <functional>
+#include <memory>
 #include <mutex>
 #include <thread>
 #include <vector>
+
+#include "runtime/ps2_guest_sources.h"
 
 // Runs everything the game sends to VIF1 and the GIF -- UNPACKs, VU1 programs
 // and the GS frontend -- on a thread of its own, in the order it was sent.
@@ -29,7 +32,11 @@ public:
     class InterruptScan
     {
     public:
-        bool find(const uint8_t *data, uint32_t sizeBytes);
+        // `kept`: what was left out of the data. False in `keptFits` if a
+        // piece is not all that a DIRECT command takes; the search is no good
+        // then.
+        bool find(const uint8_t *data, uint32_t sizeBytes, const std::vector<PS2KeptPiece> *kept = nullptr,
+                  bool *keptFits = nullptr);
         void setCycle(uint32_t cycle) { m_cycle = cycle; }
 
     private:
@@ -40,6 +47,8 @@ public:
     {
         bool vif1 = false; // otherwise GIF PATH3
         std::vector<uint8_t> data;
+        std::vector<PS2KeptPiece> kept; // left out of the data
+        std::shared_ptr<const void> lease; // on those
     };
     // The transfers one DMA start hands over, processed as one.
     using Process = std::function<void(std::vector<Transfer> &)>;
@@ -65,6 +74,10 @@ public:
 
     // The EE thread's.
     InterruptScan &interruptScan() { return m_interruptScan; }
+    std::unique_ptr<PS2GuestSources> &sources() { return m_sources; }
+
+    // The transfer under way, on the thread that processes it.
+    const Transfer *current = nullptr;
 
     struct Stats
     {
@@ -104,6 +117,7 @@ private:
     bool m_stopping = false;
     std::exception_ptr m_error;
     InterruptScan m_interruptScan;
+    std::unique_ptr<PS2GuestSources> m_sources;
     Stats m_stats;
     std::thread m_thread;
 };

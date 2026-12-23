@@ -1,4 +1,5 @@
 #include "runtime/gs/gs_threaded_backend.h"
+#include "runtime/gs/gs_kept_upload.h"
 #include "runtime/gs/gs_run_backend.h"
 #include "runtime/gs/ps2_gs_memory.h"
 
@@ -65,14 +66,20 @@ struct GSThreadedBackend::Impl
     {
         Op op;
         std::variant<std::monostate, GSPrimitiveBatch, Run, GSTransferCommand,
-                     std::vector<uint8_t>, Pixel, Prepare> data;
+                     std::vector<uint8_t>, GSKeptBytes, Pixel, Prepare> data;
         int rounding = std::fegetround();
         size_t bytes() const
         {
             return sizeof(Command) +
-                   (op == Op::Upload ? std::get<std::vector<uint8_t>>(data).size()
+                   (op == Op::Upload ? uploadBytes()
                     : op == Op::Run  ? std::get<Run>(data).primitives.size() * sizeof(GSRunPrimitive)
                                      : 0u);
+        }
+        size_t uploadBytes() const
+        {
+            if (const auto *kept = std::get_if<GSKeptBytes>(&data))
+                return kept->size;
+            return std::get<std::vector<uint8_t>>(data).size();
         }
     };
 
@@ -82,6 +89,7 @@ struct GSThreadedBackend::Impl
         if (!backend)
             throw std::invalid_argument("GS worker requires a backend");
         runBackend = dynamic_cast<GSRunBackend *>(backend.get());
+        keptBackend = dynamic_cast<GSKeptUploadBackend *>(backend.get());
         worker = std::thread([this] { run(); });
     }
 
@@ -178,33 +186,78 @@ struct GSThreadedBackend::Impl
     {
         if (size == 0u)
             return;
+        const GSKeptBytes *kept = keptBackend ? g_gsKeptBytes : nullptr;
+        if (kept && (data < kept->data || data + size > kept->data + kept->size))
+            kept = nullptr;
         {
             std::lock_guard submitLock(submission);
-            if (joining != 0u && !staged.empty() && staged.back().op == Op::Upload)
+            Command *last = joining != 0u && !staged.empty() && staged.back().op == Op::Upload &&
+                            staged.back().uploadBytes() < joining ? &staged.back() : nullptr;
+            if (last)
             {
-                auto &bytes = std::get<std::vector<uint8_t>>(staged.back().data);
-                if (bytes.size() < joining)
-                {
-                    bytes.insert(bytes.end(), data, data + size);
-                    stagedBytes += size;
-                    if (bytes.size() >= joining &&
-                        (stagedBytes >= std::min(kStageBytes, capacity) || idle.load(std::memory_order_acquire)))
-                        publishStaged(false);
-                    return;
-                }
+                if (kept ? !joinKept(*last, *kept, data, size) : !std::holds_alternative<std::vector<uint8_t>>(last->data))
+                    copyKept(*last);
+                if (auto *bytes = std::get_if<std::vector<uint8_t>>(&last->data))
+                    bytes->insert(bytes->end(), data, data + size);
+                stagedBytes += size;
+                if (last->uploadBytes() >= joining &&
+                    (stagedBytes >= std::min(kStageBytes, capacity) || idle.load(std::memory_order_acquire)))
+                    publishStaged(false);
+                return;
             }
             if (size < joining && !failed.load(std::memory_order_acquire))
             {
                 // The rest comes next; an idle worker fetches it if not.
-                std::vector<uint8_t> bytes;
-                bytes.reserve(joining);
-                bytes.assign(data, data + size);
-                staged.push_back({Op::Upload, std::move(bytes)});
+                if (kept)
+                {
+                    staged.push_back({Op::Upload, GSKeptBytes{data, size, kept->version, kept->lease}});
+                }
+                else
+                {
+                    std::vector<uint8_t> bytes;
+                    // Room for the rest, unless it may come without a copy.
+                    if (!keptBackend)
+                        bytes.reserve(joining);
+                    bytes.assign(data, data + size);
+                    staged.push_back({Op::Upload, std::move(bytes)});
+                }
                 stagedBytes += staged.back().bytes();
                 return;
             }
         }
-        enqueue({Op::Upload, std::vector<uint8_t>(data, data + size)});
+        if (kept)
+            enqueue({Op::Upload, GSKeptBytes{data, size, kept->version, kept->lease}});
+        else
+            enqueue({Op::Upload, std::vector<uint8_t>(data, data + size)});
+    }
+
+    // Makes one upload of a staged one and a kept piece that comes right after
+    // it in the same place. The staged one can be a copy: the kept page holds
+    // what lies before the piece as well, so it is enough to look.
+    static bool joinKept(Command &staged, const GSKeptBytes &kept, const uint8_t *data, uint32_t size)
+    {
+        constexpr uintptr_t kPage = 4096u; // or more
+        if (auto *before = std::get_if<GSKeptBytes>(&staged.data))
+        {
+            if (before->data + before->size != data || before->lease != kept.lease)
+                return false;
+            before->size += size;
+            before->version = std::max(before->version, kept.version);
+            return true;
+        }
+        const auto &bytes = std::get<std::vector<uint8_t>>(staged.data);
+        if (reinterpret_cast<uintptr_t>(data) % kPage < bytes.size() ||
+            std::memcmp(data - bytes.size(), bytes.data(), bytes.size()) != 0)
+            return false;
+        const uint32_t before = static_cast<uint32_t>(bytes.size());
+        staged.data = GSKeptBytes{data - before, before + size, kept.version, kept.lease};
+        return true;
+    }
+
+    static void copyKept(Command &staged)
+    {
+        if (const auto *kept = std::get_if<GSKeptBytes>(&staged.data))
+            staged.data = std::vector<uint8_t>(kept->data, kept->data + kept->size);
     }
 
     void transfer(const GSTransferCommand &command)
@@ -316,7 +369,10 @@ struct GSThreadedBackend::Impl
         case Op::Transfer: backend->BeginTransfer(std::get<GSTransferCommand>(command.data)); break;
         case Op::Upload:
         {
-            backend->UploadImageOwned(std::get<std::vector<uint8_t>>(command.data));
+            if (const auto *kept = std::get_if<GSKeptBytes>(&command.data))
+                keptBackend->UploadImageKept(*kept);
+            else
+                backend->UploadImageOwned(std::get<std::vector<uint8_t>>(command.data));
             break;
         }
         case Op::Flush: backend->Flush(); break;
@@ -478,6 +534,7 @@ struct GSThreadedBackend::Impl
 
     std::unique_ptr<GSRasterBackend> backend;
     GSRunBackend *runBackend = nullptr; // the same one, if it takes runs
+    GSKeptUploadBackend *keptBackend = nullptr; // and if it takes uploads without a copy
     const std::shared_ptr<const int> identity = std::make_shared<const int>(0);
     const size_t capacity;
     std::mutex submission, mutex;

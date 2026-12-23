@@ -1,3 +1,4 @@
+#include "runtime/ps2_guest_sources.h"
 #include "Common.h"
 #include "LibC.h"
 #include "ps2_log.h"
@@ -838,6 +839,7 @@ namespace ps2_stubs
 
         if (hostPtr && fp && size > 0 && count > 0)
         {
+            ps2GuestMemoryAboutToChange(hostPtr, static_cast<size_t>(size) * count);
             items_read = ::fread(hostPtr, size, count, fp);
         }
         else

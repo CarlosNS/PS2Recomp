@@ -1,3 +1,4 @@
+#include "runtime/ps2_guest_sources.h"
 #include "Common.h"
 #include "FileIO.h"
 
@@ -194,6 +195,7 @@ namespace ps2_syscalls
         size_t bytesRead = 0;
         {
             std::lock_guard<std::mutex> lock(g_sys_fd_mutex);
+            ps2GuestMemoryAboutToChange(hostBuf, size);
             bytesRead = fread(hostBuf, 1, size, fp);
         }
         if (bytesRead > 0)

@@ -70,6 +70,59 @@ namespace
         return chosen;
     }
 
+    // Takes out of a VIF1 chain the pieces that need no copy (see
+    // PS2GuestSources): the texels of its DIRECT commands, each of them a
+    // piece of its own because the command lies in the DMA tag before it.
+    void keepSources(PS2GuestSources &sources, std::vector<GifSegment> &chain, std::vector<PS2KeptPiece> &kept,
+                     std::shared_ptr<const void> &lease)
+    {
+        constexpr uint32_t kSmallest = 512u;
+        std::shared_ptr<PS2GuestSources::Lease> held;
+        uint32_t position = 0u;
+        for (size_t i = 0u; i < chain.size(); ++i)
+        {
+            GifSegment &piece = chain[i];
+            if (piece.size >= kSmallest && i != 0u && chain[i - 1u].data && chain[i - 1u].size >= 4u)
+            {
+                uint32_t command = 0u;
+                std::memcpy(&command, chain[i - 1u].data + chain[i - 1u].size - 4u, sizeof(command));
+                const uint32_t quadwords = (command & 0xFFFFu) == 0u ? 65536u : command & 0xFFFFu;
+                if (((command >> 24) & 0x7Eu) == 0x50u && quadwords * 16u == piece.size)
+                {
+                    if (!held)
+                        held = sources.lease();
+                    uint64_t version = 0u;
+                    if (const uint8_t *copy = held ? sources.find(piece.data, piece.size, version, *held) : nullptr)
+                    {
+                        kept.push_back({position, piece.size, copy, version});
+                        piece = {nullptr, 0u};
+                        continue;
+                    }
+                }
+            }
+            position += piece.size;
+        }
+        if (!kept.empty())
+            lease = std::move(held);
+    }
+
+    // The transfer as if nothing had been left out.
+    void putBack(PS2GeometryThread::Transfer &transfer)
+    {
+        std::vector<uint8_t> whole;
+        uint32_t from = 0u;
+        for (const PS2KeptPiece &piece : transfer.kept)
+        {
+            whole.insert(whole.end(), transfer.data.begin() + from, transfer.data.begin() + piece.position);
+            whole.insert(whole.end(), piece.data, piece.data + piece.size);
+            from = piece.position;
+        }
+        whole.insert(whole.end(), transfer.data.begin() + from, transfer.data.end());
+        transfer.data = std::move(whole);
+        transfer.kept.clear();
+        transfer.lease.reset();
+    }
+
     inline bool isGsPrivReg(uint32_t addr)
     {
         return Ps2AddressInRange(addr, PS2_GS_PRIV_REG_BASE, PS2_GS_PRIV_REG_SIZE);
@@ -1505,6 +1558,8 @@ bool PS2Memory::writeIORegister(uint32_t address, uint32_t value)
                     uint64_t cyclePower = 1u;
                     uint64_t cycleDistance = 0u;
                     std::vector<uint8_t> chainBuf;
+                    std::vector<PS2KeptPiece> chainKept;
+                    std::shared_ptr<const void> chainLease;
                     // A GIF chain is parsed where it lies: the arbiter is
                     // drained before this write returns to the game, so the
                     // memory cannot change underneath it. DQ8 sends ~1 MB a
@@ -1724,12 +1779,15 @@ bool PS2Memory::writeIORegister(uint32_t address, uint32_t value)
                     }
                     if (!gathered.empty())
                     {
+                        if (channelBase == 0x10009000u && m_geometry && m_geometry->sources())
+                            keepSources(*m_geometry->sources(), gathered, chainKept, chainLease);
                         size_t chainBytes = 0u;
                         for (const GifSegment &segment : gathered)
                             chainBytes += segment.size;
                         chainBuf = acquireBufferFor(m_geometry.get(), chainBytes);
                         for (const GifSegment &segment : gathered)
-                            chainBuf.insert(chainBuf.end(), segment.data, segment.data + segment.size);
+                            if (segment.data)
+                                chainBuf.insert(chainBuf.end(), segment.data, segment.data + segment.size);
                     }
                     if (!chainBuf.empty())
                     {
@@ -1738,6 +1796,8 @@ bool PS2Memory::writeIORegister(uint32_t address, uint32_t value)
                         pt.srcAddr = 0;
                         pt.qwc = 0;
                         pt.chainData = std::move(chainBuf);
+                        pt.kept = std::move(chainKept);
+                        pt.lease = std::move(chainLease);
                         if (channelBase == 0x1000A000)
                         {
                             m_pendingGifTransfers.push_back(std::move(pt));
@@ -1794,6 +1854,9 @@ void PS2Memory::startGeometryThread(std::function<bool()> vu1StopBits)
     m_vu1StopBits = std::move(vu1StopBits);
     m_geometry = std::make_unique<PS2GeometryThread>(
         [this](std::vector<PS2GeometryThread::Transfer> &transfers) { runGeometry(transfers); });
+    const char *keep = std::getenv("PS2X_KEEP_SOURCES");
+    if (!keep || std::strcmp(keep, "0") != 0)
+        m_geometry->sources() = std::make_unique<PS2GuestSources>(m_rdram, PS2_RAM_SIZE);
 }
 
 void PS2Memory::stopGeometryThread()
@@ -1848,7 +1911,20 @@ void PS2Memory::queueGeometry()
                 continue;
             if (transfer.vif1)
             {
-                if (m_geometry->interruptScan().find(transfer.data.data(), static_cast<uint32_t>(transfer.data.size())))
+                transfer.kept = std::move(p.kept);
+                transfer.lease = std::move(p.lease);
+                auto &scan = m_geometry->interruptScan();
+                const auto before = scan;
+                bool fits = true;
+                bool interrupt = scan.find(transfer.data.data(), static_cast<uint32_t>(transfer.data.size()),
+                                           &transfer.kept, &fits);
+                if (!fits)
+                {
+                    putBack(transfer);
+                    scan = before;
+                    interrupt = scan.find(transfer.data.data(), static_cast<uint32_t>(transfer.data.size()));
+                }
+                if (interrupt)
                     m_pendingVifInterrupts.fetch_or(0x2u, std::memory_order_relaxed);
             }
             else
@@ -1877,7 +1953,13 @@ void PS2Memory::runGeometry(std::vector<PS2GeometryThread::Transfer> &transfers)
     for (auto &transfer : transfers)
     {
         if (transfer.vif1)
+        {
+            if (m_geometry)
+                m_geometry->current = &transfer;
             processVIF1Data(transfer.data.data(), static_cast<uint32_t>(transfer.data.size()));
+            if (m_geometry)
+                m_geometry->current = nullptr;
+        }
         else
             submitGifChain(std::move(transfer.data));
     }

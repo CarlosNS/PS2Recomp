@@ -1,4 +1,5 @@
 // Based on Blackline Interactive implementation
+#include "runtime/gs/gs_kept_upload.h"
 #include "runtime/ps2_memory.h"
 #include <algorithm>
 #include <cstring>
@@ -342,9 +343,11 @@ void PS2Memory::processVIF0Data(const uint8_t *data, uint32_t sizeBytes)
 }
 
 // Steps over the same bytes as processVIF1Data.
-bool PS2GeometryThread::InterruptScan::find(const uint8_t *data, uint32_t sizeBytes)
+bool PS2GeometryThread::InterruptScan::find(const uint8_t *data, uint32_t sizeBytes,
+                                            const std::vector<PS2KeptPiece> *kept, bool *keptFits)
 {
     bool found = false;
+    size_t nextKept = 0u;
     uint64_t pos = 0u;
     while (pos + 4u <= sizeBytes)
     {
@@ -376,10 +379,20 @@ bool PS2GeometryThread::InterruptScan::find(const uint8_t *data, uint32_t sizeBy
         case VIF_STCOL: pos += 16u; break;
         case VIF_MPG: pos += count * 8u; break;
         case VIF_DIRECT:
-        case VIF_DIRECTHL: pos += (imm == 0u ? 65536u : imm) * 16u; break;
+        case VIF_DIRECTHL:
+        {
+            const uint32_t payload = (imm == 0u ? 65536u : imm) * 16u;
+            if (kept && nextKept < kept->size() && (*kept)[nextKept].position == pos && (*kept)[nextKept].size == payload)
+                ++nextKept;
+            else
+                pos += payload;
+            break;
+        }
         default: break;
         }
     }
+    if (keptFits)
+        *keptFits = !kept || nextKept == kept->size();
     return found;
 }
 
@@ -401,6 +414,10 @@ void PS2Memory::processVIF1Data(const uint8_t *data, uint32_t sizeBytes)
         return;
 
     uint32_t pos = 0;
+    // What the EE thread left out of the data, in order.
+    const PS2GeometryThread::Transfer *transfer = m_geometry ? m_geometry->current : nullptr;
+    const PS2KeptPiece *kept = transfer && transfer->data.data() == data ? transfer->kept.data() : nullptr;
+    const PS2KeptPiece *const keptEnd = kept ? kept + transfer->kept.size() : nullptr;
 
     while (pos + 4 <= sizeBytes)
     {
@@ -573,7 +590,20 @@ void PS2Memory::processVIF1Data(const uint8_t *data, uint32_t sizeBytes)
             uint32_t qwCount = imm;
             if (qwCount == 0)
                 qwCount = 65536;
-            const uint32_t availableQw = (sizeBytes - pos) / 16u;
+            const PS2KeptPiece *const piece =
+                kept != keptEnd && kept->position == pos && kept->size == qwCount * 16u ? kept++ : nullptr;
+            const uint8_t *const payload = piece ? piece->data : data + pos;
+            GSKeptBytes keptBytes;
+            struct KeptScope
+            {
+                ~KeptScope() { g_gsKeptBytes = nullptr; }
+            } keptScope;
+            if (piece)
+            {
+                keptBytes = {piece->data, piece->size, piece->version, transfer->lease};
+                g_gsKeptBytes = &keptBytes;
+            }
+            const uint32_t availableQw = piece ? qwCount : (sizeBytes - pos) / 16u;
             const bool truncated = qwCount > availableQw;
             if (qwCount > availableQw)
                 qwCount = availableQw;
@@ -593,13 +623,13 @@ void PS2Memory::processVIF1Data(const uint8_t *data, uint32_t sizeBytes)
                     std::memcpy(tag, &imageTag, sizeof(imageTag));
                     // Textures are most of what goes through here: straight
                     // to the GS where they lie, unless something is queued.
-                    const GifSegment pieces[2] = {{tag, sizeof(tag)}, {data + pos, consumedQw * 16u}};
+                    const GifSegment pieces[2] = {{tag, sizeof(tag)}, {payload, consumedQw * 16u}};
                     if (!m_gifArbiter || !m_gifArbiter->processNow(pieces, 2u))
                     {
                         std::vector<uint8_t> imagePacket = m_gifArbiter ? m_gifArbiter->acquireBuffer() : std::vector<uint8_t>{};
                         imagePacket.reserve(16u + consumedQw * 16u);
                         imagePacket.assign(tag, tag + sizeof(tag));
-                        imagePacket.insert(imagePacket.end(), data + pos, data + pos + consumedQw * 16u);
+                        imagePacket.insert(imagePacket.end(), payload, payload + consumedQw * 16u);
                         if (m_gifArbiter)
                         {
                             m_gifArbiter->submit(GifPathId::Path2, std::move(imagePacket), directHl);
@@ -615,7 +645,7 @@ void PS2Memory::processVIF1Data(const uint8_t *data, uint32_t sizeBytes)
                 }
 
                 const uint32_t remainingQw = qwCount - consumedQw;
-                const uint8_t *remainingData = data + pos + consumedQw * 16u;
+                const uint8_t *remainingData = payload + consumedQw * 16u;
                 if (remainingQw != 0u)
                     submitGifPacket(GifPathId::Path2, remainingData, remainingQw * 16u, true, directHl);
                 const uint32_t imageQw = gifImageQwcFromTag(remainingData, remainingQw * 16u);
@@ -630,7 +660,8 @@ void PS2Memory::processVIF1Data(const uint8_t *data, uint32_t sizeBytes)
                 }
             }
 
-            pos += qwCount * 16;
+            if (!piece)
+                pos += qwCount * 16;
             if (truncated)
             {
                 pos = sizeBytes;

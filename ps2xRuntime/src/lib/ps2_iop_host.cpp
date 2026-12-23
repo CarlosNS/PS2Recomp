@@ -1,3 +1,4 @@
+#include "runtime/ps2_guest_sources.h"
 #include "ps2_iop_host.h"
 
 #include "ps2_runtime.h"
@@ -365,6 +366,7 @@ bool PS2IopHostAdapter::readHostFile(uint64_t handle,
         return false;
     }
 
+    ps2GuestMemoryAboutToChange(destination, size);
     bytesRead = size == 0u
                     ? 0u
                     : std::fread(destination, 1u, size, it->second.stream);

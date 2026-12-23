@@ -1,3 +1,4 @@
+#include "runtime/ps2_guest_sources.h"
 #include <algorithm>
 #include <cerrno>
 #include <mutex>
@@ -567,6 +568,7 @@ namespace
             return true;
         }
 
+        ps2GuestMemoryAboutToChange(dst, byteCount);
         std::memset(dst, 0, byteCount);
 #if defined(__unix__) || defined(__APPLE__)
         // Disc reads come in thousands per second (streamed movies and

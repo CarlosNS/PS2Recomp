@@ -459,6 +459,8 @@ public:
         uint32_t srcAddr = 0;
         uint32_t qwc = 0;
         std::vector<uint8_t> chainData;
+        std::vector<PS2KeptPiece> kept; // left out of chainData
+        std::shared_ptr<const void> lease;
         // GIF chain left in guest memory (see GifArbiter::submitSegments).
         std::vector<GifSegment> chainSegments;
     };

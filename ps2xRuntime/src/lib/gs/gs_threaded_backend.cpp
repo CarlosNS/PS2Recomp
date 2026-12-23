@@ -448,6 +448,28 @@ struct GSThreadedBackend::Impl
         }
     }
 
+    // The commands lie cold in memory when their turn comes, and a small core
+    // waits for each line of them: ask for the next ones beforehand.
+    static void fetchAhead(const std::vector<Command> &batch, size_t index)
+    {
+#if defined(__GNUC__)
+        if (index + 2u < batch.size())
+        {
+            const Command &later = batch[index + 2u];
+            __builtin_prefetch(&later.op);
+            __builtin_prefetch(&later.rounding);
+        }
+        if (index + 1u < batch.size() && batch[index + 1u].op == Op::Run)
+        {
+            const char *const state = reinterpret_cast<const char *>(&batch[index + 1u]);
+            for (size_t line = 64u; line < sizeof(Run); line += 64u)
+                __builtin_prefetch(state + line);
+        }
+#else
+        (void)batch, (void)index;
+#endif
+    }
+
     void run()
     {
         rounding = std::fegetround();
@@ -495,6 +517,7 @@ struct GSThreadedBackend::Impl
                     for (size_t index = 0u; index < batch.size(); ++index)
                     {
                         const auto &command = batch[index];
+                        fetchAhead(batch, index);
                         // Consecutive primitives under one rounding mode go to the
                         // backend as a run: DQ8 sends over a million a second.
                         if (command.op == Op::Submit)

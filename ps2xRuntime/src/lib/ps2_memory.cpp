@@ -83,8 +83,10 @@ namespace
     class ChainCopy
     {
     public:
-        ChainCopy(PS2GeometryThread *geometry, bool vif1)
-            : m_sources(vif1 && geometry ? geometry->sources().get() : nullptr),
+        // `start`: address of its first tag.
+        ChainCopy(PS2GeometryThread *geometry, bool vif1, uint32_t start)
+            : m_lately(s_lately[(start >> 4) % s_lately.size()]), m_start(start),
+              m_sources(vif1 && geometry ? geometry->sources().get() : nullptr),
               m_scanning(vif1 && geometry != nullptr), m_geometry(geometry)
         {
             if (m_scanning)
@@ -121,7 +123,10 @@ namespace
             if (!kept.empty())
                 lease = std::move(m_held);
             if (data.size() > kShort)
+            {
                 s_long = std::max(data.size(), s_long - s_long / 16u);
+                m_lately = {m_start, data.size()};
+            }
         }
 
         std::vector<uint8_t> data;
@@ -159,8 +164,11 @@ namespace
         {
             if (bytes <= data.capacity())
                 return;
+            // As long as the last one that began there, and some more. With the
+            // longest of all for each, a queue of 16 MB took 45.
+            const size_t expected = m_lately.start == m_start ? m_lately.bytes + m_lately.bytes / 8u : s_long;
             std::vector<uint8_t> wider = acquireBufferFor(
-                m_geometry, bytes <= kShort ? kShort : std::max({bytes, s_long, data.capacity() * 2u}));
+                m_geometry, bytes <= kShort ? kShort : std::max({bytes, expected, data.capacity() * 2u}));
             wider.insert(wider.end(), data.begin(), data.end());
             data = std::move(wider);
         }
@@ -185,6 +193,14 @@ namespace
         static constexpr uint32_t kSmallestKept = 512u, kLine = 64u;
         static constexpr size_t kAhead = 8u, kScanned = 8192u, kShort = 4096u;
         static inline thread_local size_t s_long = 0u; // bytes of the longest chain lately
+        struct Lately
+        {
+            uint32_t start; // of the chain
+            size_t bytes;   // it had
+        };
+        static inline thread_local std::array<Lately, 64> s_lately{};
+        Lately &m_lately;
+        const uint32_t m_start;
         std::array<GifSegment, kAhead> m_ahead{};
         size_t m_first = 0u, m_count = 0u;
         bool m_lastCopied = false;
@@ -1870,7 +1886,7 @@ bool PS2Memory::writeIORegister(uint32_t address, uint32_t value)
                     std::vector<GifSegment> chainSegments;
                     if (gifSegments)
                         chainSegments = m_gifArbiter->acquireSegmentList();
-                    ChainCopy chain(m_geometry.get(), channelBase == 0x10009000u);
+                    ChainCopy chain(m_geometry.get(), channelBase == 0x10009000u, regs.tadr);
                     const auto appendSegment = [&](const uint8_t *data, uint32_t size)
                     {
                         if (!gifSegments)
@@ -2098,7 +2114,7 @@ uint64_t PS2Memory::startList(uint32_t tadr, uint32_t chcr)
     {
         PS2GeometryThread::List &made = m_geometry->list();
         auto &search = m_geometry->interruptScan();
-        ChainCopy chain(m_geometry.get(), true);
+        ChainCopy chain(m_geometry.get(), true, from.tadr);
         made.end = from;
         walkChain(kChannel, made.end, [&chain](const uint8_t *data, uint32_t size) { chain.append(data, size); });
         chain.finish();

@@ -186,7 +186,7 @@ struct GSThreadedBackend::Impl
         // Handed over in groups: per-command locking and wakeups cost more
         // than the copies. An idle worker gets them at once.
         if (flush || staged.commands.size() >= kStageCommands ||
-            staged.bytes >= std::min(kStageBytes, capacity) || idle.load(std::memory_order_acquire))
+            staged.bytes >= std::min(kStageBytes, capacity) || takeIdle())
             publishStaged(flush);
     }
 
@@ -251,7 +251,7 @@ struct GSThreadedBackend::Impl
         const size_t size = (run.corners - shared) * sizeof(GSVertex) + sizeof(uint32_t);
         run.bytes += size;
         staged.bytes += size;
-        if (staged.bytes >= std::min(kStageRunBytes, capacity) || idle.load(std::memory_order_acquire))
+        if (staged.bytes >= std::min(kStageRunBytes, capacity) || takeIdle())
             publishStaged(false);
     }
 
@@ -277,7 +277,7 @@ struct GSThreadedBackend::Impl
                     bytes->insert(bytes->end(), data, data + size);
                 staged.bytes += size;
                 if (last->uploadBytes() >= joining &&
-                    (staged.bytes >= std::min(kStageBytes, capacity) || idle.load(std::memory_order_acquire)))
+                    (staged.bytes >= std::min(kStageBytes, capacity) || takeIdle()))
                     publishStaged(false);
                 return;
             }
@@ -353,6 +353,14 @@ struct GSThreadedBackend::Impl
         const uint64_t bits = GSMem::BitsPerPixel(static_cast<GSMem::PixelStorageMode>(command.bitbltbuf.dpsm & 0x3Fu));
         const size_t bytes = static_cast<size_t>((uint64_t(command.trxreg.rrw) * command.trxreg.rrh * bits + 7u) / 8u);
         return bytes <= kMostJoined ? bytes : 0u;
+    }
+
+    // The worker waits for commands: hand over what there is. Only once for each
+    // time it waits. It takes a while to wake up, and the thousands of commands
+    // in between went one by one, each in a lot of its own with room for many.
+    bool takeIdle()
+    {
+        return idle.load(std::memory_order_relaxed) && idle.exchange(false, std::memory_order_acquire);
     }
 
     // Caller holds `submission` and `mutex`.
@@ -646,10 +654,10 @@ struct GSThreadedBackend::Impl
     std::condition_variable work, progress;
     std::vector<Lot> pending, spares; // the spare ones are empty
     size_t pendingCommands = 0u;
-    static constexpr size_t kSpareLots = 64u;
+    static constexpr size_t kSpareLots = 128u;
     Lot staged; // guarded by `submission`
     size_t joining = 0u; // size of the upload under way, guarded by `submission`
-    std::atomic<bool> idle{false}; // the worker is waiting for commands
+    std::atomic<bool> idle{false}; // the worker waits for commands, and nobody has sent any yet
     std::atomic<bool> failed{false}; // set with `error`, read without `mutex`
     static constexpr size_t kStageCommands = 128u;
     static constexpr size_t kStageBytes = 256u * 1024u;

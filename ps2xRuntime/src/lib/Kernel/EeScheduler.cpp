@@ -26,6 +26,17 @@
 
 namespace
 {
+    // How many fields the game may run behind the clock and still make up for
+    // later. A second one lets a frame that took too long lean on the next.
+    int64_t catchUpFields()
+    {
+        static const int64_t fields = [] {
+            const char *value = std::getenv("PS2X_CATCH_UP_FIELDS");
+            return std::clamp(value ? std::atol(value) : 1l, 1l, 10l);
+        }();
+        return fields;
+    }
+
     // DQ8_EE_WAIT_STATS: every 10 s, how long the EE thread slept on the host
     // clock and what it was waiting for.
     struct EeWaitStats
@@ -2640,7 +2651,7 @@ void EeScheduler::processDueDeadlines()
                 // Preserve the guest event stream while bounding old host debt.
                 // Both children belong to this same host VBlank boundary.
                 const auto now = pacingNow();
-                const auto boundary = ee_host_pacing::vblankBoundary(scheduled.hostDeadline, now, vblankPeriod());
+                const auto boundary = ee_host_pacing::vblankBoundary(scheduled.hostDeadline, now, vblankPeriod() * catchUpFields());
                 traceVBlankPacing(m_vsyncTick + 1u, scheduled.deadlineCycle, now, boundary);
                 scheduleEvent(scheduled.deadlineCycle + kVBlankDurationCycles,
                               boundary.host + kVBlankDuration,

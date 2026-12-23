@@ -14,12 +14,12 @@ struct VBlankBoundary {
 };
 
 inline VBlankBoundary vblankBoundary(Clock::time_point scheduled, Clock::time_point now,
-                                     Clock::duration fieldPeriod) {
+                                     Clock::duration credit) {
     const auto lateness = now > scheduled ? now - scheduled : Clock::duration::zero();
-    const bool rebased = lateness > fieldPeriod;
-    // Keep one field of catch-up credit: a slow two-field game frame should
+    const bool rebased = lateness > credit;
+    // One field of catch-up credit at least: a slow two-field game frame should
     // not incur a fresh host wait between both already-earned guest VBlanks.
-    return {rebased ? now - fieldPeriod : scheduled, lateness, rebased};
+    return {rebased ? now - credit : scheduled, lateness, rebased};
 }
 
 // Internal deterministic-clock seam. Production keeps this null; tests install

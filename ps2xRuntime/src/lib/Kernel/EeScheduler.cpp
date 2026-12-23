@@ -2726,6 +2726,10 @@ void EeScheduler::processEvent(const EeEvent &event)
         dispatchIrq(false, 3u);
         break;
     case EeEventType::Dmac:
+        if (event.id == 1u)
+            m_runtime.memory().finishList();
+        for (const uint32_t cause : m_runtime.memory().consumeCompletedDmacCauses())
+            dispatchIrq(true, cause);
         break;
     case EeEventType::Alarm:
     {
@@ -2892,6 +2896,13 @@ void EeScheduler::scheduleEvent(uint64_t deadlineCycle,
         updateNextDeadline();
     }
     m_eventCv.notify_one();
+}
+
+void EeScheduler::scheduleDmac(uint64_t cycles, uint32_t cause)
+{
+    // In guest time alone: 1 ns, as one that never waits for the wall clock.
+    scheduleEvent(m_eeCycle + cycles, std::chrono::steady_clock::time_point{std::chrono::steady_clock::duration{1}},
+                  EeEvent{EeEventType::Dmac, cause, 0});
 }
 
 void EeScheduler::updateNextDeadline()

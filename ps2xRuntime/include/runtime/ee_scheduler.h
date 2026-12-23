@@ -297,6 +297,8 @@ public:
     void run();
     void requestStop();
     void postEvent(EeEvent event);
+    // A DMA transfer that started now ends in so many cycles.
+    void scheduleDmac(uint64_t cycles, uint32_t cause);
     [[nodiscard]] bool checkpointDue(uint32_t cycles = kGeneratedCheckpointCycles) noexcept;
     // The tail of checkpointDue once the cycles are charged and nothing
     // earlier answered: slice expiry and rotation to a ready peer.

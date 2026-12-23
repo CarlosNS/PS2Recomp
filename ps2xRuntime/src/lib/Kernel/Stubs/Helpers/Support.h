@@ -1,3 +1,4 @@
+#include "../../Syscalls/Interrupt.h"
 #include "runtime/ps2_guest_sources.h"
 #include <algorithm>
 #include <cerrno>
@@ -1569,11 +1570,20 @@ namespace
             chcr |= 0x4u; // MODE=1 chain.
         }
 
-        mem.writeIORegister(channelBase + 0x20u, qwc & 0xFFFFu);
-        mem.writeIORegister(channelBase + 0x10u, madr);
-        mem.writeIORegister(channelBase + 0x30u, tadr);
-        mem.writeIORegister(channelBase + 0x00u, chcr);
-        mem.processPendingTransfers();
+        const uint64_t listCycles =
+            channelBase == 0x10009000u && !preferNormalCount ? mem.startList(tadr, chcr) : 0u;
+        if (listCycles != 0u)
+        {
+            ps2_syscalls::endDmacTransferIn(runtime, listCycles, 1u);
+        }
+        else
+        {
+            mem.writeIORegister(channelBase + 0x20u, qwc & 0xFFFFu);
+            mem.writeIORegister(channelBase + 0x10u, madr);
+            mem.writeIORegister(channelBase + 0x30u, tadr);
+            mem.writeIORegister(channelBase + 0x00u, chcr);
+            mem.processPendingTransfers();
+        }
 
         std::vector<uint32_t> completedCauses = mem.consumeCompletedDmacCauses();
         if (completedCauses.empty() && (mem.readIORegister(channelBase + 0x00u) & 0x100u) == 0u)
@@ -1673,6 +1683,12 @@ namespace
             }
         }
 
+        if (mode == 0u && channelBase == 0x10009000u)
+        {
+            runtime->memory().finishList();
+            for (const uint32_t cause : runtime->memory().consumeCompletedDmacCauses())
+                ps2_syscalls::dispatchDmacHandlersForCause(rdram, runtime, cause);
+        }
         const uint32_t chcr = runtime->memory().readIORegister(channelBase + 0x00u);
         const bool hwBusy = (chcr & 0x100u) != 0;
         return ((modelBusy || hwBusy) && mode != 0) ? 1 : 0;

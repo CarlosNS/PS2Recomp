@@ -199,6 +199,14 @@ namespace
     };
     thread_local ChainScan g_chainScan;
 
+    size_t wholeSize(const PS2GeometryThread::Transfer &transfer)
+    {
+        size_t bytes = transfer.data.size();
+        for (const PS2KeptPiece &piece : transfer.kept)
+            bytes += piece.size;
+        return bytes;
+    }
+
     // The transfer as if nothing had been left out.
     void putBack(PS2GeometryThread::Transfer &transfer)
     {
@@ -1410,8 +1418,217 @@ void PS2Memory::write128(uint32_t address, __m128i value)
     }
 }
 
+template <typename Registers, typename Append>
+void PS2Memory::walkChain(uint32_t channelBase, Registers &regs, Append &&append)
+{
+    uint32_t &chcr = regs.chcr;
+    uint32_t &tagAddr = regs.tadr;
+    uint32_t &asr0 = regs.asr0;
+    uint32_t &asr1 = regs.asr1;
+    uint32_t asp = (chcr >> 4) & 0x3u;
+    const bool tieEnabled = (chcr & (1u << 7)) != 0u;
+    const bool transferVifTagData = (chcr & (1u << 6)) != 0u &&
+        (channelBase == 0x10009000u || channelBase == 0x10008000u);
+    // Brent's cycle check includes the return stack, so finite CALL
+    // chains can reuse a subchain without an arbitrary tag limit.
+    std::array<uint32_t, 4> cycleCheckpoint{tagAddr, asr0, asr1, asp};
+    uint64_t cyclePower = 1u;
+    uint64_t cycleDistance = 0u;
+    auto appendData = [&](uint32_t srcAddr, uint32_t qwCount)
+    {
+        const uint64_t bytes64 = static_cast<uint64_t>(qwCount) * 16ull;
+        uint32_t bytes = (bytes64 > 0xFFFFFFFFull) ? 0xFFFFFFFFu : static_cast<uint32_t>(bytes64);
+        const bool scratch = isScratchpad(srcAddr);
+        uint32_t src = 0;
+        src = translateAddress(srcAddr);
+        const uint8_t *base2;
+        uint32_t maxSz2;
+        if (scratch)
+        {
+            base2 = m_scratchpad;
+            maxSz2 = PS2_SCRATCHPAD_SIZE;
+        }
+        else
+        {
+            base2 = m_rdram;
+            maxSz2 = PS2_RAM_SIZE;
+        }
+
+        while (bytes > 0)
+        {
+            if (src >= maxSz2)
+                src = 0;
+            uint32_t chunk = bytes;
+            if (src + chunk > maxSz2)
+                chunk = maxSz2 - src;
+            if (chunk == 0)
+                break;
+            append(base2 + src, chunk);
+            bytes -= chunk;
+            src += chunk;
+        }
+    };
+
+    auto appendVifTagData = [&](uint32_t localTagAddr)
+    {
+        uint32_t tagPhys = 0u;
+        const bool tagScratch = isScratchpad(localTagAddr);
+        tagPhys = translateAddress(localTagAddr);
+
+        const uint8_t *localBase = tagScratch ? m_scratchpad : m_rdram;
+        const uint32_t localMax = tagScratch ? PS2_SCRATCHPAD_SIZE : PS2_RAM_SIZE;
+        if (tagPhys + 16u > localMax)
+            return;
+
+        // With TTE, every tag supplies two VIFcodes before its payload.
+        append(localBase + tagPhys + 8u, 8u);
+    };
+
+    uint32_t lastTagUpper = (chcr >> 16) & 0xFFFFu;
+
+    while (true)
+    {
+        const uint32_t currentTagAddr = tagAddr;
+        const bool tagInSPR = isScratchpad(tagAddr);
+        uint32_t physTag = 0;
+        try
+        {
+            physTag = translateAddress(tagAddr);
+        }
+        catch (...)
+        {
+            break;
+        }
+        const uint8_t *tagBase;
+        uint32_t tagMax;
+        if (tagInSPR)
+        {
+            tagBase = m_scratchpad;
+            tagMax = PS2_SCRATCHPAD_SIZE;
+        }
+        else
+        {
+            tagBase = m_rdram;
+            tagMax = PS2_RAM_SIZE;
+        }
+        if (physTag + 16 > tagMax)
+            break;
+
+        const uint8_t *tp = tagBase + physTag;
+        uint64_t tag = loadScalar<uint64_t>(tp, 0, 16, "dma chain tag", tagAddr);
+        uint16_t tagQwc = static_cast<uint16_t>(tag & 0xFFFF);
+        uint32_t id = static_cast<uint32_t>((tag >> 28) & 0x7);
+        const bool irq = ((tag >> 31) & 0x1ull) != 0ull;
+        uint32_t addr = static_cast<uint32_t>((tag >> 32) & 0x7FFFFFFF);
+        lastTagUpper = static_cast<uint32_t>((tag >> 16) & 0xFFFFu);
+
+        uint32_t dataAddr = 0;
+        bool hasPayload = (tagQwc > 0);
+        bool endChain = false;
+
+        switch (id)
+        {
+        case 0:
+            dataAddr = addr;
+            tagAddr = tagAddr + 16;
+            endChain = true;
+            break;
+        case 1:
+            dataAddr = tagAddr + 16;
+            tagAddr = dataAddr + static_cast<uint32_t>(tagQwc) * 16u;
+            break;
+        case 2:
+            dataAddr = tagAddr + 16;
+            tagAddr = addr;
+            break;
+        case 3:
+        case 4:
+            dataAddr = addr;
+            tagAddr = tagAddr + 16;
+            break;
+        case 5:
+            dataAddr = tagAddr + 16;
+            {
+                const uint32_t retAddr = dataAddr + static_cast<uint32_t>(tagQwc) * 16u;
+                if (asp == 0u)
+                {
+                    asr0 = retAddr;
+                    asp = 1u;
+                }
+                else if (asp == 1u)
+                {
+                    asr1 = retAddr;
+                    asp = 2u;
+                }
+            }
+            tagAddr = addr;
+            break;
+        case 6:
+            dataAddr = tagAddr + 16;
+            if (asp == 2u)
+            {
+                tagAddr = asr1;
+                asp = 1u;
+            }
+            else if (asp == 1u)
+            {
+                tagAddr = asr0;
+                asp = 0u;
+            }
+            else
+            {
+                endChain = true;
+            }
+            break;
+        case 7:
+            dataAddr = tagAddr + 16;
+            endChain = true;
+            break;
+        default:
+            hasPayload = false;
+            endChain = true;
+            break;
+        }
+
+        if (transferVifTagData)
+            appendVifTagData(currentTagAddr);
+
+        if (hasPayload)
+        {
+            appendData(dataAddr, tagQwc);
+        }
+        if (irq && tieEnabled)
+            endChain = true;
+        if (endChain)
+            break;
+        const std::array<uint32_t, 4> nextState{tagAddr, asr0, asr1, asp};
+        if (nextState == cycleCheckpoint)
+        {
+            RUNTIME_ERROR("[DMA] cyclic source chain at 0x" << std::hex
+                          << tagAddr << " on channel 0x" << channelBase << std::dec << '\n');
+            break;
+        }
+        if (++cycleDistance == cyclePower)
+        {
+            cycleCheckpoint = nextState;
+            cyclePower *= 2u;
+            cycleDistance = 0u;
+        }
+    }
+
+    chcr = (chcr & ~(0x3u << 4)) | ((asp & 0x3u) << 4);
+    chcr = (chcr & 0x0000FFFFu) | (lastTagUpper << 16);
+}
+
 bool PS2Memory::writeIORegister(uint32_t address, uint32_t value)
 {
+    if (m_geometry && m_geometry->list().underWay && !PS2GeometryThread::isCurrent())
+    {
+        if ((address & 0xFFFFFF00u) == 0x10009000u)
+            finishList(); // the channel is taken
+        else if (address == 0x10003C10u || address == 0x10003C40u)
+            m_geometry->waitGathered(); // their part in the search for interrupts
+    }
     size_t timerIndex = 0u;
     uint32_t timerOffset = 0u;
     if (decodeEeTimerRegister(address, timerIndex, timerOffset))
@@ -1638,18 +1855,8 @@ bool PS2Memory::writeIORegister(uint32_t address, uint32_t value)
                 }
                 else if (mode == 1)
                 {
-                    uint32_t tagAddr = m_ioRegisters[channelBase + 0x30];
-                    uint32_t asr0 = m_ioRegisters[channelBase + 0x40];
-                    uint32_t asr1 = m_ioRegisters[channelBase + 0x50];
-                    uint32_t asp = (chcr >> 4) & 0x3u;
-                    const bool tieEnabled = (chcr & (1u << 7)) != 0u;
-                    const bool transferVifTagData = (chcr & (1u << 6)) != 0u &&
-                        (channelBase == 0x10009000u || channelBase == 0x10008000u);
-                    // Brent's cycle check includes the return stack, so finite CALL
-                    // chains can reuse a subchain without an arbitrary tag limit.
-                    std::array<uint32_t, 4> cycleCheckpoint{tagAddr, asr0, asr1, asp};
-                    uint64_t cyclePower = 1u;
-                    uint64_t cycleDistance = 0u;
+                    PS2GeometryThread::List::Registers regs{chcr, m_ioRegisters[channelBase + 0x30],
+                                                            m_ioRegisters[channelBase + 0x40], m_ioRegisters[channelBase + 0x50]};
                     // A GIF chain is parsed where it lies: the arbiter is
                     // drained before this write returns to the game, so the
                     // memory cannot change underneath it. DQ8 sends ~1 MB a
@@ -1670,193 +1877,11 @@ bool PS2Memory::writeIORegister(uint32_t address, uint32_t value)
                             chainSegments.push_back(GifSegment{data, size});
                     };
 
-                    auto appendData = [&](uint32_t srcAddr, uint32_t qwCount)
-                    {
-                        const uint64_t bytes64 = static_cast<uint64_t>(qwCount) * 16ull;
-                        uint32_t bytes = (bytes64 > 0xFFFFFFFFull) ? 0xFFFFFFFFu : static_cast<uint32_t>(bytes64);
-                        const bool scratch = isScratchpad(srcAddr);
-                        uint32_t src = 0;
-                        src = translateAddress(srcAddr);
-                        const uint8_t *base2;
-                        uint32_t maxSz2;
-                        if (scratch)
-                        {
-                            base2 = m_scratchpad;
-                            maxSz2 = PS2_SCRATCHPAD_SIZE;
-                        }
-                        else
-                        {
-                            base2 = m_rdram;
-                            maxSz2 = PS2_RAM_SIZE;
-                        }
-
-                        while (bytes > 0)
-                        {
-                            if (src >= maxSz2)
-                                src = 0;
-                            uint32_t chunk = bytes;
-                            if (src + chunk > maxSz2)
-                                chunk = maxSz2 - src;
-                            if (chunk == 0)
-                                break;
-                            appendSegment(base2 + src, chunk);
-                            bytes -= chunk;
-                            src += chunk;
-                        }
-                    };
-
-                    auto appendVifTagData = [&](uint32_t localTagAddr)
-                    {
-                        uint32_t tagPhys = 0u;
-                        const bool tagScratch = isScratchpad(localTagAddr);
-                        tagPhys = translateAddress(localTagAddr);
-
-                        const uint8_t *localBase = tagScratch ? m_scratchpad : m_rdram;
-                        const uint32_t localMax = tagScratch ? PS2_SCRATCHPAD_SIZE : PS2_RAM_SIZE;
-                        if (tagPhys + 16u > localMax)
-                            return;
-
-                        // With TTE, every tag supplies two VIFcodes before its payload.
-                        appendSegment(localBase + tagPhys + 8u, 8u);
-                    };
-
-                    uint32_t lastTagUpper = (chcr >> 16) & 0xFFFFu;
-
-                    while (true)
-                    {
-                        const uint32_t currentTagAddr = tagAddr;
-                        const bool tagInSPR = isScratchpad(tagAddr);
-                        uint32_t physTag = 0;
-                        try
-                        {
-                            physTag = translateAddress(tagAddr);
-                        }
-                        catch (...)
-                        {
-                            break;
-                        }
-                        const uint8_t *tagBase;
-                        uint32_t tagMax;
-                        if (tagInSPR)
-                        {
-                            tagBase = m_scratchpad;
-                            tagMax = PS2_SCRATCHPAD_SIZE;
-                        }
-                        else
-                        {
-                            tagBase = m_rdram;
-                            tagMax = PS2_RAM_SIZE;
-                        }
-                        if (physTag + 16 > tagMax)
-                            break;
-
-                        const uint8_t *tp = tagBase + physTag;
-                        uint64_t tag = loadScalar<uint64_t>(tp, 0, 16, "dma chain tag", tagAddr);
-                        uint16_t tagQwc = static_cast<uint16_t>(tag & 0xFFFF);
-                        uint32_t id = static_cast<uint32_t>((tag >> 28) & 0x7);
-                        const bool irq = ((tag >> 31) & 0x1ull) != 0ull;
-                        uint32_t addr = static_cast<uint32_t>((tag >> 32) & 0x7FFFFFFF);
-                        lastTagUpper = static_cast<uint32_t>((tag >> 16) & 0xFFFFu);
-
-                        uint32_t dataAddr = 0;
-                        bool hasPayload = (tagQwc > 0);
-                        bool endChain = false;
-
-                        switch (id)
-                        {
-                        case 0:
-                            dataAddr = addr;
-                            tagAddr = tagAddr + 16;
-                            endChain = true;
-                            break;
-                        case 1:
-                            dataAddr = tagAddr + 16;
-                            tagAddr = dataAddr + static_cast<uint32_t>(tagQwc) * 16u;
-                            break;
-                        case 2:
-                            dataAddr = tagAddr + 16;
-                            tagAddr = addr;
-                            break;
-                        case 3:
-                        case 4:
-                            dataAddr = addr;
-                            tagAddr = tagAddr + 16;
-                            break;
-                        case 5:
-                            dataAddr = tagAddr + 16;
-                            {
-                                const uint32_t retAddr = dataAddr + static_cast<uint32_t>(tagQwc) * 16u;
-                                if (asp == 0u)
-                                {
-                                    asr0 = retAddr;
-                                    asp = 1u;
-                                }
-                                else if (asp == 1u)
-                                {
-                                    asr1 = retAddr;
-                                    asp = 2u;
-                                }
-                            }
-                            tagAddr = addr;
-                            break;
-                        case 6:
-                            dataAddr = tagAddr + 16;
-                            if (asp == 2u)
-                            {
-                                tagAddr = asr1;
-                                asp = 1u;
-                            }
-                            else if (asp == 1u)
-                            {
-                                tagAddr = asr0;
-                                asp = 0u;
-                            }
-                            else
-                            {
-                                endChain = true;
-                            }
-                            break;
-                        case 7:
-                            dataAddr = tagAddr + 16;
-                            endChain = true;
-                            break;
-                        default:
-                            hasPayload = false;
-                            endChain = true;
-                            break;
-                        }
-
-                        if (transferVifTagData)
-                            appendVifTagData(currentTagAddr);
-
-                        if (hasPayload)
-                        {
-                            appendData(dataAddr, tagQwc);
-                        }
-                        if (irq && tieEnabled)
-                            endChain = true;
-                        if (endChain)
-                            break;
-                        const std::array<uint32_t, 4> nextState{tagAddr, asr0, asr1, asp};
-                        if (nextState == cycleCheckpoint)
-                        {
-                            RUNTIME_ERROR("[DMA] cyclic source chain at 0x" << std::hex
-                                          << tagAddr << " on channel 0x" << channelBase << std::dec << '\n');
-                            break;
-                        }
-                        if (++cycleDistance == cyclePower)
-                        {
-                            cycleCheckpoint = nextState;
-                            cyclePower *= 2u;
-                            cycleDistance = 0u;
-                        }
-                    }
-
-                    m_ioRegisters[channelBase + 0x30] = tagAddr;
-                    m_ioRegisters[channelBase + 0x40] = asr0;
-                    m_ioRegisters[channelBase + 0x50] = asr1;
-                    chcr = (chcr & ~(0x3u << 4)) | ((asp & 0x3u) << 4);
-                    chcr = (chcr & 0x0000FFFFu) | (lastTagUpper << 16);
+                    walkChain(channelBase, regs, appendSegment);
+                    chcr = regs.chcr;
+                    m_ioRegisters[channelBase + 0x30] = regs.tadr;
+                    m_ioRegisters[channelBase + 0x40] = regs.asr0;
+                    m_ioRegisters[channelBase + 0x50] = regs.asr1;
                     m_ioRegisters[channelBase + 0x00] = chcr;
 
                     if (!chainSegments.empty())
@@ -2016,6 +2041,7 @@ void PS2Memory::queueGeometry()
                 }
                 if (interrupt)
                     m_pendingVifInterrupts.fetch_or(0x2u, std::memory_order_relaxed);
+                m_geometry->list().bytes = wholeSize(transfer);
             }
             else
             {
@@ -2034,6 +2060,99 @@ void PS2Memory::queueGeometry()
         return;
     }
     m_geometry->submit(std::move(transfers));
+}
+
+uint64_t PS2Memory::startList(uint32_t tadr, uint32_t chcr)
+{
+    // Only long lists are worth it, and what the last one was like says it.
+    constexpr size_t kLong = 256u * 1024u;
+    static const bool off = [] {
+        const char *value = std::getenv("PS2X_LIST_THREAD");
+        return value && std::strcmp(value, "0") == 0;
+    }();
+    if (off || !m_geometry || PS2GeometryThread::isCurrent())
+        return 0u;
+    finishList();
+    PS2GeometryThread::List &list = m_geometry->list();
+    const auto enabled = m_ioRegisters.find(0x1000E000u);
+    if (list.bytes < kLong || (enabled != m_ioRegisters.end() && (enabled->second & 1u) == 0u) ||
+        !m_pendingVif1Transfers.empty() || !m_pendingGifTransfers.empty() || (m_vu1StopBits && m_vu1StopBits()))
+        return 0u;
+
+    constexpr uint32_t kChannel = 0x10009000u;
+    m_dmaStartCount.fetch_add(1, std::memory_order_relaxed);
+    m_ioRegisters[kChannel + 0x10] = 0u;
+    m_ioRegisters[kChannel + 0x20] = 0u;
+    m_ioRegisters[kChannel + 0x30] = tadr;
+    m_ioRegisters[kChannel + 0x00] = chcr | 0x100u;
+    const PS2GeometryThread::List::Registers from{chcr, tadr, m_ioRegisters[kChannel + 0x40], m_ioRegisters[kChannel + 0x50]};
+    // Two quadwords a cycle of the bus, half of that for what VU1 does.
+    // Decided by the list before, so that it is the same in every run.
+    const uint64_t cycles = list.bytes / 4u;
+    list.underWay = true;
+    m_geometry->submitLater(list.bytes, [this, from](std::vector<PS2GeometryThread::Transfer> &transfers)
+    {
+        PS2GeometryThread::List &made = m_geometry->list();
+        auto &search = m_geometry->interruptScan();
+        ChainCopy chain(m_geometry.get(), true);
+        made.end = from;
+        walkChain(kChannel, made.end, [&chain](const uint8_t *data, uint32_t size) { chain.append(data, size); });
+        chain.finish();
+        PS2GeometryThread::Transfer transfer;
+        transfer.vif1 = true;
+        transfer.data = std::move(chain.data);
+        transfer.kept = std::move(chain.kept);
+        transfer.lease = std::move(chain.lease);
+        made.bytes = wholeSize(transfer);
+        made.interrupt = chain.place.found;
+        if (chain.place.kept == transfer.kept.size())
+        {
+            search = chain.scan;
+        }
+        else
+        {
+            putBack(transfer);
+            made.interrupt = search.find(transfer.data.data(), static_cast<uint32_t>(transfer.data.size()));
+        }
+        if (!transfer.data.empty())
+            transfers.push_back(std::move(transfer));
+    });
+    return cycles;
+}
+
+void PS2Memory::finishList()
+{
+    if (!m_geometry || PS2GeometryThread::isCurrent() || !m_geometry->list().underWay)
+        return;
+    m_geometry->waitGathered();
+    PS2GeometryThread::List &list = m_geometry->list();
+    list.underWay = false;
+    constexpr uint32_t kChannel = 0x10009000u;
+    m_ioRegisters[kChannel + 0x00] = list.end.chcr;
+    m_ioRegisters[kChannel + 0x30] = list.end.tadr;
+    m_ioRegisters[kChannel + 0x40] = list.end.asr0;
+    m_ioRegisters[kChannel + 0x50] = list.end.asr1;
+    if (list.interrupt)
+        m_pendingVifInterrupts.fetch_or(0x2u, std::memory_order_relaxed);
+    endTransfer(kChannel, 1u);
+}
+
+// What the game sees of the end of a transfer.
+void PS2Memory::endTransfer(uint32_t channelBase, uint32_t cause)
+{
+    constexpr uint32_t D_STAT = 0x1000E010u;
+    uint32_t dstat = m_ioRegisters.count(D_STAT) ? m_ioRegisters[D_STAT] : 0u;
+    dstat |= (1u << cause);
+    const uint32_t status = dstat & 0x3FFu;
+    const uint32_t mask = (dstat >> 16) & 0x3FFu;
+    if ((status & mask) != 0u)
+        dstat |= (1u << 31);
+    else
+        dstat &= ~(1u << 31);
+    m_ioRegisters[D_STAT] = dstat;
+    queueCompletedDmacCause(cause);
+    m_ioRegisters[channelBase + 0x00] &= ~0x100u;
+    m_ioRegisters[channelBase + 0x20] = 0;
 }
 
 // In the order processPendingTransfers goes through them: PATH3 is queued
@@ -2254,47 +2373,12 @@ void PS2Memory::processPendingTransfers()
     if (m_gifArbiter && !m_geometry)
         m_gifArbiter->drain();
 
-    static constexpr uint32_t GIF_CHANNEL = 0x1000A000;
-    static constexpr uint32_t VIF0_CHANNEL = 0x10008000;
-    static constexpr uint32_t VIF1_CHANNEL = 0x10009000;
-    static constexpr uint32_t D_STAT = 0x1000E010u;
-
-    auto raiseDStatChannel = [&](uint32_t channelBit)
-    {
-        uint32_t dstat = m_ioRegisters.count(D_STAT) ? m_ioRegisters[D_STAT] : 0u;
-        dstat |= (1u << channelBit);
-
-        const uint32_t status = dstat & 0x3FFu;
-        const uint32_t mask = (dstat >> 16) & 0x3FFu;
-        if ((status & mask) != 0u)
-            dstat |= (1u << 31);
-        else
-            dstat &= ~(1u << 31);
-
-        m_ioRegisters[D_STAT] = dstat;
-    };
-
     if (hadGif)
-    {
-        raiseDStatChannel(2u); // GIF channel
-        queueCompletedDmacCause(2u);
-        m_ioRegisters[GIF_CHANNEL + 0x00] &= ~0x100u;
-        m_ioRegisters[GIF_CHANNEL + 0x20] = 0;
-    }
+        endTransfer(0x1000A000u, 2u);
     if (hadVif0)
-    {
-        raiseDStatChannel(0u); // VIF0 channel
-        queueCompletedDmacCause(0u);
-        m_ioRegisters[VIF0_CHANNEL + 0x00] &= ~0x100u;
-        m_ioRegisters[VIF0_CHANNEL + 0x20] = 0;
-    }
+        endTransfer(0x10008000u, 0u);
     if (hadVif1)
-    {
-        raiseDStatChannel(1u); // VIF1 channel
-        queueCompletedDmacCause(1u);
-        m_ioRegisters[VIF1_CHANNEL + 0x00] &= ~0x100u;
-        m_ioRegisters[VIF1_CHANNEL + 0x20] = 0;
-    }
+        endTransfer(0x10009000u, 1u);
 }
 
 void PS2Memory::queueCompletedDmacCause(uint32_t cause)

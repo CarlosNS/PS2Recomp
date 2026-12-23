@@ -52,6 +52,68 @@ PS2GeometryThread::~PS2GeometryThread()
     }
     m_work.notify_one();
     m_thread.join();
+    if (m_gatherer.joinable())
+    {
+        {
+            std::lock_guard<std::mutex> lock(m_gatherMutex);
+            m_gatherStopping = true;
+        }
+        m_gatherWork.notify_one();
+        m_gatherer.join();
+    }
+}
+
+void PS2GeometryThread::submitLater(size_t bytes, std::function<void(std::vector<Transfer> &)> gather)
+{
+    waitGathered();
+    Job job;
+    job.bytes = bytes;
+    job.gathering = std::make_shared<Gathering>();
+    job.gathering->gather = std::move(gather);
+    {
+        std::lock_guard<std::mutex> lock(m_gatherMutex);
+        m_gathering = job.gathering;
+    }
+    if (!m_gatherer.joinable())
+        m_gatherer = std::thread([this] { gatherLists(); });
+    else
+        m_gatherWork.notify_one();
+    push(std::move(job), true);
+}
+
+void PS2GeometryThread::waitGathered()
+{
+    std::unique_lock<std::mutex> lock(m_gatherMutex);
+    if (!m_gathering)
+        return;
+    m_gathered.wait(lock, [&] { return m_gathering->done; });
+    if (m_gathering->error)
+        std::rethrow_exception(m_gathering->error);
+}
+
+void PS2GeometryThread::gatherLists()
+{
+    ThreadNaming::SetCurrentThreadName("ListCopy");
+    std::unique_lock<std::mutex> lock(m_gatherMutex);
+    for (;;)
+    {
+        m_gatherWork.wait(lock, [&] { return m_gatherStopping || (m_gathering && !m_gathering->done); });
+        if (!m_gathering || m_gathering->done)
+            return;
+        const std::shared_ptr<Gathering> gathering = m_gathering;
+        lock.unlock();
+        try
+        {
+            gathering->gather(gathering->transfers);
+        }
+        catch (...)
+        {
+            gathering->error = std::current_exception();
+        }
+        lock.lock();
+        gathering->done = true;
+        m_gathered.notify_all();
+    }
 }
 
 bool PS2GeometryThread::isCurrent()
@@ -218,6 +280,14 @@ void PS2GeometryThread::run()
             {
                 try
                 {
+                    if (job.gathering)
+                    {
+                        std::unique_lock<std::mutex> lock(m_gatherMutex);
+                        m_gathered.wait(lock, [&] { return job.gathering->done; });
+                        if (job.gathering->error)
+                            std::rethrow_exception(job.gathering->error);
+                        job.transfers = std::move(job.gathering->transfers);
+                    }
                     if (job.posted)
                         job.posted();
                     else

@@ -385,6 +385,16 @@ public:
     void processVIF1Data(uint32_t srcPhysAddr, uint32_t sizeBytes);
     void processVIF1Data(const uint8_t *data, uint32_t sizeBytes);
     void processPendingTransfers();
+
+    // Sends VIF1 a chain without copying it on this thread first, as the
+    // hardware does: the game goes on, and the transfer ends when finishList
+    // is called, the number of cycles returned from now. Until then the game
+    // must leave the chain alone, as on the console. 0: nothing was done, it
+    // has to be sent the usual way.
+    uint64_t startList(uint32_t tadr, uint32_t chcr);
+    // Waits until the chain on its way is copied, then ends it for the game:
+    // registers, D_STAT, the interrupt of its commands. Nothing if there is none.
+    void finishList();
     std::vector<uint32_t> consumeCompletedDmacCauses();
 
     int pollDmaRegisters();
@@ -472,6 +482,10 @@ public:
     void queueGeometry();
     void runGeometry(std::vector<PS2GeometryThread::Transfer> &transfers);
     bool gatherTransfer(PendingTransfer &pending, std::vector<uint8_t> &data);
+    // Follows a source chain from regs.tadr and gives `append` its pieces.
+    template <typename Registers, typename Append>
+    void walkChain(uint32_t channelBase, Registers &regs, Append &&append);
+    void endTransfer(uint32_t channelBase, uint32_t cause);
     std::mutex m_completedDmacMutex;
     std::vector<uint32_t> m_completedDmacCauses;
 

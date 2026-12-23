@@ -488,6 +488,7 @@ namespace ps2x::save
         template <typename Visit>
         static void everything(PS2Runtime &runtime, EeScheduler &ee, Visit &&visit)
         {
+            runtime.m_memory.finishList();
             visit("ee.kernel", 1u, [&](Archive &ar) { kernel(ar, runtime); });
             visit("ee.threads", 1u, [&](Archive &ar) { scheduler(ar, ee); });
             visit("memory", 1u, [&](Archive &ar) { ram(ar, runtime.m_memory); });

@@ -71,6 +71,13 @@ public:
 
     // Called from the EE thread. Waits while the queue holds more than it may.
     void submit(std::vector<Transfer> &&transfers);
+    // The same with transfers that are not there yet: `gather` puts them
+    // together on one more thread, from now on, and their place in the queue
+    // is taken at once. `bytes`: about how many they will be. Only one at a
+    // time, see waitGathered.
+    void submitLater(size_t bytes, std::function<void(std::vector<Transfer> &)> gather);
+    // Returns once `gather` has run, with what it threw. Any thread but these two.
+    void waitGathered();
     // Runs `call` after everything submitted so far, without waiting for it.
     void post(std::function<void()> call);
     // Runs `call` after everything submitted so far and returns when it has
@@ -86,6 +93,20 @@ public:
     InterruptScan &interruptScan() { return m_interruptScan; }
     std::unique_ptr<PS2GuestSources> &sources() { return m_sources; }
 
+    // The list on its way since PS2Memory::startList. The EE thread's, but for
+    // `end` and `interrupt`, which are there after waitGathered.
+    struct List
+    {
+        bool underWay = false;
+        size_t bytes = 0u; // of the last one, with what was left out
+        struct Registers
+        {
+            uint32_t chcr = 0u, tadr = 0u, asr0 = 0u, asr1 = 0u;
+        } end;
+        bool interrupt = false;
+    };
+    List &list() { return m_list; }
+
     // The transfer under way, on the thread that processes it.
     const Transfer *current = nullptr;
 
@@ -99,6 +120,14 @@ public:
     Stats stats() const;
 
 private:
+    struct Gathering
+    {
+        std::function<void(std::vector<Transfer> &)> gather;
+        std::vector<Transfer> transfers;
+        std::exception_ptr error;
+        bool done = false;
+    };
+    void gatherLists();
     struct Job
     {
         std::vector<Transfer> transfers;
@@ -107,6 +136,7 @@ private:
         std::exception_ptr *error = nullptr; // of `call`
         size_t bytes = 0u;
         std::fenv_t environment;
+        std::shared_ptr<Gathering> gathering; // of `transfers`
     };
     void run();
     uint64_t push(Job &&job, bool limited);
@@ -129,6 +159,12 @@ private:
     InterruptScan m_interruptScan;
     std::unique_ptr<PS2GuestSources> m_sources;
     Stats m_stats;
+    List m_list;
+    std::mutex m_gatherMutex;
+    std::condition_variable m_gatherWork, m_gathered;
+    std::shared_ptr<Gathering> m_gathering; // the last one
+    bool m_gatherStopping = false;
+    std::thread m_gatherer; // from the first submitLater on
     std::thread m_thread;
 };
 

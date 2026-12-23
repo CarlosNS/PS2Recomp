@@ -10,8 +10,10 @@
 //   PS2X_GAME_NICE=n  nice value for the game thread (for example -5); needs
 //                     the privilege to raise priority.
 //   PS2X_THREADS=...  any thread by its name, as in GSWorker=2/-10,GpuSubmit=/-5:
-//                     its CPU and its nice value, either of which may be left
-//                     out. Threads it creates later start with the same.
+//                     its CPU (or several: 0+1+2) and its nice value, either
+//                     of which may be left out. A thread with a name that is
+//                     not there runs anywhere; one without a name starts with
+//                     what the thread that created it has.
 //
 // Linux only; elsewhere, or with the variables unset, nothing changes.
 
@@ -86,6 +88,13 @@ namespace ThreadPlacement
             const char *value = std::getenv("PS2X_THREADS");
             return std::string(value != nullptr ? value : "");
         }();
+        if (places.empty())
+            return;
+        cpu_set_t any;
+        CPU_ZERO(&any);
+        for (int cpu = 0; cpu < CPU_SETSIZE; ++cpu)
+            CPU_SET(cpu, &any);
+        sched_setaffinity(0, sizeof(any), &any);
         for (size_t at = 0; at < places.size();)
         {
             const size_t end = std::min(places.find(',', at), places.size());
@@ -95,14 +104,18 @@ namespace ThreadPlacement
             if (equals == std::string::npos || std::string_view(place).substr(0, equals) != name)
                 continue;
             const size_t slash = place.find('/', equals);
-            const int cpu = std::atoi(place.c_str() + equals + 1);
-            if (place.size() > equals + 1 && place[equals + 1] != '/' && cpu >= 0 && cpu < CPU_SETSIZE)
+            cpu_set_t set;
+            CPU_ZERO(&set);
+            for (size_t from = equals + 1; from < std::min(slash, place.size());)
             {
-                cpu_set_t set;
-                CPU_ZERO(&set);
-                CPU_SET(cpu, &set);
-                sched_setaffinity(0, sizeof(set), &set);
+                const int cpu = std::atoi(place.c_str() + from);
+                if (cpu >= 0 && cpu < CPU_SETSIZE)
+                    CPU_SET(cpu, &set);
+                const size_t plus = place.find('+', from);
+                from = plus == std::string::npos ? place.size() : plus + 1;
             }
+            if (CPU_COUNT(&set) != 0)
+                sched_setaffinity(0, sizeof(set), &set);
             if (slash != std::string::npos)
                 setpriority(PRIO_PROCESS, static_cast<id_t>(syscall(SYS_gettid)), std::atoi(place.c_str() + slash + 1));
         }

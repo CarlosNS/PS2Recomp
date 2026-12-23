@@ -5,6 +5,8 @@
 namespace ps2_syscalls
 {
     void dispatchDmacHandlersForCause(uint8_t *rdram, PS2Runtime *runtime, uint32_t cause);
+    // The transfer that started now ends in so many cycles, handlers and all.
+    void endDmacTransferIn(PS2Runtime *runtime, uint64_t cycles, uint32_t cause);
     uint64_t GetCurrentVSyncTick(PS2Runtime *runtime);
     void WaitVSyncTick(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime, int fixedResult);
     void SetVSyncFlag(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime);

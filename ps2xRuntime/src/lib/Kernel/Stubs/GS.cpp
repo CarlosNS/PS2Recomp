@@ -1221,7 +1221,10 @@ namespace ps2_stubs
 
         if (mode == 0)
         {
+            mem.finishList();
             mem.processPendingTransfers();
+            for (const uint32_t cause : mem.consumeCompletedDmacCauses())
+                ps2_syscalls::dispatchDmacHandlersForCause(rdram, runtime, cause);
 
             uint32_t count = 0;
             constexpr uint32_t kTimeout = 0x1000000;

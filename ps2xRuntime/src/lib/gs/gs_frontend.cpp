@@ -785,6 +785,12 @@ void GS::latchHostPresentationFrame(const InOrder &inOrder)
         auto &pictures = g_presentations.pictures;
         if (g_presentations.backend != g_backendSerial.load(std::memory_order_relaxed))
             pictures.clear(); // of a backend that is gone
+        // Three that wait only add delay, which the player feels.
+        while (pictures.size() > 2u && !pictures.front()->error && pictures[2]->ready())
+        {
+            pictures.pop_front();
+            g_refused.fetch_add(1u, std::memory_order_relaxed);
+        }
         while (!pictures.empty() && pictures.front()->ready() && !ticket)
         {
             if (pictures.front()->error)

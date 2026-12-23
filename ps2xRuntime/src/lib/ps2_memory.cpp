@@ -63,8 +63,12 @@ namespace
                 chosen = std::move(spares.back());
                 spares.pop_back();
             }
-            if (spares.size() > kMaxSpare)
-                spares.resize(kMaxSpare);
+            // Room for a few of the longest lists, not for one in every buffer.
+            constexpr size_t kMaxSpareBytes = 8u * 1024u * 1024u;
+            size_t held = 0u, kept = 0u;
+            while (kept < spares.size() && kept < kMaxSpare && (held += spares[kept].capacity()) <= kMaxSpareBytes)
+                ++kept;
+            spares.resize(kept);
         }
         chosen.reserve(bytes);
         return chosen;

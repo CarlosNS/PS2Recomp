@@ -5,6 +5,7 @@
 #include "runtime/gs/ps2_gs_psmct16.h"
 #include "runtime/ee_scheduler.h"
 #include "runtime/ps2_save_state.h"
+#include "runtime/gs/gs_depth_probe.h"
 
 namespace ps2_stubs
 {
@@ -634,7 +635,7 @@ namespace ps2_stubs
             return;
         }
 
-        uint32_t dbp = (static_cast<uint32_t>(img.vram_addr) * 2048u) / 256u;
+        const uint32_t dbp = img.vram_addr; // in blocks of 64 words, as BITBLTBUF has it
         uint32_t dsax = static_cast<uint32_t>(img.x);
         uint32_t dsay = static_cast<uint32_t>(img.y);
 
@@ -699,7 +700,7 @@ namespace ps2_stubs
             return;
         }
 
-        uint32_t sbp = (static_cast<uint32_t>(img.vram_addr) * 2048u) / 256u;
+        const uint32_t sbp = img.vram_addr; // in blocks of 64 words, as BITBLTBUF has it
         uint64_t bitbltbuf = (static_cast<uint64_t>(sbp & 0x3FFFu) << 0) |
                              (static_cast<uint64_t>(fbw & 0x3Fu) << 16) |
                              (static_cast<uint64_t>(img.psm & 0x3Fu) << 24) |
@@ -745,10 +746,20 @@ namespace ps2_stubs
         mem.writeIORegister(GIF_CHANNEL + 0x10u, pktAddr);
         mem.writeIORegister(GIF_CHANNEL + 0x20u, 5u);
         mem.writeIORegister(GIF_CHANNEL + 0x00u, CHCR_STR_MODE0);
+        const GSDepthProbes::Place place{sbp & 0x3FFFu, fbw & 0x3Fu, img.psm & 0x3Fu,
+                                         img.x & 0x7FFu, img.y & 0x7FFu, img.width, img.height};
+        const bool probe = gsDepthProbes().takes(place);
+        if (probe)
+        {
+            std::array<uint32_t, GSDepthProbes::kMostPixels> words;
+            gsDepthProbes().ask(place, words.data());
+            std::memcpy(dst, words.data(), totalImageBytes);
+        }
         mem.processPendingTransfers();
 
         ps2TraceGuestRangeWrite(rdram, dstAddr, totalImageBytes, "sceGsExecStoreImage", ctx);
-        runtime->gs().consumeLocalToHostBytes(dst, totalImageBytes);
+        if (!probe)
+            runtime->gs().consumeLocalToHostBytes(dst, totalImageBytes);
         runtime->guestFree(pktAddr);
 
         setReturnS32(ctx, 0);

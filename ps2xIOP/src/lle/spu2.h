@@ -49,6 +49,7 @@ namespace ps2x::iop::lle
         {
             ar.bytes(m_ram.data(), m_ram.size() * sizeof(m_ram[0]));
             ar(m_regs, m_cores, m_irqInfo, m_outputPos);
+            m_awake = {kAllVoices, kAllVoices};
         }
 
         // Diagnostics (PS2X_SPU_TRACE): per core, sums over the samples since
@@ -78,6 +79,7 @@ namespace ps2x::iop::lle
             int32_t counter = 0;
             void set(uint16_t value);
             void update();
+            bool sweeps() const { return (reg & 0x8000u) != 0u; }
         };
 
         struct Voice
@@ -136,6 +138,11 @@ namespace ps2x::iop::lle
         std::vector<uint16_t> m_ram;
         std::array<uint16_t, 0x400> m_regs{};
         std::array<Core, 2> m_cores{};
+        // Per core, the voices that make sound or whose volume may still be
+        // sweeping; the others have nothing to work out between samples. Not
+        // part of a saved state: with every bit set it finds out by itself.
+        static constexpr uint32_t kAllVoices = 0xFFFFFFu;
+        std::array<uint32_t, 2> m_awake{kAllVoices, kAllVoices};
         uint16_t m_irqInfo = 0;
         uint32_t m_outputPos = 0;
     };

@@ -13,12 +13,43 @@
 #include <exception>
 #include <iterator>
 #include <mutex>
+#include <optional>
 #include <stdexcept>
 #include <thread>
 #include <utility>
 #include <variant>
 
 #include "ThreadNaming.h"
+#include "runtime/ps2_geometry_stats.h"
+
+namespace
+{
+    std::atomic<uint64_t> g_fullNanos{0u}, g_idleNanos{0u};
+
+    // Adds the time it exists to one of those.
+    class Waiting
+    {
+    public:
+        explicit Waiting(std::atomic<uint64_t> &total) : m_total(total) {}
+        ~Waiting()
+        {
+            m_total.fetch_add(static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(
+                                                        std::chrono::steady_clock::now() - m_start).count()),
+                              std::memory_order_relaxed);
+        }
+        Waiting(const Waiting &) = delete;
+        Waiting &operator=(const Waiting &) = delete;
+
+    private:
+        std::atomic<uint64_t> &m_total;
+        const std::chrono::steady_clock::time_point m_start = std::chrono::steady_clock::now();
+    };
+}
+
+Ps2GsQueueStats ps2GsQueueStats()
+{
+    return {g_fullNanos.load(std::memory_order_relaxed), g_idleNanos.load(std::memory_order_relaxed)};
+}
 
 struct GSThreadedBackend::Impl
 {
@@ -364,6 +395,7 @@ struct GSThreadedBackend::Impl
         {
             urgent = true;
             work.notify_one();
+            const Waiting waiting(g_fullNanos);
             progress.wait(lock, [&] {
                 return error || outstandingBytes == 0u ||
                        staged.bytes <= capacity - std::min(capacity, outstandingBytes);
@@ -481,6 +513,9 @@ struct GSThreadedBackend::Impl
             size_t bytes = 0u;
             {
                 std::unique_lock lock(mutex);
+                std::optional<Waiting> waiting;
+                if (pending.empty())
+                    waiting.emplace(g_idleNanos);
                 while (!stopping && pending.empty())
                 {
                     idle.store(true, std::memory_order_release);
@@ -505,6 +540,7 @@ struct GSThreadedBackend::Impl
                 work.wait_for(lock, std::chrono::milliseconds(1), [&] {
                     return stopping || urgent || pendingCommands >= 64u || outstandingBytes >= kStageRunBytes;
                 });
+                waiting.reset();
                 lots.swap(pending);
                 pendingCommands = 0u;
                 urgent = false;

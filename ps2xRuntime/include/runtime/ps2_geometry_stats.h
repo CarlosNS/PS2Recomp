@@ -16,3 +16,12 @@ struct Ps2GeometryStats
 };
 
 Ps2GeometryStats ps2GeometryStats();
+
+// The queue between it and the thread that runs the GS backend, likewise.
+struct Ps2GsQueueStats
+{
+    uint64_t fullNanos = 0u; // whoever sends waiting for room
+    uint64_t idleNanos = 0u; // the worker waiting for something to do
+};
+
+Ps2GsQueueStats ps2GsQueueStats();

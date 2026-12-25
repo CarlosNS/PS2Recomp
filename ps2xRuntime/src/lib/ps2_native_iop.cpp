@@ -2,6 +2,7 @@
 
 #include "ps2_iop_transport.h"
 #include "raylib.h"
+#include "ThreadNaming.h"
 
 #include <algorithm>
 #include <array>
@@ -136,9 +137,9 @@ namespace ps2_native_iop
                 // than the game's clock allows anyway.
                 const uint32_t level = unread();
                 uint32_t made = 0u;
-                if (level < 2u * kTarget)
+                if (level < 2u * m_target)
                 {
-                    const uint32_t ask = std::min(2u * kTarget - level, kCapacity - inputFrames());
+                    const uint32_t ask = std::min(2u * m_target - level, kCapacity - inputFrames());
                     if (ask != 0u)
                     {
                         m_scratch.resize(static_cast<size_t>(ask) * 2u);
@@ -160,7 +161,7 @@ namespace ps2_native_iop
                     m_pace += 0.2 * (std::min(pace, 1.1) - m_pace);
                     m_madeWindow = m_playedWindow = 0u;
                 }
-                const double error = (static_cast<double>(unread()) - kTarget) / static_cast<double>(kTarget);
+                const double error = (static_cast<double>(unread()) - m_target) / static_cast<double>(m_target);
                 const double target = std::clamp(m_pace * (1.0 + 0.5 * error), kMinRate, kMaxRate);
                 m_rate += 0.1 * (target - m_rate);
 
@@ -194,7 +195,14 @@ namespace ps2_native_iop
             static constexpr uint32_t kGrain = 1920u;          // 40 ms
             static constexpr uint32_t kHop = kGrain / 2u;      // output step, 20 ms
             static constexpr uint32_t kSeek = 240u;            // +-5 ms search
-            static constexpr uint32_t kTarget = 4096u;         // ~85 ms queued past the play position
+            // Queued past the play position: the IOP is asked for up to twice this,
+            // as far as the clock of the game allows; a slow stretch lives off it.
+            // PS2X_AUDIO_QUEUE_MS, 40 to 300.
+            const uint32_t m_target = [] {
+                const char *value = std::getenv("PS2X_AUDIO_QUEUE_MS");
+                const int ms = value && *value ? std::atoi(value) : 85;
+                return static_cast<uint32_t>(std::clamp(ms, 40, 300)) * 48u;
+            }();
             static constexpr uint32_t kCapacity = 32768u;
             static constexpr double kMinRate = 0.5, kMaxRate = 1.03;
 
@@ -347,6 +355,13 @@ namespace ps2_native_iop
 
         void fill(void *buffer, unsigned int frames)
         {
+            // The device's own thread. With a name PS2X_THREADS can put it
+            // ahead of the ones that fill every core: late, it is heard.
+            thread_local const bool named = [] {
+                ThreadNaming::SetCurrentThreadName("Sound");
+                return true;
+            }();
+            (void)named;
             static AudioStats stats;
             const auto start = stats.enabled ? AudioStats::Clock::now() : AudioStats::Clock::time_point{};
             auto *pcm = static_cast<int16_t *>(buffer);

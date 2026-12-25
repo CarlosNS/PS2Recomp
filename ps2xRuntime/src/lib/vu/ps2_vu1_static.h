@@ -103,6 +103,11 @@ Lookup find(const uint8_t *code, uint32_t codeSize, uint32_t pc, uint64_t genera
 // Whether any program was compiled into this build.
 bool available();
 
+// To be told of each upload into VU1's code by the thread that runs it, with the
+// generation from before it: find() then reads again only what changed. It
+// notices by itself when somebody else changed the code.
+void noteUpload(const uint8_t *code, uint32_t offset, uint32_t bytes, uint64_t generationBefore);
+
 // find() remembers the last code it saw by address and generation, which a new
 // interpreter or memory can repeat; a VU1 reset starts it over.
 void forgetPrograms();

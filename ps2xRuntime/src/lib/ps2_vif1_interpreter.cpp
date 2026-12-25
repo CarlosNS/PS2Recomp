@@ -1,6 +1,7 @@
 // Based on Blackline Interactive implementation
 #include "runtime/gs/gs_kept_upload.h"
 #include "runtime/ps2_memory.h"
+#include "vu/ps2_vu1_static.h"
 #include <algorithm>
 #include <cstring>
 
@@ -582,9 +583,12 @@ void PS2Memory::processVIF1Data(const uint8_t *data, uint32_t sizeBytes)
                 uint32_t copyBytes = mpgBytes;
                 if (destAddr + copyBytes > PS2_VU1_CODE_SIZE)
                     copyBytes = PS2_VU1_CODE_SIZE - destAddr;
-                if (pos + copyBytes <= sizeBytes)
+                // More than half of DQ8's uploads bring what is there already.
+                if (pos + copyBytes <= sizeBytes &&
+                    std::memcmp(m_vu1Code + destAddr, data + pos, copyBytes) != 0)
                 {
                     std::memcpy(m_vu1Code + destAddr, data + pos, copyBytes);
+                    ps2_vu_static::noteUpload(m_vu1Code, destAddr, copyBytes, getVU1CodeGeneration());
                     markVU1CodeModified();
                 }
             }

@@ -67,6 +67,20 @@ bool matches(const Region &region, const uint8_t *code, uint32_t codeSize)
     return region.pairCount != 0u;
 }
 
+constexpr uint32_t kChunkBytes = 512u;
+constexpr uint32_t kChunks = PS2_VU1_CODE_SIZE / kChunkBytes;
+static_assert(kChunks <= 32u);
+
+// What was uploaded into VU1's code since find() last read it: a bit for each
+// chunk, good for as long as the generation is the one noted.
+struct Uploads
+{
+    const uint8_t *code = nullptr;
+    uint64_t generation = 0u;
+    uint32_t chunks = ~0u;
+};
+thread_local Uploads t_uploads;
+
 // Which regions the loaded microcode holds. A game swaps a few sets of programs
 // in and out many times a frame, so answers are kept by the code's content.
 class Finder
@@ -77,7 +91,9 @@ public:
         const uint64_t epoch = g_epoch.load(std::memory_order_relaxed);
         if (!m_current || code != m_code || generation != m_generation || epoch != m_epoch)
         {
-            m_current = &recall(code, codeSize);
+            m_current = &recall(code, codeSize, codeSize == PS2_VU1_CODE_SIZE
+                                                    ? vu1Key(code, generation, code == m_code && epoch == m_epoch)
+                                                    : contentKey(code, codeSize));
             m_code = code;
             m_generation = generation;
             m_epoch = epoch;
@@ -116,9 +132,41 @@ private:
         return key;
     }
 
-    Loaded &recall(const uint8_t *code, uint32_t codeSize)
+    // The key of all of VU1's code out of one for each chunk. Uploads come a
+    // hundred times a frame and change one or two of them.
+    Key vu1Key(const uint8_t *code, uint64_t generation, bool sameCode)
     {
-        const Key key = contentKey(code, codeSize);
+        const bool noted = sameCode && t_uploads.code == code && t_uploads.generation == generation;
+        const uint32_t changed = noted ? t_uploads.chunks : ~0u;
+        t_uploads = {code, generation, 0u};
+        for (uint32_t chunk = 0; chunk < kChunks; ++chunk)
+            if ((changed >> chunk & 1u) != 0u)
+                m_chunkKeys[chunk] = contentKey(code + chunk * kChunkBytes, kChunkBytes);
+        const Key key = combined(m_chunkKeys);
+        if (noted && mode() == Mode::Verify)
+        {
+            std::array<Key, kChunks> all;
+            for (uint32_t chunk = 0; chunk < kChunks; ++chunk)
+                all[chunk] = contentKey(code + chunk * kChunkBytes, kChunkBytes);
+            if (combined(all) != key)
+                std::fprintf(stderr, "[vu1-static] an upload into the code was missed\n");
+        }
+        return key;
+    }
+
+    // Not contentKey()'s factor: a word moved by a chunk one way and by a key's
+    // length the other would leave the same key.
+    static Key combined(const std::array<Key, kChunks> &chunks)
+    {
+        Key key{};
+        for (const Key &chunk : chunks)
+            for (size_t lane = 0; lane < key.size(); ++lane)
+                key[lane] = key[lane] * 0x85EBCA6Bu + chunk[lane];
+        return key;
+    }
+
+    Loaded &recall(const uint8_t *code, uint32_t codeSize, const Key &key)
+    {
         for (Loaded &loaded : m_loaded)
             if (loaded.valid && loaded.key == key)
                 return loaded;
@@ -174,12 +222,33 @@ private:
     }
 
     std::array<Loaded, 64> m_loaded{};
+    std::array<Key, kChunks> m_chunkKeys{};
     Loaded *m_current = nullptr;
     size_t m_next = 0u;
     const uint8_t *m_code = nullptr;
     uint64_t m_generation = 0u;
     uint64_t m_epoch = 0u;
 };
+#endif
+}
+
+void noteUpload(const uint8_t *code, uint32_t offset, uint32_t bytes, uint64_t generationBefore)
+{
+#if PS2_VU_STATIC_PROGRAMS
+    if (bytes == 0u)
+        return;
+    if (t_uploads.code != code || t_uploads.generation != generationBefore)
+        t_uploads.chunks = ~0u;
+    const uint32_t first = offset / kChunkBytes, last = (offset + bytes - 1u) / kChunkBytes;
+    for (uint32_t chunk = first; chunk <= last && chunk < kChunks; ++chunk)
+        t_uploads.chunks |= 1u << chunk;
+    t_uploads.code = code;
+    t_uploads.generation = generationBefore + 1u;
+#else
+    (void)code;
+    (void)offset;
+    (void)bytes;
+    (void)generationBefore;
 #endif
 }
 

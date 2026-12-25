@@ -1542,6 +1542,17 @@ void PS2Memory::walkChain(uint32_t channelBase, Registers &regs, Append &&append
         uint32_t addr = static_cast<uint32_t>((tag >> 32) & 0x7FFFFFFF);
         lastTagUpper = static_cast<uint32_t>((tag >> 16) & 0xFFFFu);
 
+        // The game writes its packets one after another, and by now they have
+        // left the caches: ask for what follows this one while copying it. A
+        // tag alone took a fifth of the time spent here to arrive.
+        if (id == 1u || id == 5u || id == 6u)
+        {
+            const uint32_t after = physTag + 16u + static_cast<uint32_t>(tagQwc) * 16u;
+            if (after + 256u <= tagMax)
+                for (uint32_t line = 0u; line < 256u; line += 64u)
+                    _mm_prefetch(reinterpret_cast<const char *>(tagBase + after + line), _MM_HINT_T0);
+        }
+
         uint32_t dataAddr = 0;
         bool hasPayload = (tagQwc > 0);
         bool endChain = false;

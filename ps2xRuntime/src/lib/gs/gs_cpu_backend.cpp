@@ -1335,28 +1335,50 @@ namespace
         bool level = true, pairs = false, runs = false;
     };
 
+    // What a look at a whole page of a surface's table found, kept: each kind
+    // has a table for each of the 32 blocks of a page a surface can start at,
+    // and an upload asks for a different one every time.
+    class PageAnswers
+    {
+    public:
+        template <typename Look>
+        bool of(const u16 *table, uint32_t w, uint32_t h, Look &&look)
+        {
+            const uintptr_t place = reinterpret_cast<uintptr_t>(table) / (size_t(w) * h * sizeof(u16));
+            Entry &entry = m_entries[(place ^ (place >> 6)) % m_entries.size()];
+            if (entry.table != table || entry.w != w || entry.h != h)
+                entry = {table, w, h, look()};
+            return entry.ok;
+        }
+
+    private:
+        struct Entry
+        {
+            const u16 *table;
+            uint32_t w, h;
+            bool ok;
+        };
+        std::array<Entry, 256> m_entries{};
+    };
+
     // Whether every even pixel x of every row of a 32-bit surface's page is
     // followed by its neighbour x+1 in the next word (true for PSMCT32/24).
     bool surfacePairsAdjacent(const Surface &surface)
     {
         if (!surface.table || (surface.kind != PixelKind::P32 && surface.kind != PixelKind::P24))
             return false;
-        struct Entry { const u16 *table; uint32_t w, h; bool ok; };
-        thread_local Entry cache[8] = {};
-        thread_local unsigned next = 0;
+        thread_local PageAnswers answers;
         const uint32_t w = 1u << surface.pageWShift, h = 1u << surface.pageHShift;
-        for (const Entry &e : cache)
-            if (e.table == surface.table && e.w == w && e.h == h)
-                return e.ok;
-        bool ok = (w % 2u) == 0u;
-        for (uint32_t y = 0; ok && y < h; ++y)
-            for (uint32_t x = 0; ok && x < w; x += 2u)
-            {
-                const uint32_t a = surface.table[y * w + x], b = surface.table[y * w + x + 1u];
-                ok = (a % 2u) == 0u && b == a + 1u;
-            }
-        cache[next++ % 8u] = {surface.table, w, h, ok};
-        return ok;
+        return answers.of(surface.table, w, h, [&] {
+            bool ok = (w % 2u) == 0u;
+            for (uint32_t y = 0; ok && y < h; ++y)
+                for (uint32_t x = 0; ok && x < w; x += 2u)
+                {
+                    const uint32_t a = surface.table[y * w + x], b = surface.table[y * w + x + 1u];
+                    ok = (a % 2u) == 0u && b == a + 1u;
+                }
+            return ok;
+        });
     }
 
     // Whether, in every row of a page of a 32-bit surface, the 8 pixels at
@@ -1371,25 +1393,21 @@ namespace
                            surface.kind == PixelKind::P4HH;
         if (!surface.table || (surface.kind != PixelKind::P32 && surface.kind != PixelKind::P24 && !(alphaKinds && alpha)))
             return false;
-        struct Entry { const u16 *table; uint32_t w, h; bool ok; };
-        thread_local Entry cache[8] = {};
-        thread_local unsigned next = 0;
+        thread_local PageAnswers answers;
         const uint32_t w = 1u << surface.pageWShift, h = 1u << surface.pageHShift;
-        for (const Entry &e : cache)
-            if (e.table == surface.table && e.w == w && e.h == h)
-                return e.ok;
-        bool ok = (w % 8u) == 0u;
-        for (uint32_t y = 0; ok && y < h; ++y)
-            for (uint32_t x = 0; ok && x < w; x += 8u)
-            {
-                const uint32_t base = surface.table[y * w + x];
-                ok = (base % 16u) <= 2u;
-                for (uint32_t k = 0; ok && k < 4u; ++k)
-                    ok = surface.table[y * w + x + 2u * k] == base + 4u * k &&
-                         surface.table[y * w + x + 2u * k + 1u] == base + 4u * k + 1u;
-            }
-        cache[next++ % 8u] = {surface.table, w, h, ok};
-        return ok;
+        return answers.of(surface.table, w, h, [&] {
+            bool ok = (w % 8u) == 0u;
+            for (uint32_t y = 0; ok && y < h; ++y)
+                for (uint32_t x = 0; ok && x < w; x += 8u)
+                {
+                    const uint32_t base = surface.table[y * w + x];
+                    ok = (base % 16u) <= 2u;
+                    for (uint32_t k = 0; ok && k < 4u; ++k)
+                        ok = surface.table[y * w + x + 2u * k] == base + 4u * k &&
+                             surface.table[y * w + x + 2u * k + 1u] == base + 4u * k + 1u;
+                }
+            return ok;
+        });
     }
 
     // Columns i..i+7 of a sprite start an 8-pixel run (surfaceRuns8): x a
@@ -1416,30 +1434,26 @@ namespace
                                 surface.kind == PixelKind::P8H || surface.kind == PixelKind::P4HL || surface.kind == PixelKind::P4HH;
         if (!surface.table || !wordPixels)
             return false;
-        struct Entry { const u16 *table; uint32_t w, h; bool ok; };
-        thread_local Entry cache[8] = {};
-        thread_local unsigned next = 0;
+        thread_local PageAnswers answers;
         const uint32_t w = 1u << surface.pageWShift, h = 1u << surface.pageHShift;
-        for (const Entry &e : cache)
-            if (e.table == surface.table && e.w == w && e.h == h)
-                return e.ok;
-        bool ok = (w % 8u) == 0u && (h % 2u) == 0u;
-        for (uint32_t y = 0; ok && y < h; y += 2u)
-            for (uint32_t x = 0; ok && x < w; x += 8u)
-            {
-                const uint32_t first = surface.table[y * w + x];
-                uint32_t seen = 0u;
-                ok = (first % 16u) == 0u;
-                for (uint32_t j = 0; ok && j < 2u; ++j)
-                    for (uint32_t i = 0; ok && i < 8u; ++i)
-                    {
-                        const uint32_t v = surface.table[(y + j) * w + x + i];
-                        ok = v >= first && v < first + 16u && !(seen & (1u << (v - first)));
-                        seen |= 1u << (v - first);
-                    }
-            }
-        cache[next++ % 8u] = {surface.table, w, h, ok};
-        return ok;
+        return answers.of(surface.table, w, h, [&] {
+            bool ok = (w % 8u) == 0u && (h % 2u) == 0u;
+            for (uint32_t y = 0; ok && y < h; y += 2u)
+                for (uint32_t x = 0; ok && x < w; x += 8u)
+                {
+                    const uint32_t first = surface.table[y * w + x];
+                    uint32_t seen = 0u;
+                    ok = (first % 16u) == 0u;
+                    for (uint32_t j = 0; ok && j < 2u; ++j)
+                        for (uint32_t i = 0; ok && i < 8u; ++i)
+                        {
+                            const uint32_t v = surface.table[(y + j) * w + x + i];
+                            ok = v >= first && v < first + 16u && !(seen & (1u << (v - first)));
+                            seen |= 1u << (v - first);
+                        }
+                }
+            return ok;
+        });
     }
 
     // Linear page span [lo, hi] holding rectangle (x0..x1, y0..y1) of a surface.

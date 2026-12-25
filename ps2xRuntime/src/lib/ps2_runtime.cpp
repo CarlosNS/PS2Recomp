@@ -1326,11 +1326,18 @@ namespace
     // memory in most of them. One word per entry (guest PC, and where the code
     // is within the program), so that it is never seen half written.
     constexpr uint32_t kCallTargets = 1024u;
-    std::array<std::atomic<uint64_t>, kCallTargets> g_callTargets{};
+    alignas(64) std::array<std::atomic<uint64_t>, kCallTargets> g_callTargets{};
 
     std::atomic<uint64_t> &callTargetEntry(uint32_t pc)
     {
         return g_callTargets[((pc >> 2) ^ (pc >> 12)) % kCallTargets];
+    }
+
+    // Where one goes that another function took the place of: next to it, in
+    // the same line of the cache.
+    std::atomic<uint64_t> &displacedCallTarget(uint32_t pc)
+    {
+        return g_callTargets[(&callTargetEntry(pc) - g_callTargets.data()) ^ 1];
     }
 
     uintptr_t callTargetOrigin()
@@ -1340,13 +1347,26 @@ namespace
 
     __attribute__((noinline)) PS2Runtime::RecompiledFunction findCallTarget(uint32_t pc)
     {
+        std::atomic<uint64_t> &entry = callTargetEntry(pc);
+        std::atomic<uint64_t> &displaced = displacedCallTarget(pc);
+        const uint64_t last = entry.load(std::memory_order_relaxed);
+        if (const uint64_t known = displaced.load(std::memory_order_relaxed); pc != 0u && static_cast<uint32_t>(known >> 32) == pc)
+        {
+            entry.store(known, std::memory_order_relaxed);
+            displaced.store(last, std::memory_order_relaxed);
+            return reinterpret_cast<PS2Runtime::RecompiledFunction>(callTargetOrigin() + static_cast<uint32_t>(known));
+        }
         const PS2Runtime::RecompiledFunction *const slot = functionTableSlotPointer(pc);
         const PS2Runtime::RecompiledFunction target = slot ? *slot : nullptr;
         // An overlay's table changes when another one is loaded.
         uint32_t index = 0u;
         const uintptr_t offset = reinterpret_cast<uintptr_t>(target) - callTargetOrigin();
         if (target && generatedFunctionTableSlot(pc, index) && offset <= 0xFFFFFFFFu)
-            callTargetEntry(pc).store(uint64_t(pc) << 32 | offset, std::memory_order_relaxed);
+        {
+            entry.store(uint64_t(pc) << 32 | offset, std::memory_order_relaxed);
+            if (last != 0u)
+                displaced.store(last, std::memory_order_relaxed);
+        }
         return target;
     }
 }
@@ -1366,6 +1386,7 @@ bool PS2Runtime::replaceFunction(uint32_t address, RecompiledFunction func)
 
     *slot = func;
     callTargetEntry(address).store(0u, std::memory_order_relaxed);
+    displacedCallTarget(address).store(0u, std::memory_order_relaxed);
     return true;
 }
 

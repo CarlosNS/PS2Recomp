@@ -143,6 +143,7 @@ namespace ps2x::iop::lle
 
         ar(m_bus, m_cpu, m_spu2, m_cycle, m_exports, m_threads, m_semaphores, m_eventFlags, m_mailboxes, m_alarms,
            m_timers, m_interrupts, m_pendingInterrupts, m_servers, m_queues);
+        listThreads();
 
         const auto request = [&ar](std::shared_ptr<Request> &item) {
             if (ar.loading())
@@ -350,9 +351,9 @@ namespace ps2x::iop::lle
     void Iop::serviceEvents()
     {
         // Threads sleeping in DelayThread.
-        for (auto &[id, thread] : m_threads)
-            if (thread.wait == Wait::Delay && thread.wakeCycle <= m_cycle)
-                makeReady(thread, 0u);
+        for (Thread *const thread : m_threadList)
+            if (thread->wait == Wait::Delay && thread->wakeCycle <= m_cycle)
+                makeReady(*thread, 0u);
 
         // Alarms: the handler returns the next interval, or zero to stop.
         for (auto it = m_alarms.begin(); it != m_alarms.end();)
@@ -389,16 +390,23 @@ namespace ps2x::iop::lle
         }
     }
 
+    void Iop::listThreads()
+    {
+        m_threadList.clear();
+        for (auto &[id, thread] : m_threads)
+            m_threadList.push_back(&thread);
+    }
+
     Iop::Thread *Iop::pickThread()
     {
         Thread *best = nullptr;
-        for (auto &[id, thread] : m_threads)
+        for (Thread *const thread : m_threadList)
         {
-            if (thread.dormant || thread.wait != Wait::None)
+            if (thread->dormant || thread->wait != Wait::None)
                 continue;
-            if (!best || thread.priority < best->priority ||
-                (thread.priority == best->priority && thread.readySequence < best->readySequence))
-                best = &thread;
+            if (!best || thread->priority < best->priority ||
+                (thread->priority == best->priority && thread->readySequence < best->readySequence))
+                best = thread;
         }
         return best;
     }
@@ -641,6 +649,7 @@ namespace ps2x::iop::lle
         loader.readySequence = ++m_readySequence;
         const int32_t loaderId = loader.id;
         m_threads[loaderId] = loader;
+        listThreads();
         m_loaderResult = 0xFFFFFFFFu;
         m_loaderThread = loaderId;
         for (int round = 0; round < 64 && m_threads.count(loaderId) && !m_threads.at(loaderId).dormant; ++round)
@@ -651,6 +660,7 @@ namespace ps2x::iop::lle
         {
             release(m_threads.at(loaderId).stackBase);
             m_threads.erase(loaderId);
+            listThreads();
         }
         release(block);
 

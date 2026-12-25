@@ -214,6 +214,9 @@ namespace ps2x::iop::lle
         std::vector<Handler> m_handlers;
         std::unordered_map<std::string, std::vector<uint32_t>> m_exports;
         std::map<int32_t, Thread> m_threads;
+        // The same ones in the same order, looked through twice for each sample.
+        std::vector<Thread *> m_threadList;
+        void listThreads();
         std::map<int32_t, Semaphore> m_semaphores;
         std::map<int32_t, EventFlag> m_eventFlags;
         std::map<int32_t, Mailbox> m_mailboxes;

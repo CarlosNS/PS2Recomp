@@ -352,6 +352,7 @@ namespace ps2x::iop::lle
             return;
         }
         m_threads[thread.id] = thread;
+        listThreads();
         ret(c, static_cast<uint32_t>(thread.id));
     }
 
@@ -365,6 +366,7 @@ namespace ps2x::iop::lle
         }
         release(found->second.stackBase);
         m_threads.erase(found);
+        listThreads();
         ret(c, 0);
     }
 

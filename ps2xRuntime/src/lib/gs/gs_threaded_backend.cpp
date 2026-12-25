@@ -10,6 +10,7 @@
 #include <chrono>
 #include <cfenv>
 #include <condition_variable>
+#include <cstddef>
 #include <cstdlib>
 #include <cstring>
 #include <exception>
@@ -95,6 +96,8 @@ struct GSThreadedBackend::Impl
     // Primitives in a row with the same state, for a backend that takes them so.
     struct Run
     {
+        Run(const GSDrawState &state, uint32_t corners, size_t first) : state(state), corners(corners), first(first) {}
+
         GSDrawState state;
         uint32_t corners = 3u; // of each
         size_t first = 0u, count = 0u; // in the lot
@@ -243,30 +246,31 @@ struct GSThreadedBackend::Impl
     {
         const int mode = std::fegetround();
         // A strip's triangles, a fan's and those on their own are one run.
-        GSDrawState state;
-        std::memcpy(&state, &drawn, sizeof(state));
-        if (state.prim.type == GS_PRIM_TRISTRIP || state.prim.type == GS_PRIM_TRIFAN)
-            state.prim.type = GS_PRIM_TRIANGLE;
-        else if (state.prim.type == GS_PRIM_LINESTRIP)
-            state.prim.type = GS_PRIM_LINE;
-        Run *run = nullptr;
+        GSPrimType type = drawn.prim.type;
+        if (type == GS_PRIM_TRISTRIP || type == GS_PRIM_TRIFAN)
+            type = GS_PRIM_TRIANGLE;
+        else if (type == GS_PRIM_LINESTRIP)
+            type = GS_PRIM_LINE;
         if (!staged.commands.empty() && staged.commands.back().op == Op::Run && staged.commands.back().rounding == mode)
         {
-            run = &std::get<Run>(staged.commands.back().data);
-            if (run->corners != corners ||
-                std::memcmp(&run->state, &state, sizeof(state)) != 0)
-                run = nullptr;
+            Run &run = std::get<Run>(staged.commands.back().data);
+            if (run.corners == corners && run.state.prim.type == type && sameButType(run.state, drawn))
+                return run;
         }
-        if (!run)
-        {
-            run = &staged.commands.emplace_back(Op::Run).data.emplace<Run>();
-            // Padding too, for the comparison.
-            std::memcpy(&run->state, &state, sizeof(state));
-            run->corners = corners;
-            run->first = staged.firsts.size();
-            staged.bytes += sizeof(Command);
-        }
-        return *run;
+        Run &run = staged.commands.emplace_back(Op::Run).data.emplace<Run>(drawn, corners, staged.firsts.size());
+        run.state.prim.type = type;
+        staged.bytes += sizeof(Command);
+        return run;
+    }
+
+    // Padding too, which is copied with the rest: at worst a run ends early.
+    static bool sameButType(const GSDrawState &a, const GSDrawState &b)
+    {
+        static_assert(std::is_trivially_copyable_v<GSDrawState> && std::is_standard_layout_v<GSDrawState>);
+        constexpr size_t before = offsetof(GSDrawState, prim) + offsetof(GSPrimReg, type);
+        constexpr size_t after = before + sizeof(GSPrimType);
+        const auto *const x = reinterpret_cast<const char *>(&a), *const y = reinterpret_cast<const char *>(&b);
+        return std::memcmp(x, y, before) == 0 && std::memcmp(x + after, y + after, sizeof(GSDrawState) - after) == 0;
     }
 
     void submit(const GSPrimitiveBatch &batch)
@@ -777,18 +781,22 @@ struct GSThreadedBackend::Impl
     GSKeptUploadBackend *keptBackend = nullptr; // and if it takes uploads without a copy
     const std::shared_ptr<const int> identity = std::make_shared<const int>(0);
     const size_t capacity;
-    std::mutex submission, mutex;
-    std::condition_variable work, progress;
-    std::vector<Lot> pending, spares; // the spare ones are empty
-    size_t pendingCommands = 0u;
     static constexpr size_t kSpareLots = 128u;
-    Lot staged; // guarded by `submission`
-    size_t joining = 0u; // size of the upload under way, guarded by `submission`
-    std::atomic<bool> idle{false}; // the worker waits for commands, and nobody has sent any yet
-    std::atomic<bool> failed{false}; // set with `error`, read without `mutex`
     static constexpr size_t kStageCommands = 128u;
     static constexpr size_t kStageBytes = 256u * 1024u;
     static constexpr size_t kStageRunBytes = 32u * 1024u;
+    // What the producer writes at every primitive, what the worker writes and
+    // what both only look at do not share a cache line: each write would take
+    // it from the other core.
+    alignas(64) std::mutex submission;
+    Lot staged; // guarded by `submission`
+    size_t joining = 0u; // size of the upload under way, guarded by `submission`
+    alignas(64) std::atomic<bool> idle{false}; // the worker waits for commands, and nobody has sent any yet
+    std::atomic<bool> failed{false}; // set with `error`, read without `mutex`
+    alignas(64) std::mutex mutex;
+    std::condition_variable work, progress;
+    std::vector<Lot> pending, spares; // the spare ones are empty
+    size_t pendingCommands = 0u;
     size_t outstandingBytes = 0u;
     bool urgent = false, stopping = false;
     std::exception_ptr error;

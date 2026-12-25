@@ -245,6 +245,8 @@ private:
     uint32_t m_activeVfWrites = 0;
     uint32_t m_activeViWrites = 0;
     uint32_t m_activeAccWrites = 0;
+    // Something has run on the pipelines and tables here since they were cleared.
+    bool m_schedulerUsed = true;
     XgkickPipeline m_xgkick{};
     std::array<std::array<uint64_t, 4>, 32> m_vfReady{};
     std::array<uint64_t, 16> m_viReady{};

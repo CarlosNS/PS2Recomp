@@ -60,13 +60,24 @@ VU1Interpreter::VU1Interpreter(Unit unit)
 
 void VU1Interpreter::resetScheduler()
 {
-    m_flagPipeline = {};
-    m_fdiv = {};
-    m_efu = {};
-    m_storePipeline = {};
-    m_vfWritePipeline = {};
-    m_viWritePipeline = {};
-    m_accWritePipeline = {};
+    // Three kilobytes, and a program with its timing resolved uses none of them.
+    if (m_schedulerUsed)
+    {
+        m_flagPipeline = {};
+        m_fdiv = {};
+        m_efu = {};
+        m_storePipeline = {};
+        m_vfWritePipeline = {};
+        m_viWritePipeline = {};
+        m_accWritePipeline = {};
+        m_vfReady = {};
+        m_viReady = {};
+        m_accReady = {};
+        m_vfLatestWrite = {};
+        m_viLatestWrite = {};
+        m_accLatestWrite = {};
+        m_schedulerUsed = false;
+    }
     m_activeFlags = m_activeStores = m_activeVfWrites = m_activeViWrites = m_activeAccWrites = 0u;
     // Reset the PATH1 transfer state but not its 64 KiB packet buffer: every
     // byte is copied in before it is read or submitted, and clearing it here
@@ -79,12 +90,6 @@ void VU1Interpreter::resetScheduler()
     m_xgkick.issueCycle = 0;
     m_xgkick.active = false;
     m_xgkick.currentTagEop = false;
-    m_vfReady = {};
-    m_viReady = {};
-    m_accReady = {};
-    m_vfLatestWrite = {};
-    m_viLatestWrite = {};
-    m_accLatestWrite = {};
     m_nextWriteSequence = 0;
     m_efuResourceReady = 0;
     m_workingClip = m_state.clip;
@@ -494,12 +499,15 @@ void VU1Interpreter::run(uint8_t *vuCode, uint32_t codeSize,
         }
         if (!programEnded)
         {
+            m_schedulerUsed = true;
             if (const auto routine = ps2_vu_program::find(vuCode, codeSize, m_state.pc, generation))
                 programEnded = ps2_vu_program::run(*this, vuCode, codeSize, budgetEnd, routine);
             else
                 ps2_vu_program::recordMissing(vuCode, codeSize, m_state.pc);
         }
     }
+    if (!programEnded)
+        m_schedulerUsed = true;
     while (!programEnded && m_cycle < budgetEnd && !m_stopRequested)
     {
         // advanceOneCycle already committed this boundary, including stalls.

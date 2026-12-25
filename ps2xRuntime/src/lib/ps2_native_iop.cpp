@@ -4,6 +4,7 @@
 #include "raylib.h"
 
 #include <algorithm>
+#include <array>
 #include <limits>
 #include <atomic>
 #include <chrono>
@@ -225,21 +226,43 @@ namespace ps2_native_iop
                 m_reference -= static_cast<int64_t>(count);
             }
 
+            static constexpr uint32_t kStep = 4u;              // compared one frame in four, 12 kHz
+            static constexpr uint32_t kCompared = kHop / kStep;
+
+            // How alike `kCompared` samples of both are, whatever their volume.
+            static float likeness(const float *candidate, const float *wanted)
+            {
+                // Four sums at once: this loop is most of what stretching costs.
+                static_assert(kCompared % 4u == 0u);
+                float dot[4] = {}, energy[4] = {1.0f, 0.0f, 0.0f, 0.0f};
+                for (uint32_t index = 0; index < kCompared; index += 4u)
+                    for (uint32_t lane = 0; lane < 4u; ++lane)
+                    {
+                        const float x = candidate[index + lane];
+                        dot[lane] += x * wanted[index + lane];
+                        energy[lane] += x * x;
+                    }
+                return ((dot[0] + dot[1]) + (dot[2] + dot[3])) /
+                       std::sqrt((energy[0] + energy[1]) + (energy[2] + energy[3]));
+            }
+
+            // Both channels together, one frame in four from `start` on.
+            void gather(uint32_t start, uint32_t count, float *out) const
+            {
+                const float *source = frame(start);
+                for (uint32_t index = 0; index < count; ++index, source += 2u * kStep)
+                    out[index] = source[0] + source[1];
+            }
+
             // Where in [lo, hi] a grain best continues the previous one.
             uint32_t bestStart(uint32_t lo, uint32_t hi, uint32_t reference) const
             {
+                std::array<float, kCompared> wanted;
+                gather(reference, kCompared, wanted.data());
                 uint32_t best = lo;
                 float bestScore = -std::numeric_limits<float>::infinity();
-                const auto consider = [&](uint32_t start) {
-                    const float *candidate = frame(start), *wanted = frame(reference);
-                    float dot = 0.0f, energy = 1.0f;
-                    for (uint32_t index = 0; index < kHop * 2u; index += 8u)
-                    {
-                        const float x = candidate[index] + candidate[index + 1u];
-                        dot += x * (wanted[index] + wanted[index + 1u]);
-                        energy += x * x;
-                    }
-                    const float score = dot / std::sqrt(energy);
+                const auto consider = [&](uint32_t start, const float *candidate) {
+                    const float score = likeness(candidate, wanted.data());
                     if (score > bestScore)
                     {
                         bestScore = score;
@@ -247,13 +270,20 @@ namespace ps2_native_iop
                     }
                 };
                 // Every fourth position (12 kHz), then around the best of them:
-                // the whole search was a fifth of the sound thread's time.
-                for (uint32_t start = lo; start <= hi; start += 4u)
-                    consider(start);
+                // the whole search was a fifth of the sound thread's time. The
+                // first ones read the same samples, each from the next one on.
+                std::array<float, kCompared + 2u * kSeek / kStep + 1u> samples;
+                const uint32_t places = (std::min(hi - lo, 2u * kSeek)) / kStep + 1u;
+                gather(lo, kCompared + places - 1u, samples.data());
+                for (uint32_t place = 0; place < places; ++place)
+                    consider(lo + place * kStep, samples.data() + place);
                 const uint32_t coarse = best;
                 for (uint32_t start = std::max(lo, coarse - std::min(coarse, 3u)); start <= std::min(hi, coarse + 3u); ++start)
                     if (start != coarse)
-                        consider(start);
+                    {
+                        gather(start, kCompared, samples.data());
+                        consider(start, samples.data());
+                    }
                 return best;
             }
 

@@ -10,13 +10,16 @@
 #include <chrono>
 #include <cfenv>
 #include <condition_variable>
+#include <cstdlib>
 #include <cstring>
 #include <exception>
 #include <iterator>
 #include <mutex>
+#include <new>
 #include <optional>
 #include <stdexcept>
 #include <thread>
+#include <type_traits>
 #include <utility>
 #include <variant>
 
@@ -118,14 +121,58 @@ struct GSThreadedBackend::Impl
         }
     };
 
+    // A list whose new places are written later, by whoever asked for them.
+    template <class T>
+    class Places
+    {
+        static_assert(std::is_trivially_copyable_v<T> && std::is_trivially_destructible_v<T>);
+
+    public:
+        T *data() const { return m_items.get(); }
+        size_t size() const { return m_size; }
+        void clear() { m_size = 0u; }
+        // The end of the list, with room for so many more.
+        T *room(size_t more)
+        {
+            if (m_capacity - m_size < more)
+                grow(m_size + more);
+            return data() + m_size;
+        }
+        void take(size_t more) { m_size += more; }
+        void push(const T &item)
+        {
+            *room(1u) = item;
+            take(1u);
+        }
+
+    private:
+        struct Free
+        {
+            void operator()(T *items) const { std::free(items); }
+        };
+        void grow(size_t least)
+        {
+            const size_t capacity = std::max(least, m_capacity * 2u);
+            T *const items = static_cast<T *>(std::realloc(static_cast<void *>(m_items.get()), capacity * sizeof(T)));
+            if (!items)
+                throw std::bad_alloc();
+            (void)m_items.release();
+            m_items.reset(items);
+            m_capacity = capacity;
+        }
+
+        std::unique_ptr<T, Free> m_items;
+        size_t m_size = 0u, m_capacity = 0u;
+    };
+
     // Commands on their way from thread to thread, handed over whole: nothing
     // in it moves, and its lists are filled again once the worker is done.
     // The vertices of its runs lie together, those of a strip there once.
     struct Lot
     {
         std::vector<Command> commands;
-        std::vector<GSVertex> vertices;
-        std::vector<uint32_t> firsts;
+        Places<GSVertex> vertices;
+        Places<uint32_t> firsts;
         size_t bytes = 0u;
         void clear()
         {
@@ -190,6 +237,38 @@ struct GSThreadedBackend::Impl
             publishStaged(flush);
     }
 
+    // The run for primitives with a state: the last command, or a new one.
+    // Caller holds `submission`.
+    Run &runOf(const GSDrawState &drawn, uint32_t corners)
+    {
+        const int mode = std::fegetround();
+        // A strip's triangles, a fan's and those on their own are one run.
+        GSDrawState state;
+        std::memcpy(&state, &drawn, sizeof(state));
+        if (state.prim.type == GS_PRIM_TRISTRIP || state.prim.type == GS_PRIM_TRIFAN)
+            state.prim.type = GS_PRIM_TRIANGLE;
+        else if (state.prim.type == GS_PRIM_LINESTRIP)
+            state.prim.type = GS_PRIM_LINE;
+        Run *run = nullptr;
+        if (!staged.commands.empty() && staged.commands.back().op == Op::Run && staged.commands.back().rounding == mode)
+        {
+            run = &std::get<Run>(staged.commands.back().data);
+            if (run->corners != corners ||
+                std::memcmp(&run->state, &state, sizeof(state)) != 0)
+                run = nullptr;
+        }
+        if (!run)
+        {
+            run = &staged.commands.emplace_back(Op::Run).data.emplace<Run>();
+            // Padding too, for the comparison.
+            std::memcpy(&run->state, &state, sizeof(state));
+            run->corners = corners;
+            run->first = staged.firsts.size();
+            staged.bytes += sizeof(Command);
+        }
+        return *run;
+    }
+
     void submit(const GSPrimitiveBatch &batch)
     {
         if (!runBackend)
@@ -203,32 +282,7 @@ struct GSThreadedBackend::Impl
             std::lock_guard lock(mutex);
             rethrow();
         }
-        const int mode = std::fegetround();
-        // A strip's triangles, a fan's and those on their own are one run.
-        GSDrawState state;
-        std::memcpy(&state, &batch.state, sizeof(state));
-        if (state.prim.type == GS_PRIM_TRISTRIP || state.prim.type == GS_PRIM_TRIFAN)
-            state.prim.type = GS_PRIM_TRIANGLE;
-        else if (state.prim.type == GS_PRIM_LINESTRIP)
-            state.prim.type = GS_PRIM_LINE;
-        Run *run = nullptr;
-        if (!staged.commands.empty() && staged.commands.back().op == Op::Run && staged.commands.back().rounding == mode)
-        {
-            run = &std::get<Run>(staged.commands.back().data);
-            if (run->corners != batch.vertexCount ||
-                std::memcmp(&run->state, &state, sizeof(state)) != 0)
-                run = nullptr;
-        }
-        if (!run)
-        {
-            run = &staged.commands.emplace_back(Op::Run).data.emplace<Run>();
-            // Padding too, for the comparison.
-            std::memcpy(&run->state, &state, sizeof(state));
-            run->corners = batch.vertexCount;
-            run->first = staged.firsts.size();
-            staged.bytes += sizeof(Command);
-        }
-        add(*run, batch.vertices.data(), false);
+        add(runOf(batch.state, batch.vertexCount), batch.vertices.data(), false);
     }
 
     // The last command is the run of the submit before, unless it went to the
@@ -258,10 +312,11 @@ struct GSThreadedBackend::Impl
             return false;
         const uint32_t shared = group.goesOn ? 2u : 0u;
         const uint32_t first = static_cast<uint32_t>(staged.vertices.size()) - shared;
-        staged.vertices.insert(staged.vertices.end(), group.vertices + shared, group.vertices + group.vertexCount);
-        const size_t place = staged.firsts.size();
-        staged.firsts.resize(place + group.primitiveCount);
-        uint32_t *const firsts = staged.firsts.data() + place;
+        std::copy(group.vertices + shared, group.vertices + group.vertexCount,
+                  staged.vertices.room(group.vertexCount - shared));
+        staged.vertices.take(group.vertexCount - shared);
+        uint32_t *const firsts = staged.firsts.room(group.primitiveCount);
+        staged.firsts.take(group.primitiveCount);
         for (uint32_t i = 0u; i < group.primitiveCount; ++i)
             firsts[i] = first + group.firsts[i];
         run.count += group.primitiveCount;
@@ -273,14 +328,49 @@ struct GSThreadedBackend::Impl
         return true;
     }
 
+    bool askForSpace(const GSDrawState *state, uint32_t corners, uint32_t vertices, uint32_t primitives,
+                     GSVertexSpace &space)
+    {
+        if (!runBackend || failed.load(std::memory_order_acquire))
+            return false;
+        const GSSubmissionHold::Lock submitLock(submission);
+        if (state)
+        {
+            (void)runOf(*state, corners);
+        }
+        else if (staged.commands.empty() || staged.commands.back().op != Op::Run ||
+                 staged.commands.back().rounding != std::fegetround() ||
+                 std::get<Run>(staged.commands.back().data).corners != corners)
+        {
+            return false;
+        }
+        space = {staged.vertices.room(vertices), staged.firsts.room(primitives),
+                 static_cast<uint32_t>(staged.vertices.size())};
+        return true;
+    }
+
+    void takeSpace(uint32_t vertices, uint32_t primitives)
+    {
+        const GSSubmissionHold::Lock submitLock(submission);
+        Run &run = std::get<Run>(staged.commands.back().data);
+        staged.vertices.take(vertices);
+        staged.firsts.take(primitives);
+        run.count += primitives;
+        const size_t size = vertices * sizeof(GSVertex) + primitives * sizeof(uint32_t);
+        run.bytes += size;
+        staged.bytes += size;
+        if (staged.bytes >= std::min(kStageRunBytes, capacity) || takeIdle())
+            publishStaged(false);
+    }
+
     // One more for the run at the end. Caller holds `submission`.
     void add(Run &run, const GSVertex *vertices, bool goesOn)
     {
         const uint32_t end = static_cast<uint32_t>(staged.vertices.size());
         const uint32_t shared = goesOn ? 2u : 0u;
-        staged.firsts.push_back(end - shared);
+        staged.firsts.push(end - shared);
         for (uint32_t i = shared; i < run.corners; ++i)
-            staged.vertices.push_back(vertices[i]);
+            staged.vertices.push(vertices[i]);
         ++run.count;
         const size_t size = (run.corners - shared) * sizeof(GSVertex) + sizeof(uint32_t);
         run.bytes += size;
@@ -414,7 +504,7 @@ struct GSThreadedBackend::Impl
         {
             staged.commands.reserve(kStageCommands);
             if (runBackend)
-                staged.vertices.reserve(kStageRunBytes / sizeof(GSVertex));
+                (void)staged.vertices.room(kStageRunBytes / sizeof(GSVertex));
         }
     }
 
@@ -486,6 +576,9 @@ struct GSThreadedBackend::Impl
         case Op::Run:
         {
             const auto &run = std::get<Run>(command.data);
+            // Room was asked for and not used.
+            if (run.count == 0u)
+                break;
             runBackend->SubmitRun(run.state, {lot.vertices.data(), lot.firsts.data() + run.first, run.count, run.corners});
             break;
         }
@@ -723,6 +816,15 @@ bool GSThreadedBackend::SubmitMore(const GSVertex *vertices, uint32_t corners, b
 bool GSThreadedBackend::SubmitMore(const GSVertexGroup &group)
 {
     return m_impl->submitMore(group);
+}
+bool GSThreadedBackend::AskForSpace(const GSDrawState *state, uint32_t corners, uint32_t vertices, uint32_t primitives,
+                                    GSVertexSpace &space)
+{
+    return m_impl->askForSpace(state, corners, vertices, primitives, space);
+}
+void GSThreadedBackend::TakeSpace(uint32_t vertices, uint32_t primitives)
+{
+    m_impl->takeSpace(vertices, primitives);
 }
 void GSThreadedBackend::BeginTransfer(const GSTransferCommand &command)
 {

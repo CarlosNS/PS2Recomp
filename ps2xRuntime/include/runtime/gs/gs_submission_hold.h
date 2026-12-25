@@ -4,27 +4,26 @@
 #include <mutex>
 #include <utility>
 
-// While one exists, the thread that made it keeps the queue of a
-// GSThreadedBackend for itself from its first command on, instead of locking it
-// for each: a GIF packet is dozens of them. Not across a lock that someone may
-// hold while sending commands: make it after taking those.
-class GSSubmissionHold
+// While one exists, the thread that made it keeps a lock from the first time it
+// takes it on, instead of locking for each thing.
+template <class Mutex>
+class GSHold
 {
 public:
-    GSSubmissionHold() { ++t_holds; }
-    ~GSSubmissionHold()
+    GSHold() { ++t_holds; }
+    ~GSHold()
     {
         if (--t_holds == 0u && t_held)
             std::exchange(t_held, nullptr)->unlock();
     }
-    GSSubmissionHold(const GSSubmissionHold &) = delete;
-    GSSubmissionHold &operator=(const GSSubmissionHold &) = delete;
+    GSHold(const GSHold &) = delete;
+    GSHold &operator=(const GSHold &) = delete;
 
-    // The queue's side: locks it, unless a hold of this thread has it already.
+    // Locks it, unless a hold of this thread has it already.
     class Lock
     {
     public:
-        explicit Lock(std::mutex &mutex)
+        explicit Lock(Mutex &mutex)
         {
             if (t_held == &mutex)
                 return;
@@ -43,10 +42,17 @@ public:
         Lock &operator=(const Lock &) = delete;
 
     private:
-        std::mutex *m_mutex = nullptr; // to unlock
+        Mutex *m_mutex = nullptr; // to unlock
     };
 
 private:
     inline static constinit thread_local uint32_t t_holds = 0u;
-    inline static constinit thread_local std::mutex *t_held = nullptr;
+    inline static constinit thread_local Mutex *t_held = nullptr;
 };
+
+// The queue of a GSThreadedBackend: a GIF packet is dozens of commands, and a
+// program of VU1 sends several packets. Not across a lock that someone may hold
+// while sending commands: make it after taking those.
+using GSSubmissionHold = GSHold<std::mutex>;
+// The state of GS, which is taken before the queue.
+using GSStateHold = GSHold<std::recursive_mutex>;

@@ -5,6 +5,8 @@
 #include "ps2_syscalls.h"
 #include "runtime/gs/frame_skip.h"
 #include "runtime/gs/gs_frontend.h"
+#include "runtime/gs/gs_run_backend.h"
+#include "runtime/gs/gs_threaded_backend.h"
 #include "runtime/host_options.h"
 #include "runtime/ee_scheduler.h"
 #include "runtime/gs/ps2_gs_memory.h"
@@ -19,6 +21,9 @@
 #include <chrono>
 #include <cstdint>
 #include <cstring>
+#include <iterator>
+#include <memory>
+#include <random>
 #include <thread>
 #include <vector>
 
@@ -89,6 +94,146 @@ namespace
     {
         appendU64(dst, value);
         appendU64(dst, reg);
+    }
+
+    // Writes down each primitive it gets, with its state.
+    class PrimitiveLog : public GSRasterBackend
+    {
+    public:
+        explicit PrimitiveLog(std::vector<std::vector<uint64_t>> &out) : m_out(out) {}
+
+        void Submit(const GSPrimitiveBatch &batch) override { log(batch.state, batch.vertices.data(), batch.vertexCount); }
+        void Initialize(uint8_t *, uint32_t) override {}
+        void Reset() override {}
+        void BeginTransfer(const GSTransferCommand &) override {}
+        void UploadImage(const uint8_t *, uint32_t) override {}
+        void Flush() override {}
+        void TextureFlush() override {}
+        void Sync(GSSyncReason) override {}
+        PresentationFrame Present(const GSPresentationRequest &) override { return {}; }
+        bool ClearFramebuffer(const GSContext &, uint32_t) override { return true; }
+        uint32_t ConsumeLocalToHostBytes(uint8_t *, uint32_t) override { return 0u; }
+        uint32_t ReadVram(uint32_t, uint32_t, uint32_t, uint32_t, uint32_t) const override { return 0u; }
+        void WriteVram(uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t) override {}
+        void SnapshotVram(std::vector<uint8_t> &) const override {}
+        GSTransferSnapshot GetTransferSnapshot() const override { return {}; }
+
+    protected:
+        void log(const GSDrawState &state, const GSVertex *vertices, uint32_t count)
+        {
+            const GSContext &c = state.context;
+            // Triangles and lines count the same however they were joined.
+            const uint64_t type = count == 3u ? 3u : state.prim.type == GS_PRIM_SPRITE ? 6u : count;
+            std::vector<uint64_t> now{
+                type, state.prim.iip, state.prim.tme, state.prim.fge, state.prim.abe, state.prim.aa1, state.prim.fst,
+                state.prim.ctxt, state.prim.fix, c.frame.fbp, c.frame.fbw, c.frame.psm, c.frame.fbmsk,
+                c.scissor.x0, c.scissor.x1, c.scissor.y0, c.scissor.y1, c.tex0.tbp0, c.tex0.tbw, c.tex0.psm, c.tex0.tw,
+                c.tex0.th, c.tex0.tcc, c.tex0.tfx, c.tex0.cbp, c.tex0.cpsm, c.tex0.csm, c.tex0.csa, c.tex0.cld,
+                c.xyoffset.ofx, c.xyoffset.ofy, c.zbuf.zbp, c.zbuf.psm, c.zbuf.zmask, c.tex1, c.miptbp1, c.miptbp2, c.clamp,
+                c.alpha, c.test, c.fba, state.texa.ta0, state.texa.aem, state.texa.ta1, state.texclut.cbw, state.texclut.cou,
+                state.texclut.cov, state.pabe, state.scanmsk, state.dimx, state.dthe, state.colclamp, state.fogR, state.fogG,
+                state.fogB, state.textureWidth, state.textureHeight, state.linearFilter};
+            for (uint32_t i = 0u; i < count; ++i)
+            {
+                const GSVertex &v = vertices[i];
+                for (const double value : {double(v.x), double(v.y), v.z, double(v.r), double(v.g), double(v.b), double(v.a),
+                                           double(v.q), double(v.s), double(v.t), double(v.u), double(v.v), double(v.fog)})
+                    std::memcpy(&now.emplace_back(), &value, sizeof(value));
+            }
+            m_out.push_back(std::move(now));
+        }
+
+    private:
+        std::vector<std::vector<uint64_t>> &m_out;
+    };
+
+    class RunLog final : public PrimitiveLog, public GSRunBackend
+    {
+    public:
+        using PrimitiveLog::PrimitiveLog;
+        void SubmitRun(const GSDrawState &state, const GSRunPrimitives &run) override
+        {
+            for (size_t i = 0u; i < run.count; ++i)
+                log(state, run.vertices + run.firsts[i], run.corners);
+        }
+    };
+
+    // Packets as the programs of VU1 send them, and stranger ones: little state
+    // and often the same, and vertices in all the ways they come.
+    std::vector<uint8_t> randomGifPacket(std::mt19937 &random)
+    {
+        const auto below = [&](uint32_t n) { return static_cast<uint32_t>(random() % n); };
+        std::vector<uint8_t> packet;
+        const uint32_t tags = 1u + below(4u);
+        for (uint32_t tag = 0u; tag < tags; ++tag)
+        {
+            const bool last = tag + 1u == tags;
+            const uint32_t kind = below(8u);
+            if (kind < 2u)
+            {
+                constexpr uint8_t kRegisters[] = {
+                    GS_REG_PRIM, GS_REG_TEX0_1, GS_REG_TEX0_2, GS_REG_TEX2_1, GS_REG_TEX2_2, GS_REG_CLAMP_1, GS_REG_TEX1_1,
+                    GS_REG_XYOFFSET_1, GS_REG_PRMODECONT, GS_REG_PRMODE, GS_REG_PRMODE, GS_REG_TEXA, GS_REG_FOGCOL, GS_REG_FOGCOL,
+                    GS_REG_SCISSOR_1, GS_REG_ALPHA_1, GS_REG_ALPHA_2, GS_REG_COLCLAMP, GS_REG_TEST_1, GS_REG_PABE, GS_REG_FRAME_1,
+                    GS_REG_FRAME_2, GS_REG_ZBUF_1, GS_REG_FOG, GS_REG_RGBAQ, GS_REG_ST, GS_REG_UV, GS_REG_XYZF2, GS_REG_XYZ3,
+                    GS_REG_TEXFLUSH};
+                const uint32_t count = below(4u);
+                appendU64(packet, makeGifTag(static_cast<uint16_t>(count), GIF_FMT_PACKED, 1u, last));
+                appendU64(packet, 0xEu);
+                for (uint32_t i = 0u; i < count; ++i)
+                    appendGifAd(packet, below(3u) * 0x0123456789ABCDEFull, kRegisters[below(std::size(kRegisters))]);
+                continue;
+            }
+            const auto prim = [&] { return 1u + below(6u) + 8u * below(3u); };
+            if (kind == 2u)
+            {
+                // PRIM and a register, or a register and a colour.
+                const bool primFirst = below(2u) != 0u;
+                appendU64(packet, makeGifTag(1u, GIF_FMT_PACKED, 2u, last));
+                appendU64(packet, primFirst ? 0xE0u : 0x1Eu);
+                if (primFirst)
+                    appendGifAd(packet, prim(), 0u);
+                appendGifAd(packet, below(3u) * 0x88u, primFirst ? GS_REG_PRMODE : GS_REG_ALPHA_1);
+                if (!primFirst)
+                    appendGifAd(packet, random(), random());
+                continue;
+            }
+            struct Registers
+            {
+                uint8_t count;
+                uint64_t names;
+            };
+            constexpr Registers kVertices[] = {{3u, 0x412u}, {3u, 0x412u}, {3u, 0x512u}, {1u, 0x4u}, {1u, 0x5u},
+                                               {3u, 0x441u}, {4u, 0x4343u}, {3u, 0x513u}, {2u, 0xD4u}, {2u, 0x51u}};
+            const Registers registers = kVertices[below(std::size(kVertices))];
+            const uint32_t loops = below(4u) == 0u ? 0u : below(8u) == 0u ? below(300u) : below(9u);
+            uint64_t head = makeGifTag(static_cast<uint16_t>(loops), GIF_FMT_PACKED, registers.count, last);
+            if (below(2u) == 0u)
+                head |= 1ull << 46u | static_cast<uint64_t>(prim()) << 47u;
+            appendU64(packet, head);
+            appendU64(packet, registers.names);
+            const bool gaps = below(3u) == 0u;
+            for (uint32_t i = 0u; i < loops * registers.count; ++i)
+            {
+                const uint32_t name = static_cast<uint32_t>(registers.names >> (i % registers.count * 4u)) & 0xFu;
+                uint64_t lo = random() | static_cast<uint64_t>(random()) << 32u, hi = random() | static_cast<uint64_t>(random()) << 32u;
+                if (name == 2u)
+                {
+                    const float stq[] = {static_cast<float>(below(1000u)) / 7.0f, static_cast<float>(below(1000u)) / 9.0f,
+                                         static_cast<float>(below(5u)) / 3.0f, 0.0f};
+                    std::memcpy(&lo, stq, sizeof(lo));
+                    std::memcpy(&hi, stq + 2, sizeof(hi));
+                }
+                else if (name >= 4u && !(gaps && below(4u) == 0u))
+                    hi &= ~(1ull << 47u);
+                appendU64(packet, lo);
+                appendU64(packet, hi);
+            }
+        }
+        // One may be cut short.
+        if (below(16u) == 0u)
+            packet.resize(std::max<size_t>(16u, packet.size() / 32u * 16u));
+        return packet;
     }
 
     template <typename Predicate>
@@ -4714,6 +4859,36 @@ void register_ps2_gs_tests()
             t.IsTrue(stuck.draw(false, 1, 102u, kVblank, now), "the frame is skipped");
             t.IsFalse(stuck.draw(false, 1, 160u, kVblank, now), "a frame that never reaches the display is drawn");
             t.IsFalse(stuck.dropping(160u), "and so is its geometry");
+        });
+
+        tc.Run("GIF packets give the same primitives written straight into the queue as register by register", [](TestCase &t)
+        {
+            static GSRegisters privileged{};
+            std::vector<uint8_t> vram(4u * 1024u * 1024u);
+            std::vector<std::vector<uint64_t>> queued, plain;
+            auto fast = std::make_unique<GS>(), slow = std::make_unique<GS>();
+            fast->init(vram.data(), static_cast<uint32_t>(vram.size()), &privileged);
+            slow->init(vram.data(), static_cast<uint32_t>(vram.size()), &privileged);
+            fast->setRasterBackend(std::make_unique<GSThreadedBackend>(std::make_unique<RunLog>(queued)));
+            slow->setRasterBackend(std::make_unique<PrimitiveLog>(plain));
+            // With its history on, a GS takes each register on its own.
+            slow->setDebugHistoryPaused(false);
+            std::mt19937 random(8u);
+            std::vector<std::vector<uint8_t>> packets;
+            for (uint32_t i = 0u; i < 20000u; ++i)
+                packets.push_back(randomGifPacket(random));
+            for (const auto &packet : packets)
+                fast->processGIFPacket(packet.data(), static_cast<uint32_t>(packet.size()));
+            for (const auto &packet : packets)
+                slow->processGIFPacket(packet.data(), static_cast<uint32_t>(packet.size()));
+            // Hands over the rest.
+            fast->setRasterBackend(std::make_unique<PrimitiveLog>(plain));
+            size_t same = 0u;
+            while (same < queued.size() && same < plain.size() && queued[same] == plain[same])
+                ++same;
+            t.IsTrue(plain.size() > 20000u, "the packets draw something");
+            t.Equals(queued.size(), plain.size(), "as many primitives");
+            t.Equals(same, plain.size(), "and each of them the same");
         });
 
         tc.Run("automatic frame skipping follows whether the game keeps real time", [](TestCase &t)

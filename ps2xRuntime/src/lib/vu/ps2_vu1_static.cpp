@@ -1,5 +1,6 @@
 #include "ps2_vu1_static.h"
 
+#include "runtime/gs/gs_submission_hold.h"
 #include "runtime/gs/ps2_gif_arbiter.h"
 #include "runtime/ps2_memory.h"
 
@@ -167,11 +168,14 @@ private:
 
     Loaded &recall(const uint8_t *code, uint32_t codeSize, const Key &key)
     {
-        for (Loaded &loaded : m_loaded)
-            if (loaded.valid && loaded.key == key)
-                return loaded;
-        Loaded &loaded = m_loaded[m_next];
-        m_next = (m_next + 1u) % m_loaded.size();
+        // Each content has one place. A picture of DQ8 goes through about a
+        // hundred contents, always the same.
+        uint32_t mix = 0u;
+        for (const uint32_t part : key)
+            mix = (mix ^ part) * 0x9E3779B1u;
+        Loaded &loaded = m_loaded[mix >> (32u - kLoadedBits)];
+        if (loaded.valid && loaded.key == key)
+            return loaded;
         loaded.key = key;
         loaded.valid = true;
         loaded.vu0 = codeSize == PS2_VU0_CODE_SIZE;
@@ -221,10 +225,10 @@ private:
         return best;
     }
 
-    std::array<Loaded, 64> m_loaded{};
+    static constexpr uint32_t kLoadedBits = 10u;
+    std::vector<Loaded> m_loaded = std::vector<Loaded>(1u << kLoadedBits);
     std::array<Key, kChunks> m_chunkKeys{};
     Loaded *m_current = nullptr;
-    size_t m_next = 0u;
     const uint8_t *m_code = nullptr;
     uint64_t m_generation = 0u;
     uint64_t m_epoch = 0u;
@@ -383,6 +387,9 @@ bool run(const Lookup &lookup, VU1State &state, uint32_t &workingClip, uint8_t *
 {
 #if PS2_VU_STATIC_SUPPORTED
     Context context{&state, data, workingClip, lookup.regions, &kickPacket, memory, capture};
+    // Its packets one after the other, without letting go of the GS in between.
+    const GSStateHold stateHold;
+    const GSSubmissionHold submissionHold;
     const FloatMode vuFloats;
     const bool ended = lookup.run(context, lookup.entry);
     workingClip = context.workingClip;

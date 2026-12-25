@@ -1,13 +1,14 @@
 #pragma once
 
 #include "runtime/gs/gs_backend.h"
+#include "runtime/gs/gs_vertex_space.h"
 
 #include <cstddef>
 #include <memory>
 
 // Owns submitted data until the worker consumes it. Observations and GS
 // completion barriers drain the ordered queue; presentation stays on its caller.
-class GSThreadedBackend final : public GSRasterBackend
+class GSThreadedBackend final : public GSRasterBackend, public GSVertexSpaceBackend
 {
 public:
     explicit GSThreadedBackend(std::unique_ptr<GSRasterBackend> backend,
@@ -19,6 +20,9 @@ public:
     void Submit(const GSPrimitiveBatch &batch) override;
     bool SubmitMore(const GSVertex *vertices, uint32_t corners, bool goesOn) override;
     bool SubmitMore(const GSVertexGroup &group) override;
+    bool AskForSpace(const GSDrawState *state, uint32_t corners, uint32_t vertices, uint32_t primitives,
+                     GSVertexSpace &space) override;
+    void TakeSpace(uint32_t vertices, uint32_t primitives) override;
     void BeginTransfer(const GSTransferCommand &command) override;
     void UploadImage(const uint8_t *data, uint32_t size) override;
     void Flush() override;

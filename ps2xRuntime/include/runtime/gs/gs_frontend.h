@@ -205,6 +205,10 @@ private:
                                    const uint8_t *data,
                                    uint32_t sizeBytes);
     void vertexKick(bool drawing);
+    bool takesPackedVertices(const uint8_t *regs, uint32_t nreg) const;
+    void packedVertices(const uint8_t *data, uint32_t count, const uint8_t *regs, uint32_t nreg);
+    void sendPrimitives(const GSVertex *vertices, uint32_t vertexCount, const uint32_t *firsts, uint32_t count,
+                        uint32_t corners, bool goesOn);
 
     void recordDebugEventUnlocked(GSDebugHistoryEntry entry);
     GSDebugHistoryEntry makeDebugEventUnlocked(GSDebugEventKind kind) const;

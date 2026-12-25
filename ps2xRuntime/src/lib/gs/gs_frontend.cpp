@@ -85,6 +85,23 @@ namespace
         }
     }
 
+    // Of each triangle or line; 0 for the others.
+    uint32_t cornersOf(GSPrimType type)
+    {
+        switch (type)
+        {
+        case GS_PRIM_LINE:
+        case GS_PRIM_LINESTRIP:
+            return 2u;
+        case GS_PRIM_TRIANGLE:
+        case GS_PRIM_TRISTRIP:
+        case GS_PRIM_TRIFAN:
+            return 3u;
+        default:
+            return 0u;
+        }
+    }
+
     GSPrimReg decodePrimRegister(uint64_t value)
     {
         GSPrimReg prim{};
@@ -1168,6 +1185,15 @@ void GS::processGIFPacket(const uint8_t *data, uint32_t sizeBytes)
 
         if (flg == GIF_FMT_PACKED)
         {
+            const uint32_t whole = std::min(nloop * nreg, (sizeBytes - offset) / 16u);
+            if (whole > 1u && takesPackedVertices(regs, nreg))
+            {
+                packedVertices(data + offset, whole, regs, nreg);
+                offset += whole * 16u;
+                if (whole != nloop * nreg)
+                    return;
+                continue;
+            }
             for (uint32_t loop = 0; loop < nloop; ++loop)
             {
                 for (uint32_t r = 0; r < nreg; ++r)
@@ -1830,6 +1856,7 @@ void GS::writeRegisterUnlocked(uint8_t regAddr, uint64_t value)
         }
     });
 
+    const Sent sentBefore = m_sent;
     if (!isVertexRegister(regAddr))
         m_sent = Sent::Nothing;
 
@@ -1837,6 +1864,7 @@ void GS::writeRegisterUnlocked(uint8_t regAddr, uint64_t value)
     {
     case GS_REG_PRIM:
     {
+        GSPrimReg before = m_prim;
         m_primRegister = decodePrimRegister(value);
         if (m_prmodecont)
         {
@@ -1847,6 +1875,14 @@ void GS::writeRegisterUnlocked(uint8_t regAddr, uint64_t value)
             // PRIM always selects the primitive topology. With AC=0, all
             // rendering attributes remain sourced from PRMODE.
             m_prim.type = m_primRegister.type;
+        }
+        // The programs of VU1 write it before each strip, and a fan for each
+        // triangle they clip. A strip's triangles and a fan's are drawn alike.
+        if (sentBefore != Sent::Nothing && cornersOf(before.type) == cornersOf(m_prim.type))
+        {
+            before.type = m_prim.type;
+            if (cornersOf(before.type) != 0u && std::memcmp(&before, &m_prim, sizeof(before)) == 0)
+                m_sent = Sent::Primitive;
         }
         m_vtxCount = 0;
         m_vtxIndex = 0;
@@ -2343,6 +2379,236 @@ void GS::vertexKick(bool drawing)
         m_vtxCount = 0;
         break;
     }
+}
+
+// Whether packedVertices() can take a tag with these registers: vertices of
+// triangles or lines, and nothing that has a say beyond them.
+// PS2X_PACKED_VERTICES=0: one register at a time, to compare.
+bool GS::takesPackedVertices(const uint8_t *regs, uint32_t nreg) const
+{
+    static const bool off = [] {
+        const char *value = std::getenv("PS2X_PACKED_VERTICES");
+        return value && std::strcmp(value, "0") == 0;
+    }();
+    if (off || !m_debugHistoryPaused || cornersOf(m_prim.type) == 0u)
+        return false;
+    for (uint32_t r = 0u; r < nreg; ++r)
+        if (regs[r] == 0u || regs[r] > 5u)
+            return false;
+    return true;
+}
+
+// `count` quadwords of a PACKED tag, the first for regs[0]: the same as
+// writeRegisterPacked() for each, but the primitives go to the backend together.
+void GS::packedVertices(const uint8_t *data, uint32_t count, const uint8_t *regs, uint32_t nreg)
+{
+    constexpr uint32_t kMost = 96u;
+    // Not set to anything first: that took longer than most packets, which
+    // hold five vertices.
+    static_assert(std::is_trivially_copyable_v<GSVertex>);
+    alignas(GSVertex) std::byte storage[(kMost + 2u) * sizeof(GSVertex)];
+    GSVertex *const vertices = reinterpret_cast<GSVertex *>(storage);
+    uint32_t firsts[kMost];
+    const uint32_t corners = cornersOf(m_prim.type);
+    const bool strip = m_prim.type == GS_PRIM_TRISTRIP || m_prim.type == GS_PRIM_LINESTRIP;
+    const bool fan = m_prim.type == GS_PRIM_TRIFAN;
+
+    // Those of the primitive under way.
+    uint32_t held = static_cast<uint32_t>(m_vtxCount);
+    for (uint32_t i = 0u; i < held; ++i)
+        vertices[i] = m_vtxQueue[i];
+    uint32_t start = 0u; // of the primitive under way
+    uint32_t primitives = 0u;
+    bool lastDrawn = m_sent == Sent::LastKick;
+    bool goesOn = lastDrawn && m_prim.type == GS_PRIM_TRISTRIP && held == 2u;
+
+    const auto send = [&] {
+        if (primitives != 0u)
+            sendPrimitives(vertices, firsts[primitives - 1u] + corners, firsts, primitives, corners,
+                           goesOn && firsts[0] == 0u);
+        const uint32_t left = held - start;
+        for (uint32_t i = 0u; i < left; ++i)
+            vertices[i] = vertices[start + i];
+        // What was sent last is where the next one goes on.
+        goesOn = lastDrawn && m_sent == Sent::LastKick && m_prim.type == GS_PRIM_TRISTRIP;
+        held = left;
+        start = primitives = 0u;
+    };
+
+    const auto place = [](GSVertex &vertex, uint64_t lo, uint64_t hi, bool fogged) {
+        vertex.x = static_cast<float>(static_cast<uint32_t>(lo & 0xFFFFu)) * (1.0f / 16.0f);
+        vertex.y = static_cast<float>(static_cast<uint32_t>((lo >> 32u) & 0xFFFFu)) * (1.0f / 16.0f);
+        vertex.z = static_cast<float>(static_cast<uint32_t>(fogged ? (hi >> 4u) & 0xFFFFFFu : hi & 0xFFFFFFFFu));
+    };
+    // The vertex vertices[held] is whole.
+    const auto finish = [&](uint64_t hi) {
+        ++held;
+        if (held - start < corners)
+            return;
+        lastDrawn = ((hi >> 47u) & 1u) == 0u;
+        if (lastDrawn)
+            firsts[primitives++] = start;
+        if (fan)
+        {
+            // The next one has the first vertex and the last one again.
+            if (lastDrawn)
+            {
+                vertices[held] = vertices[start];
+                vertices[held + 1u] = vertices[held - 1u];
+                start = held;
+                held += 2u;
+            }
+            else
+            {
+                vertices[start + 1u] = vertices[start + 2u];
+                --held;
+            }
+        }
+        else
+        {
+            start += strip ? 1u : corners;
+        }
+        if (held >= kMost)
+            send();
+    };
+    const auto kick = [&](uint64_t lo, uint64_t hi, bool fogged) {
+        GSVertex &vertex = vertices[held];
+        place(vertex, lo, hi, fogged);
+        vertex.r = m_curR;
+        vertex.g = m_curG;
+        vertex.b = m_curB;
+        vertex.a = m_curA;
+        vertex.q = m_curQ;
+        vertex.s = m_curS;
+        vertex.t = m_curT;
+        vertex.u = m_curU;
+        vertex.v = m_curV;
+        vertex.fog = fogged ? static_cast<uint8_t>(hi >> 36u) : m_curFog;
+        ++m_vtxIndex;
+        finish(hi);
+    };
+
+    const auto colour = [&](uint64_t lo, uint64_t hi) {
+        m_curR = static_cast<uint8_t>(lo);
+        m_curG = static_cast<uint8_t>(lo >> 32u);
+        m_curB = static_cast<uint8_t>(hi);
+        m_curA = static_cast<uint8_t>(hi >> 32u);
+    };
+    const auto texture = [&](const uint8_t *from) {
+        float stq[3];
+        std::memcpy(stq, from, sizeof(stq));
+        m_curS = stq[0];
+        m_curT = stq[1];
+        m_curQ = stq[2] == 0.0f ? 1.0f : stq[2];
+    };
+
+    // Nearly all of the 3D comes as texture, colour and position.
+    if (nreg == 3u && regs[0] == 2u && regs[1] == 1u && (regs[2] == 4u || regs[2] == 5u))
+    {
+        const bool fogged = regs[2] == 4u;
+        const uint16_t u = m_curU, v = m_curV;
+        const uint8_t fog = m_curFog;
+        m_vtxIndex += count / 3u;
+        // The last one leaves its texture and colour behind for what comes next.
+        for (; count >= 6u; count -= 3u, data += 48u)
+        {
+            GSVertex &vertex = vertices[held];
+            float stq[3];
+            std::memcpy(stq, data, sizeof(stq));
+            const uint64_t redGreen = loadLE64(data + 16u), blueAlpha = loadLE64(data + 24u);
+            const uint64_t lo = loadLE64(data + 32u), hi = loadLE64(data + 40u);
+            place(vertex, lo, hi, fogged);
+            vertex.r = static_cast<uint8_t>(redGreen);
+            vertex.g = static_cast<uint8_t>(redGreen >> 32u);
+            vertex.b = static_cast<uint8_t>(blueAlpha);
+            vertex.a = static_cast<uint8_t>(blueAlpha >> 32u);
+            vertex.q = stq[2] == 0.0f ? 1.0f : stq[2];
+            vertex.s = stq[0];
+            vertex.t = stq[1];
+            vertex.u = u;
+            vertex.v = v;
+            vertex.fog = fogged ? static_cast<uint8_t>(hi >> 36u) : fog;
+            finish(hi);
+        }
+        for (; count >= 3u; count -= 3u, data += 48u)
+        {
+            texture(data);
+            colour(loadLE64(data + 16u), loadLE64(data + 24u));
+            --m_vtxIndex; // counted above
+            kick(loadLE64(data + 32u), loadLE64(data + 40u), fogged);
+        }
+    }
+    for (uint32_t i = 0u, r = 0u; i < count; ++i, data += 16u, r = r + 1u == nreg ? 0u : r + 1u)
+    {
+        const uint64_t lo = loadLE64(data), hi = loadLE64(data + 8u);
+        switch (regs[r])
+        {
+        case 1u:
+            colour(lo, hi);
+            break;
+        case 2u:
+            texture(data);
+            break;
+        case 3u:
+            m_curU = static_cast<uint16_t>(lo & 0x3FFFu);
+            m_curV = static_cast<uint16_t>((lo >> 32u) & 0x3FFFu);
+            break;
+        default:
+            kick(lo, hi, regs[r] == 4u);
+            break;
+        }
+    }
+
+    send();
+    for (uint32_t i = 0u; i < held; ++i)
+        m_vtxQueue[i] = vertices[i];
+    m_vtxCount = static_cast<int>(held);
+    if (m_sent == Sent::LastKick && !lastDrawn)
+        m_sent = Sent::Primitive;
+}
+
+// Primitives of the current state, in order: the ones vertexKick() would send.
+void GS::sendPrimitives(const GSVertex *vertices, uint32_t vertexCount, const uint32_t *firsts, uint32_t count,
+                        uint32_t corners, bool goesOn)
+{
+    if ((m_privRegs && drawsSuppressed(*m_privRegs)) || skipDrawForFrameSkip())
+    {
+        if (m_sent == Sent::LastKick)
+            m_sent = Sent::Primitive;
+        return;
+    }
+    if (m_privRegs)
+        noteDisplayedBufferDraw(*m_privRegs, activeContext().frame.fbp);
+    if (m_sent != Sent::Nothing &&
+        m_backend->SubmitMore(GSVertexGroup{vertices, vertexCount, firsts, count, corners, goesOn}))
+    {
+        m_sent = Sent::LastKick;
+        return;
+    }
+    // The first with its state, and the rest go after it.
+    uint32_t next = 0u, refused = 0u;
+    while (next < count)
+    {
+        for (uint32_t i = 0u; i < corners; ++i)
+            m_vtxQueue[i] = vertices[firsts[next] + i];
+        const GSPrimitiveBatch batch = buildDrawBatch(static_cast<int>(corners));
+        updatePreferredDisplaySourceForDraw(batch);
+        m_backend->Submit(batch);
+        ++next;
+        // Once can be that the queue handed that one over; twice, that the
+        // backend takes them one by one.
+        if (next == count || refused == 2u)
+            continue;
+        const uint32_t from = firsts[next];
+        const bool follows = m_prim.type == GS_PRIM_TRISTRIP && from == firsts[next - 1u] + 1u;
+        uint32_t rest[96];
+        for (uint32_t i = next; i < count; ++i)
+            rest[i - next] = firsts[i] - from;
+        if (m_backend->SubmitMore(GSVertexGroup{vertices + from, vertexCount - from, rest, count - next, corners, follows}))
+            break;
+        ++refused;
+    }
+    m_sent = Sent::LastKick;
 }
 
 void GS::processImageData(const uint8_t *data, uint32_t sizeBytes)

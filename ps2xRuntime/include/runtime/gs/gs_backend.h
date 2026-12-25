@@ -16,6 +16,16 @@ struct GSPreparedPresentation
 };
 using GSPresentationTicket = std::shared_ptr<const GSPreparedPresentation>;
 
+struct GSVertexGroup
+{
+    const GSVertex *vertices;
+    uint32_t vertexCount;
+    const uint32_t *firsts;
+    uint32_t primitiveCount;
+    uint32_t corners;
+    bool goesOn;
+};
+
 class GSRasterBackend
 {
 public:
@@ -70,7 +80,12 @@ public:
     virtual void CancelPreparedPresentations() noexcept {}
 
     // One more primitive with the state and the number of vertices of the last
-    // Submit(). `goesOn`: a strip's, whose first two vertices are the last two
-    // of the one before. False, with nothing done: it needs a Submit().
+    // Submit(), except that either may be part of a strip or a fan and the other
+    // not. `goesOn`: a strip's, whose first two vertices are the last two of the
+    // one before. False, with nothing done: it needs a Submit().
     virtual bool SubmitMore(const GSVertex *, uint32_t, bool) { return false; }
+    // Several more, whose vertices lie together: each has as many as those of
+    // the last Submit(), from its place in `firsts` on. `goesOn`: the first two
+    // vertices are the last two of the primitive before, which was a strip's.
+    virtual bool SubmitMore(const GSVertexGroup &) { return false; }
 };

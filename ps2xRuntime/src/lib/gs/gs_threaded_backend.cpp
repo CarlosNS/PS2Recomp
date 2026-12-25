@@ -204,19 +204,26 @@ struct GSThreadedBackend::Impl
             rethrow();
         }
         const int mode = std::fegetround();
+        // A strip's triangles, a fan's and those on their own are one run.
+        GSDrawState state;
+        std::memcpy(&state, &batch.state, sizeof(state));
+        if (state.prim.type == GS_PRIM_TRISTRIP || state.prim.type == GS_PRIM_TRIFAN)
+            state.prim.type = GS_PRIM_TRIANGLE;
+        else if (state.prim.type == GS_PRIM_LINESTRIP)
+            state.prim.type = GS_PRIM_LINE;
         Run *run = nullptr;
         if (!staged.commands.empty() && staged.commands.back().op == Op::Run && staged.commands.back().rounding == mode)
         {
             run = &std::get<Run>(staged.commands.back().data);
             if (run->corners != batch.vertexCount ||
-                std::memcmp(&run->state, &batch.state, sizeof(batch.state)) != 0)
+                std::memcmp(&run->state, &state, sizeof(state)) != 0)
                 run = nullptr;
         }
         if (!run)
         {
             run = &staged.commands.emplace_back(Op::Run).data.emplace<Run>();
             // Padding too, for the comparison.
-            std::memcpy(&run->state, &batch.state, sizeof(batch.state));
+            std::memcpy(&run->state, &state, sizeof(state));
             run->corners = batch.vertexCount;
             run->first = staged.firsts.size();
             staged.bytes += sizeof(Command);
@@ -236,6 +243,33 @@ struct GSThreadedBackend::Impl
         if (run.corners != corners)
             return false;
         add(run, vertices, goesOn);
+        return true;
+    }
+
+    // The same for several.
+    bool submitMore(const GSVertexGroup &group)
+    {
+        const GSSubmissionHold::Lock submitLock(submission);
+        if (staged.commands.empty() || staged.commands.back().op != Op::Run ||
+            staged.commands.back().rounding != std::fegetround() || failed.load(std::memory_order_acquire))
+            return false;
+        Run &run = std::get<Run>(staged.commands.back().data);
+        if (run.corners != group.corners)
+            return false;
+        const uint32_t shared = group.goesOn ? 2u : 0u;
+        const uint32_t first = static_cast<uint32_t>(staged.vertices.size()) - shared;
+        staged.vertices.insert(staged.vertices.end(), group.vertices + shared, group.vertices + group.vertexCount);
+        const size_t place = staged.firsts.size();
+        staged.firsts.resize(place + group.primitiveCount);
+        uint32_t *const firsts = staged.firsts.data() + place;
+        for (uint32_t i = 0u; i < group.primitiveCount; ++i)
+            firsts[i] = first + group.firsts[i];
+        run.count += group.primitiveCount;
+        const size_t size = (group.vertexCount - shared) * sizeof(GSVertex) + group.primitiveCount * sizeof(uint32_t);
+        run.bytes += size;
+        staged.bytes += size;
+        if (staged.bytes >= std::min(kStageRunBytes, capacity) || takeIdle())
+            publishStaged(false);
         return true;
     }
 
@@ -685,6 +719,10 @@ void GSThreadedBackend::Submit(const GSPrimitiveBatch &batch)
 bool GSThreadedBackend::SubmitMore(const GSVertex *vertices, uint32_t corners, bool goesOn)
 {
     return m_impl->submitMore(vertices, corners, goesOn);
+}
+bool GSThreadedBackend::SubmitMore(const GSVertexGroup &group)
+{
+    return m_impl->submitMore(group);
 }
 void GSThreadedBackend::BeginTransfer(const GSTransferCommand &command)
 {

@@ -8,11 +8,12 @@ emitted once for each state it is reached in. Stalls therefore cost nothing at
 run time, and results that become visible late (Q, P, MAC and CLIP) are plain
 assignments between the right two pairs. ps2_vu1_static.h has the operations.
 
-A region is the code one entry reaches without following register jumps whose
-target is unknown. Programs that were loaded together share one function. So do
-all subroutines that are only reached through such jumps: a program is given
-their address in VU memory and can be paired with any of them, so each function
-holds every one recorded, as a bank of its own, and enters the one that is loaded.
+A region is the code one entry reaches without following register jumps. Programs
+that were loaded together share one function. So do all subroutines called through
+such jumps, whether the address is a constant or comes from VU memory: a game loads
+a program and its subroutines apart from each other and pairs them freely, so each
+function holds every subroutine recorded, as a bank of its own, and enters the one
+that is loaded. No recording has to hold a pairing for it to run.
 
 The output is generated from game microcode and must stay local.
 """
@@ -35,7 +36,8 @@ PAIRS = compiler.PAIRS
 # Block versions of one function. A program whose states keep multiplying is left
 # to compile_vu_programs.py's routines, which track their timing at run time.
 MAX_VERSIONS = 6000
-MAX_REGIONS = 64
+MAX_REGIONS = 128 # as many as ps2_vu_static::RegionSet holds
+JALR = 0x25
 VF_LATENCY = 4
 FLAG_LATENCY = 4
 ALL_LANES = 15
@@ -216,30 +218,33 @@ class Region:
     def __init__(self, pairs, entry):
         self.entry = entry
         self.pairs = {}
-        self.called = set()    # constant addresses it calls
-        links, returns = set(), set()
-        work, seen = [entry], set()
+        self.called = set()    # constant addresses of the subroutines it calls
+        self.subroutine = False # it goes back to a caller it does not hold
+        # Whether each start is reached with every call on the way returned from.
+        work, seen = [(entry, True)], set()
         while work:
-            start = work.pop()
-            if start in seen or start >= PAIRS:
+            start, outermost = work.pop()
+            if (start, outermost) in seen or start >= PAIRS:
                 continue
-            seen.add(start)
+            seen.add((start, outermost))
             routine = compiler.Routine(pairs, start)
             for index in routine.footprint():
                 self.pairs[index] = pairs[index]
             for body, terminator in routine.blocks.values():
                 if terminator[0] not in ("call", "jump"):
                     continue
-                lower = pairs[body[-2]].lower
-                if terminator[0] == "call":
-                    links.add((lower >> 16) & 15)
-                    if terminator[1] is not None:
-                        self.called.add(terminator[1])
-                elif terminator[1] is None:
-                    returns.add((lower >> 11) & 15)
-            work.extend(routine.calls)
-        # It goes back to a caller it does not hold.
-        self.subroutine = bool(returns - links)
+                target = terminator[1]
+                if terminator[0] == "jump":
+                    if target is not None:
+                        work.append((target, outermost))
+                    elif outermost:
+                        self.subroutine = True
+                    continue
+                work.append((body[-2] + 2, outermost))
+                if pairs[body[-2]].op != JALR:
+                    work.append((target, False))
+                elif target is not None:
+                    self.called.add(target)
         self.key = (entry, tuple((index, self.pairs[index].word) for index in sorted(self.pairs)))
 
 
@@ -308,17 +313,16 @@ class Flow:
         self.returns = defaultdict(set) # link register -> return sites
         self.targets = {}               # register jump -> its constant target or None
         self.before = defaultdict(set)  # node -> nodes that issue right before it
-        self.jumps = {}                 # register jump node -> its register, target unknown
+        self.jumps = {}                 # register jump node -> its register, name and constant target or None
         # A node is (pair, branch whose delay slot it is or None).
         work, seen = [(entry, None) for entry in self.entries], set()
         while work:
             node = work.pop()
-            if node in seen:
-                continue
-            seen.add(node)
-            for successor in self.after(node):
-                self.before[successor].add(node)
-                work.append(successor)
+            if node not in seen:
+                seen.add(node)
+                for successor in self.after(node):
+                    self.before[successor].add(node)
+                    work.append(successor)
             if not work:
                 work = self.jump_edges(seen)
 
@@ -340,11 +344,11 @@ class Flow:
             if name == "JALR":
                 self.add_return(branch, self.code.at(branch)[1].vi_write)
             target = self.code.constant_target(self.block_start(branch), branch)
-            self.targets[branch] = target
-            if target is not None:
+            if target is not None and name == "JR":
+                self.targets[branch] = target
                 self.leaders.add(target)
                 return [(target, None)]
-            self.jumps[node] = (self.code.at(branch)[1].fs & 15, name)
+            self.jumps[node] = (self.code.at(branch)[1].fs & 15, name, target)
             return []
         target = self.code.branch_target(branch)
         self.leaders.add(target)
@@ -369,16 +373,18 @@ class Flow:
         self.returns[link].add(branch + 2)
         self.leaders.add(branch + 2)
 
-    def jump_targets(self, register, name):
+    def jump_targets(self, register, name, target=None):
         """A jump through a link register returns; any other one calls a subroutine."""
+        if target is not None:
+            return [index for index in self.subroutines if index % PAIRS == target % PAIRS]
         if name == "JR" and register in self.returns:
             return sorted(self.returns[register])
         return self.subroutines
 
     def jump_edges(self, seen):
         work = []
-        for node, (register, name) in self.jumps.items():
-            for target in self.jump_targets(register, name):
+        for node, jump in self.jumps.items():
+            for target in self.jump_targets(*jump):
                 self.before[(target, None)].add(node)
                 if (target, None) not in seen:
                     work.append((target, None))
@@ -802,7 +808,7 @@ class ProgramCompiler:
             if pair.branch and target is None:
                 if pair.ebit:
                     raise Unsupported("ends at an unknown address")
-                targets = self.flow.jump_targets(lower.fs & 15, lower.name)
+                targets = self.flow.jump_targets(*self.flow.jumps[index + 1, index])
                 by_address = defaultdict(list)
                 for destination in targets:
                     by_address[destination % PAIRS].append(destination)
@@ -812,7 +818,7 @@ class ProgramCompiler:
                     block.lines.append(f"case {address}:")
                     for destination in sorted(destinations, reverse=True):
                         bank = destination // PAIRS
-                        held = f"if (context.regions >> {self.first_subroutine + bank - 1}u & 1u) " if bank else ""
+                        held = f"if (context.regions.has({self.first_subroutine + bank - 1}u)) " if bank else ""
                         block.lines.append(go(destination, held))
                     if min(destinations) >= PAIRS:
                         block.lines.append("break;")
@@ -908,17 +914,25 @@ def compile_program(job):
 
 def group(images, entries):
     """The functions to build, as lists of program regions, and the subroutines all of them hold."""
-    regions, loaded = {}, []
+    regions, loaded, called = {}, [], set()
     for name in sorted(entries):
-        found = []
-        for entry in sorted(entries[name]):
+        found, work, seen = [], sorted(entries[name]), set()
+        while work:
+            entry = work.pop(0)
+            if entry in seen:
+                continue
+            seen.add(entry)
             region = Region(images[name], entry)
-            found.append(regions.setdefault(region.key, region))
-        loaded.append(found)
-    # A subroutine called by its address is part of its caller's region already.
-    called = {entry for region in regions.values() for entry in region.called}
-    subroutines = [region for _, region in sorted(regions.items())
-                   if region.subroutine and region.entry not in called]
+            region = regions.setdefault(region.key, region)
+            found.append(region)
+            called.update((name, target) for target in region.called)
+            work.extend(sorted(region.called))
+        loaded.append((name, found))
+    # What only a constant call reaches is a subroutine too, even if it never returns.
+    for name, found in loaded:
+        for region in found:
+            region.subroutine |= (name, region.entry) in called
+    subroutines = [region for _, region in sorted(regions.items()) if region.subroutine]
 
     def footprint(programs):
         pairs = {}
@@ -927,7 +941,7 @@ def group(images, entries):
         return pairs
 
     groups = [] # (programs, their pairs)
-    found = [[region for region in programs if not region.subroutine] for programs in loaded]
+    found = [[region for region in programs if not region.subroutine] for _, programs in loaded]
     for programs in sorted(filter(None, found), key=lambda programs: -len(footprint(programs))):
         pairs = footprint(programs)
         best, most = None, len(pairs) // 2

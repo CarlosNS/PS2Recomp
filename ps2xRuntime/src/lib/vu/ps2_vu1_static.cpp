@@ -134,10 +134,10 @@ private:
         return loaded;
     }
 
-    static bool usesMemory(const Image &image, uint64_t regions)
+    static bool usesMemory(const Image &image, const RegionSet &regions)
     {
         for (uint32_t index = 0; index < image.regionCount; ++index)
-            if ((regions >> index & 1u) != 0u && kRegions[image.regions[index]].usesMemory)
+            if (regions.has(index) && kRegions[image.regions[index]].usesMemory)
                 return true;
         return false;
     }
@@ -150,19 +150,20 @@ private:
         int most = 0;
         for (const Image &image : kImages)
         {
-            uint64_t regions = 0u;
+            RegionSet regions;
+            int count = 0;
             uint32_t entry = image.entryCount;
             for (uint32_t index = 0; index < image.regionCount; ++index)
             {
                 if (!loaded.held[image.regions[index]])
                     continue;
-                regions |= 1ull << index;
+                regions.add(index);
+                ++count;
                 if (index < image.entryCount && kRegions[image.regions[index]].pc == pc)
                     entry = index;
             }
-            if (regions != 0u && loaded.vu0 && usesMemory(image, regions))
+            if (count != 0 && loaded.vu0 && usesMemory(image, regions))
                 continue;
-            const int count = std::popcount(regions);
             if (entry != image.entryCount && count > most)
             {
                 best = {image.run, entry, regions};

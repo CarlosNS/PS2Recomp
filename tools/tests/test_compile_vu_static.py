@@ -78,6 +78,33 @@ class CompileVuStaticTests(unittest.TestCase):
                 self.assertIn(leave, text)
                 self.assertEqual("case 20:" in text, bool(subroutines))
 
+    def test_programs_and_the_subroutines_they_call_by_address_are_paired_freely(self):
+        def image(step, register):
+            pairs = [NOP] * 48
+            pairs[0] = (vu.immediate15(0x08, 2, 0, step), vu.UPPER_NOP)     # IADDIU vi2, vi0, step
+            pairs[1] = (vu.immediate15(0x08, vu.TARGET, 0, 20), vu.UPPER_NOP)
+            pairs[2] = (vu.branch(0x25, vu.LINK, vu.TARGET), vu.UPPER_NOP)  # JALR
+            pairs[4] = END
+            pairs[20] = (vu.immediate15(0x08, register, 0, 9), vu.UPPER_NOP)
+            pairs[21] = (vu.branch(0x24, 0, vu.LINK), vu.UPPER_NOP)         # JR
+            return b"".join(struct.pack("<II", *pair) for pair in pairs + [NOP] * (vu.PAIRS - len(pairs)))
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / "vu1-a.code").write_bytes(image(1, 3))
+            (root / "vu1-b.code").write_bytes(image(2, 4))
+            (root / "entries.txt").write_text("a 0\nb 0\n")
+            result, text = compile_directory(root, root / "out")
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertIn("with 2 shared subroutines from 2 images", result.stdout)
+            functions = text.split("bool program_")[1:]
+            self.assertEqual(len(functions), 2)
+            for function in functions:
+                # Region 0 is the program; either subroutine can be the one loaded.
+                self.assertIn("if (context.regions.has(1u)) goto", function)
+                self.assertIn("if (context.regions.has(2u)) goto", function)
+                self.assertIn("goto left;", function)
+
     def test_a_program_that_reads_the_flags_of_the_one_before_is_left_out(self):
         with tempfile.TemporaryDirectory() as directory:
             pairs = [NOP] * 4

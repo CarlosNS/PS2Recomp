@@ -46,12 +46,22 @@
 
 namespace ps2_vu_static
 {
+// Some of a program's regions.
+struct RegionSet
+{
+    static constexpr uint32_t kSize = 128u;
+    uint64_t bits[kSize / 64u] = {};
+
+    bool has(uint32_t region) const { return (bits[region / 64u] >> (region % 64u) & 1u) != 0u; }
+    void add(uint32_t region) { bits[region / 64u] |= 1ull << (region % 64u); }
+};
+
 struct Context
 {
     VU1State *state;
     uint8_t *data;        // 16 KiB of VU1 memory
     uint32_t workingClip; // CLIP including results still in the pipeline
-    uint64_t regions;     // bit n: the current microcode holds this program's region n
+    RegionSet regions;    // those of this program that the current microcode holds
     void (*kick)(Context &, uint32_t quadword);
     PS2Memory *memory;
     std::vector<uint8_t> *capture;
@@ -61,7 +71,7 @@ struct Context
 // code it does not hold, with the state in place to go on at state->pc.
 using Program = bool (*)(Context &, uint32_t entry);
 
-// The code reachable from one entry without following unknown register jumps.
+// The code reachable from one entry without following register jumps.
 struct Region
 {
     uint32_t pc;
@@ -83,7 +93,7 @@ struct Lookup
 {
     Program run = nullptr;
     uint32_t entry = 0u;
-    uint64_t regions = 0u;
+    RegionSet regions;
 };
 
 // The program that starts at pc in this microcode, if one was compiled. In the

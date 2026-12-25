@@ -291,8 +291,16 @@ PS2_VU_STATIC_INLINE Vec msub(Vec acc, Vec a, Vec b) { return vfmsq_f32(acc, a, 
 template <int Lane> PS2_VU_STATIC_INLINE Vec mulLane(Vec a, Vec b) { return vmulq_laneq_f32(a, b, Lane); }
 template <int Lane> PS2_VU_STATIC_INLINE Vec maddLane(Vec acc, Vec a, Vec b) { return vfmaq_laneq_f32(acc, a, b, Lane); }
 template <int Lane> PS2_VU_STATIC_INLINE Vec msubLane(Vec acc, Vec a, Vec b) { return vfmsq_laneq_f32(acc, a, b, Lane); }
-PS2_VU_STATIC_INLINE Vec maximum(Vec a, Vec b) { return vbslq_f32(vcgtq_f32(a, b), a, b); }
-PS2_VU_STATIC_INLINE Vec minimum(Vec a, Vec b) { return vbslq_f32(vcltq_f32(a, b), a, b); }
+// Where nothing may be folded to nearest, Clang compares lane by lane, which
+// took a tenth of the programs' time.
+PS2_VU_STATIC_INLINE uint32x4_t above(Vec a, Vec b)
+{
+    uint32x4_t lanes;
+    __asm__("fcmgt %0.4s, %1.4s, %2.4s" : "=w"(lanes) : "w"(a), "w"(b));
+    return lanes;
+}
+PS2_VU_STATIC_INLINE Vec maximum(Vec a, Vec b) { return vbslq_f32(above(a, b), a, b); }
+PS2_VU_STATIC_INLINE Vec minimum(Vec a, Vec b) { return vbslq_f32(above(b, a), a, b); }
 PS2_VU_STATIC_INLINE Vec absolute(Vec v) { return vabsq_f32(v); }
 
 PS2_VU_STATIC_INLINE Vec rotateRight(Vec v) { return vextq_f32(v, v, 1); } // yzwx

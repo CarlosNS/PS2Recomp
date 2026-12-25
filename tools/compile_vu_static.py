@@ -469,6 +469,7 @@ class ProgramCompiler:
         self.work = []
         self.vf_read, self.vf_written, self.vi_used, self.vi_written = set(), set(), set(), set()
         self.raw = None
+        self.fresh = {}
 
     # Which lanes may hold exponent 255 or a denormal: a mask of four bits a
     # register. Arithmetic never produces either, so only loaded, moved and
@@ -527,12 +528,29 @@ class ProgramCompiler:
                 lines.append(" ".join(parts))
             pending[:] = left[due:]
 
-    def vf(self, register):
+    # Most writes leave W alone, and most of what they write is only read in the
+    # lanes they wrote. Reading it before it is put together with the old lanes
+    # is quicker, and lets compilers drop what gets overwritten unread.
+    def written(self, register, lanes, value):
+        """Note that a block's constant holds these lanes of a register."""
+        self.fresh[register] = (value, lanes)
+
+    def newest(self, register, lanes):
+        value, held = self.fresh.get(register, (None, 0))
+        return value if value and lanes & ~held == 0 else None
+
+    def vf(self, register, lanes=ALL_LANES):
+        value = self.newest(register, lanes)
+        if value:
+            return value
         self.vf_read.add(register)
         return f"vf{register}"
 
+    def acc(self, lanes):
+        return self.newest("acc", lanes) or "acc"
+
     def operand(self, register, lanes, exact=False):
-        value = self.vf(register)
+        value = self.vf(register, lanes)
         if not self.raw_lanes(register, lanes):
             return value
         return f"{'exactOperand' if exact else 'operand'}({value})"
@@ -544,9 +562,8 @@ class ProgramCompiler:
         return f"vi{register}"
 
     def upper_value(self, op):
-        a = self.vf(op.fs)
         if op.name == "ITOF":
-            return f"toFloat<{op.shift}>({a})"
+            return f"toFloat<{op.shift}>({self.vf(op.fs, op.dest)})"
         if op.name == "ABS":
             return f"absolute({self.operand(op.fs, op.dest, exact=True)})"
         a = self.operand(op.fs, 14 if op.name in ("OPMULA", "OPMSUB") else op.dest)
@@ -555,8 +572,8 @@ class ProgramCompiler:
         if op.name == "OPMULA":
             return f"mul(yzx({a}), zxy({self.operand(op.ft, 14)}))"
         if op.name == "OPMSUB":
-            return f"msub(acc, yzx({a}), zxy({self.operand(op.ft, 14)}))"
-        accumulate = "acc, " if op.name in ("MADD", "MSUB") else ""
+            return f"msub({self.acc(op.dest)}, yzx({a}), zxy({self.operand(op.ft, 14)}))"
+        accumulate = f"{self.acc(op.dest)}, " if op.name in ("MADD", "MSUB") else ""
         function = op.name.lower()
         if op.name in ("MAX", "MINI"):
             function = "maximum" if op.name == "MAX" else "minimum"
@@ -622,6 +639,7 @@ class ProgramCompiler:
         if wait:
             self.advance(state, wait, block.lines)
         out = []
+        upper_name, lower_name = f"u{index}", f"l{index}"
         name, word, dest = lower.name, lower.word, lower.dest
         vt, vs = lower.ft & 15, lower.fs & 15
         offset = (word & 0x7FF) - (0x800 if word & 0x400 else 0)
@@ -631,9 +649,9 @@ class ProgramCompiler:
         upper_target = upper.vf_write[0] if upper.vf_write[1] else 0
         has_upper = bool(upper_target) or (upper.acc and upper.dest) or writes_mac
         if upper.name == "CLIP":
-            out.append(f"clipNext = ((clipNext << 6) | clipFlags({self.vf(upper.fs)}, {self.vf(upper.ft)})) & 0xFFFFFFu;")
+            out.append(f"clipNext = ((clipNext << 6) | clipFlags({self.vf(upper.fs, 14)}, {self.vf(upper.ft, 1)})) & 0xFFFFFFu;")
         elif has_upper:
-            out.append(f"const Vec upper = {self.upper_value(upper)};")
+            out.append(f"const Vec {upper_name} = {self.upper_value(upper)};")
 
         def address(register, displacement=0):
             base = self.vi(register)
@@ -653,7 +671,7 @@ class ProgramCompiler:
             if dest == ALL_LANES:
                 out.append(f"store({where}, {self.vf(lower.fs)});")
             elif dest:
-                out.append(f"storeLanes<{dest}>({where}, {self.vf(lower.fs)});")
+                out.append(f"storeLanes<{dest}>({where}, {self.vf(lower.fs, dest)});")
             if name != "SQ":
                 integer = f"{self.vi(vt)} {'+' if name == 'SQI' else '-'} 1"
         elif name in ("ILW", "ILWR"):
@@ -682,12 +700,12 @@ class ProgramCompiler:
             integer = {"FMAND": f"{flags} & {other}", "FMOR": f"{flags} | {other}",
                        "FMEQ": f"{flags} == ({other} & 0xFFFF)"}[name]
         elif name == "MOVE":
-            value, value_raw = self.vf(lower.fs), lambda raw, source=lower.fs: (raw >> (4 * source)) & 15
+            value, value_raw = self.vf(lower.fs, dest), lambda raw, source=lower.fs: (raw >> (4 * source)) & 15
         elif name == "MR32":
             value = f"rotateRight({self.vf(lower.fs)})"
             value_raw = lambda raw, source=lower.fs: rotated((raw >> (4 * source)) & 15)
         elif name == "MTIR":
-            integer = f"static_cast<int32_t>(laneBits<{(word >> 21) & 3}>({self.vf(lower.fs)}))"
+            integer = f"static_cast<int32_t>(laneBits<{(word >> 21) & 3}>({self.vf(lower.fs, 8 >> ((word >> 21) & 3))}))"
         elif name == "MFIR":
             value = f"splatInt({self.vi(vs)})"
         elif name == "MFP":
@@ -718,7 +736,7 @@ class ProgramCompiler:
         if lower_target == upper.vf_write[0]:
             lower_target = 0 # the upper result wins, even in lanes it leaves alone
         if value and lower_target:
-            out.append(f"const Vec lower = {value};")
+            out.append(f"const Vec {lower_name} = {value};")
         if integer and lower.vi_write:
             self.vi_used.add(lower.vi_write)
             self.vi_written.add(lower.vi_write)
@@ -729,12 +747,13 @@ class ProgramCompiler:
             state.vi[lower.vi_write] = lower.vi_latency
         if pair.immediate:
             out.append(f"i = fromBits(0x{normalized(pair.lower):08X}u);")
-        for target, lanes, source in ((lower_target, lower.vf_write[1], "lower"), (upper_target, upper.vf_write[1], "upper")):
+        for target, lanes, source in ((lower_target, lower.vf_write[1], lower_name), (upper_target, upper.vf_write[1], upper_name)):
             if target:
                 self.vf_written.add(target)
                 self.vf_read.add(target)
                 out.append(f"vf{target} = merge<{lanes}>(vf{target}, {source});" if lanes != ALL_LANES
                            else f"vf{target} = {source};")
+                self.written(target, lanes, source)
                 for lane in range(4):
                     if lanes & (8 >> lane):
                         state.vf[(target, lane)] = VF_LATENCY
@@ -749,7 +768,8 @@ class ProgramCompiler:
         for target, lanes, move, _ in moves:
             self.write(block, target, lanes, move)
         if upper.acc and upper.dest:
-            out.append("acc = upper;" if upper.dest == ALL_LANES else f"acc = merge<{upper.dest}>(acc, upper);")
+            out.append(f"acc = {upper_name};" if upper.dest == ALL_LANES else f"acc = merge<{upper.dest}>(acc, {upper_name});")
+            self.written("acc", upper.dest, upper_name)
 
         if name in FDIV:
             state.q = FDIV[name]
@@ -761,10 +781,10 @@ class ProgramCompiler:
             out.append(f"clip{len(state.clip)} = clipNext;")
             state.clip.append(FLAG_LATENCY)
         if writes_mac:
-            out.append(f"mac{len(state.mac)} = upper; macLanes{len(state.mac)} = {upper.dest}u;")
+            out.append(f"mac{len(state.mac)} = {upper_name}; macLanes{len(state.mac)} = {upper.dest}u;")
             state.mac.append(FLAG_LATENCY)
         if out:
-            block.lines.append("{ " + " ".join(out) + " }")
+            block.lines.append(" ".join(out))
         self.advance(state, 1, block.lines)
 
     @staticmethod
@@ -777,6 +797,7 @@ class ProgramCompiler:
         start = index
         state, block = Pipelines(pipelines), Block()
         self.raw = raw
+        self.fresh = {}
 
         def go(target, prefix=""):
             successor = self.label(target, Pipelines(state.key()))
@@ -862,8 +883,8 @@ class ProgramCompiler:
         for key in blocks:
             # A register jump's block holds its successors in both walks alike.
             block = self.walk(key, raw.get(key, everything))
-            body.append(f"{self.labels[key]}:")
-            body += block.lines
+            body.append(f"{self.labels[key]}: {{")
+            body += block.lines + ["}"]
         assert not self.work
 
         used = sorted(self.vf_read | self.vf_written)

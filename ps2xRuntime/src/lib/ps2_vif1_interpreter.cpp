@@ -4,6 +4,9 @@
 #include "vu/ps2_vu1_static.h"
 #include <algorithm>
 #include <cstring>
+#if defined(__aarch64__)
+#include <arm_neon.h>
+#endif
 
 enum VIFCmd : uint8_t
 {
@@ -108,11 +111,62 @@ namespace
         }
     }
 
-    // A whole plain UNPACK (cl >= wl: every write reads a source vector).
-    template <uint32_t VL, uint32_t Components>
-    void unpackRun(uint8_t *vu1Data, const uint8_t *src, uint32_t bytesPerVector, uint32_t count,
-                   uint32_t vuAddr, uint32_t cl, uint32_t wl, bool zeroExtend)
+#if defined(__aarch64__)
+    // unpackVector() for the 8 and 16 bit formats. Reads eight bytes, whatever
+    // the vector's size.
+    template <uint32_t VL, uint32_t Components, bool ZeroExtend>
+    inline void unpackWide(uint8_t *dst, const uint8_t *src)
     {
+        static_assert(VL == 1u || VL == 2u);
+        uint16x8_t halves;
+        if constexpr (VL == 1u)
+            halves = vcombine_u16(vreinterpret_u16_u8(vld1_u8(src)), vdup_n_u16(0u));
+        else if constexpr (ZeroExtend)
+            halves = vmovl_u8(vld1_u8(src));
+        else
+            halves = vreinterpretq_u16_s16(vmovl_s8(vreinterpret_s8_u8(vld1_u8(src))));
+        uint32x4_t lanes;
+        if constexpr (ZeroExtend)
+            lanes = vmovl_u16(vget_low_u16(halves));
+        else
+            lanes = vreinterpretq_u32_s32(vmovl_s16(vreinterpret_s16_u16(vget_low_u16(halves))));
+        if constexpr (Components == 1u)
+            lanes = vdupq_laneq_u32(lanes, 0);
+        if constexpr (Components == 2u || Components == 3u)
+            vst1_u8(dst, vreinterpret_u8_u32(vget_low_u32(lanes)));
+        else
+            vst1q_u8(dst, vreinterpretq_u8_u32(lanes));
+        if constexpr (Components == 3u)
+            vst1q_lane_u32(reinterpret_cast<uint32_t *>(dst + 8u), lanes, 2);
+    }
+#endif
+
+    // A whole plain UNPACK (cl >= wl: every write reads a source vector).
+    template <uint32_t VL, uint32_t Components, bool ZeroExtend>
+    void unpackRun(uint8_t *vu1Data, const uint8_t *src, uint32_t bytesPerVector, uint32_t count,
+                   uint32_t vuAddr, uint32_t cl, uint32_t wl)
+    {
+        constexpr bool zeroExtend = ZeroExtend;
+        if (wl == 1u && vuAddr + (count - 1u) * cl <= 0x3FFu)
+        {
+            // One write a cycle and no way round the end of the memory: all of
+            // DQ8's.
+            constexpr uint32_t kBytes = VL == 3u ? 2u : Components * (4u >> VL);
+            uint8_t *dst = vu1Data + vuAddr * 16u;
+            const uint32_t step = cl * 16u;
+#if defined(__aarch64__)
+            if constexpr (VL == 1u || VL == 2u)
+            {
+                // The last vectors have fewer than eight bytes from them on.
+                constexpr uint32_t kLast = (8u - 1u) / kBytes;
+                for (; count > kLast; --count, src += kBytes, dst += step)
+                    unpackWide<VL, Components, ZeroExtend>(dst, src);
+            }
+#endif
+            for (; count != 0u; --count, src += kBytes, dst += step)
+                unpackVector<VL, Components>(dst, src, zeroExtend);
+            return;
+        }
         uint32_t cyclePos = 0u, blockBase = vuAddr;
         for (uint32_t i = 0; i < count; ++i, src += bytesPerVector)
         {
@@ -126,16 +180,25 @@ namespace
         }
     }
 
-    using UnpackRunFn = void (*)(uint8_t *, const uint8_t *, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, bool);
+    using UnpackRunFn = void (*)(uint8_t *, const uint8_t *, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t);
 
-    // Indexed by vn * 4 + vl; null where the generic loop has to run (V2-5,
-    // V3-5 and V1-5 are not decoded there either).
-    constexpr UnpackRunFn kUnpackRuns[16] = {
-        unpackRun<0u, 1u>, unpackRun<1u, 1u>, unpackRun<2u, 1u>, nullptr,
-        unpackRun<0u, 2u>, unpackRun<1u, 2u>, unpackRun<2u, 2u>, nullptr,
-        unpackRun<0u, 3u>, unpackRun<1u, 3u>, unpackRun<2u, 3u>, nullptr,
-        unpackRun<0u, 4u>, unpackRun<1u, 4u>, unpackRun<2u, 4u>, unpackRun<3u, 4u>,
+    // Indexed by the UNPACK's zero extension, vn and vl; null where the generic
+    // loop has to run (V2-5, V3-5 and V1-5 are not decoded there either).
+    constexpr UnpackRunFn kUnpackRuns[2][16] = {
+        {
+            unpackRun<0u, 1u, false>, unpackRun<1u, 1u, false>, unpackRun<2u, 1u, false>, nullptr,
+            unpackRun<0u, 2u, false>, unpackRun<1u, 2u, false>, unpackRun<2u, 2u, false>, nullptr,
+            unpackRun<0u, 3u, false>, unpackRun<1u, 3u, false>, unpackRun<2u, 3u, false>, nullptr,
+            unpackRun<0u, 4u, false>, unpackRun<1u, 4u, false>, unpackRun<2u, 4u, false>, unpackRun<3u, 4u, false>,
+        },
+        {
+            unpackRun<0u, 1u, true>, unpackRun<1u, 1u, true>, unpackRun<2u, 1u, true>, nullptr,
+            unpackRun<0u, 2u, true>, unpackRun<1u, 2u, true>, unpackRun<2u, 2u, true>, nullptr,
+            unpackRun<0u, 3u, true>, unpackRun<1u, 3u, true>, unpackRun<2u, 3u, true>, nullptr,
+            unpackRun<0u, 4u, true>, unpackRun<1u, 4u, true>, unpackRun<2u, 4u, true>, unpackRun<3u, 4u, true>,
+        },
     };
+    constexpr uint8_t kUnpackBytes[16] = {4u, 2u, 1u, 0u, 8u, 4u, 2u, 0u, 12u, 6u, 3u, 0u, 16u, 8u, 4u, 2u};
 }
 
 void PS2Memory::processVIF0Data(uint32_t srcPhys, uint32_t sizeBytes)
@@ -433,6 +496,31 @@ void PS2Memory::processVIF1Data(const uint8_t *data, uint32_t sizeBytes)
         uint32_t cmd;
         memcpy(&cmd, data + pos, 4);
         pos += 4;
+
+        // Most codes are the NOPs that DMA tags bring and UNPACKs without a mask.
+        if (cmd == 0u)
+        {
+            vif1_regs.code = 0u;
+            vif1_regs.num = 0u;
+            continue;
+        }
+        if ((cmd & 0xF0000000u) == 0x60000000u && (vif1_regs.cycle & 0xFF00u) == 0x0100u)
+        {
+            const uint32_t format = (cmd >> 24) & 15u;
+            const uint32_t count = (((cmd >> 16) - 1u) & 0xFFu) + 1u; // 0 stands for 256
+            const uint32_t bytes = (count * kUnpackBytes[format] + 3u) & ~3u;
+            const uint32_t mode = vif1_regs.mode & 3u;
+            if (bytes != 0u && m_vu1Data && pos + bytes <= sizeBytes && (mode == 0u || mode == 3u))
+            {
+                vif1_regs.code = cmd;
+                vif1_regs.num = (cmd >> 16) & 0xFFu;
+                const uint32_t address = (cmd & 0x8000u) != 0u ? cmd + vif1_regs.tops : cmd;
+                kUnpackRuns[(cmd >> 14) & 1u][format](m_vu1Data, data + pos, kUnpackBytes[format], count, address & 0x3FFu,
+                                                      std::max(1u, vif1_regs.cycle & 0xFFu), 1u);
+                pos += bytes;
+                continue;
+            }
+        }
 
         uint8_t opcode = (cmd >> 24) & 0x7F;
         uint16_t imm = cmd & 0xFFFF;
@@ -738,13 +826,13 @@ void PS2Memory::processVIF1Data(const uint8_t *data, uint32_t sizeBytes)
             const bool zeroExtend = (imm & 0x4000u) != 0u;
 
             const uint32_t unpackMode = vif1_regs.mode & 3u;
-            const UnpackRunFn fastRun = kUnpackRuns[vn * 4u + vl];
+            const UnpackRunFn fastRun = kUnpackRuns[zeroExtend][vn * 4u + vl];
             if (m_vu1Data && totalBytes > 0 && pos + totalBytes <= sizeBytes && fastRun && !maskEnable &&
                 cl >= wl && (unpackMode == 0u || unpackMode == 3u))
             {
                 // The usual case: no mask, no row addition, every write reads
                 // a source vector. Same writes as the loop below.
-                fastRun(m_vu1Data, data + pos, bytesPerVector, writeVectorCount, vuAddr, cl, wl, zeroExtend);
+                fastRun(m_vu1Data, data + pos, bytesPerVector, writeVectorCount, vuAddr, cl, wl);
             }
             else if (m_vu1Data && totalBytes > 0 && pos + totalBytes <= sizeBytes)
             {

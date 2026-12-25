@@ -536,6 +536,81 @@ void register_ps2_memory_tests()
             t.Equals(sw, 0x00008001u, "zero-extend w");
         });
 
+        tc.Run("VIF UNPACK writes every format as one component at a time", [](TestCase &t)
+        {
+            PS2Memory mem;
+            t.IsTrue(mem.initialize(), "PS2Memory initialize should succeed");
+            uint32_t seed = 1u;
+            const auto random = [&seed](uint32_t below) {
+                seed = seed * 1664525u + 1013904223u;
+                return static_cast<uint32_t>(static_cast<uint64_t>(seed) * below >> 32u);
+            };
+            std::vector<uint8_t> expected(PS2_VU1_DATA_SIZE);
+            for (uint8_t &byte : expected)
+                byte = static_cast<uint8_t>(random(256u));
+            std::memcpy(mem.getVU1Data(), expected.data(), expected.size());
+
+            uint32_t different = 0u;
+            for (uint32_t round = 0; round < 5000u; ++round)
+            {
+                uint32_t format = random(16u);
+                while ((format & 3u) == 3u && format != 15u)
+                    format = random(16u);
+                const uint32_t components = (format >> 2) + 1u, bits = 32u >> (format & 3u);
+                const uint32_t wl = random(3u) == 0u ? 1u + random(3u) : 1u, cl = wl + random(3u);
+                const uint32_t count = random(20u) == 0u ? 256u : 1u + random(40u);
+                const uint32_t address = random(1024u);
+                const bool zeroExtend = random(2u) != 0u, addTops = random(2u) != 0u;
+                mem.vif1_regs.tops = random(1024u);
+                mem.vif1_regs.mode = random(2u) * 3u;
+
+                std::vector<uint8_t> source(count * (format == 15u ? 2u : components * bits / 8u));
+                for (uint8_t &byte : source)
+                    byte = static_cast<uint8_t>(random(256u));
+                for (uint32_t vector = 0; vector < count; ++vector)
+                {
+                    const uint32_t target = address + (addTops ? mem.vif1_regs.tops : 0u) + vector / wl * cl + vector % wl;
+                    uint8_t *const to = expected.data() + (target & 1023u) * 16u;
+                    for (uint32_t lane = 0; lane < 4u; ++lane)
+                    {
+                        uint32_t value = 0u;
+                        if (format == 15u)
+                        {
+                            const uint32_t packed = source[vector * 2u] | source[vector * 2u + 1u] << 8u;
+                            value = lane == 3u ? packed >> 15u : packed >> (5u * lane) & 31u;
+                        }
+                        else
+                        {
+                            if (components > 1u && lane >= components)
+                                break;
+                            const size_t from = (vector * components + (components > 1u ? lane : 0u)) * bits / 8u;
+                            std::memcpy(&value, source.data() + from, bits / 8u);
+                            if (!zeroExtend && bits < 32u && (value >> (bits - 1u)) != 0u)
+                                value |= ~0u << bits;
+                        }
+                        std::memcpy(to + lane * 4u, &value, sizeof(value));
+                    }
+                }
+
+                std::vector<uint8_t> packet;
+                appendU32(packet, 0u);
+                appendU32(packet, makeVifCmd(0x01u, 0u, static_cast<uint16_t>(wl << 8 | cl)));
+                appendU32(packet, makeVifCmd(static_cast<uint8_t>(0x60u | format), static_cast<uint8_t>(count),
+                                             static_cast<uint16_t>(address | (zeroExtend ? 0x4000u : 0u) | (addTops ? 0x8000u : 0u))));
+                packet.insert(packet.end(), source.begin(), source.end());
+                packet.resize((packet.size() + 3u) & ~size_t{3u});
+                // Nothing after the last vector may be read.
+                const std::vector<uint8_t> exact(packet.begin(), packet.end());
+                mem.processVIF1Data(exact.data(), static_cast<uint32_t>(exact.size()));
+                if (std::memcmp(mem.getVU1Data(), expected.data(), expected.size()) != 0)
+                {
+                    ++different;
+                    std::memcpy(mem.getVU1Data(), expected.data(), expected.size());
+                }
+            }
+            t.Equals(different, 0u, "every UNPACK should leave VU1's memory as the plain description of it does");
+        });
+
         tc.Run("VIF UNPACK bit15 adds TOPS to destination address", [](TestCase &t)
         {
             PS2Memory mem;

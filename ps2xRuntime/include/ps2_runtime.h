@@ -3,6 +3,7 @@
 
 #include <cstring>
 #include <cstdint>
+#include <initializer_list>
 #include <vector>
 #include <string>
 #include <functional>
@@ -416,6 +417,9 @@ public:
     static void setFunctionRegionResolver(FunctionRegionResolver resolver, void *userData);
 
     bool replaceFunction(uint32_t address, RecompiledFunction func);
+    // The recompiler's replaceable_functions: calls to all others in the
+    // generated table go straight to them, so replaceFunction refuses those.
+    static void setReplaceableFunctions(std::initializer_list<uint32_t> addresses);
     // TODO remove this later need to update all tests
     bool registerFunction(uint32_t address, RecompiledFunction func);
     RecompiledFunction lookupFunction(uint32_t address);
@@ -434,6 +438,9 @@ public:
     // hundreds of thousands: no argument that only an error needs. True when
     // the callee returned to fallthroughPc; otherwise the caller returns.
     bool callGuest(uint8_t *rdram, PS2_NOESCAPE R5900Context *ctx, uint32_t targetPc, uint32_t fallthroughPc);
+    // To a function that nothing can take the place of.
+    bool callGuest(uint8_t *rdram, PS2_NOESCAPE R5900Context *ctx, uint32_t targetPc, uint32_t fallthroughPc,
+                   RecompiledFunction target);
     bool dispatchGuestBranchSlow(uint8_t *rdram,
                                  PS2_NOESCAPE R5900Context *ctx,
                                  uint32_t targetPc,
@@ -506,6 +513,8 @@ public:
     void postEeEvent(EeEvent event);
     inline bool eeCheckpointDue(uint32_t cycles = 32u) noexcept;
     inline uint32_t chargeQuietCheckpoints(uint32_t count) noexcept;
+    inline bool chargeQuietly(uint32_t cycles) noexcept;
+    bool eeCheckpointDueSlow(uint32_t cycles) noexcept;
     bool eeCheckpointDueTimerFold(uint64_t elapsed) noexcept;
     bool eeCheckpointDueSliceEnd() noexcept;
     [[noreturn]] void eeWaitVSyncTicks(uint32_t ticks, uint32_t resumePc);
@@ -667,41 +676,41 @@ extern const uint32_t g_ps2RecompiledFunctionTableEnd;
 extern const uint32_t g_ps2RecompiledFunctionTableSlotCount;
 extern PS2Runtime::RecompiledFunction g_ps2RecompiledFunctionTable[];
 
-// EeScheduler::checkpointDue, inline: charge the cycles, then the same checks
-// in the same order. A charge that would fold the EE timers and a slice that
-// has run out leave through the scheduler.
+// Charges the cycles if that is all there is to do: nothing pending and no
+// event, timer or end of slice reached. Otherwise it leaves everything as it
+// was. Relaxed loads: another thread's request is seen at the next one, and
+// whoever acts on it reads it again with acquire.
+#if defined(__GNUC__) || defined(__clang__)
+__attribute__((always_inline))
+#endif
+inline bool PS2Runtime::chargeQuietly(uint32_t cycles) noexcept
+{
+    EeCheckpointClock &clock = m_eeClock;
+    const uint64_t elapsed = cycles * clock.cycleScale;
+    const uint64_t cycle = clock.cycle + elapsed;
+    const uint64_t nextEvent = clock.nextDeadlineCycle.load(std::memory_order_relaxed);
+    // One test for the three, without a branch each.
+    const uint32_t pending = clock.pendingTimerInterrupts |
+                             static_cast<uint32_t>(clock.checkpointPending.load(std::memory_order_relaxed)) |
+                             static_cast<uint32_t>(clock.stopRequested.load(std::memory_order_relaxed));
+    if (__builtin_expect(pending == 0u && cycle <= nextEvent - 1u && // 0: no event
+                             cycle < clock.sliceEndCycle && m_memory.tryChargeEeTimers(elapsed),
+                         1))
+    {
+        clock.cycle = cycle;
+        return true;
+    }
+    return false;
+}
+
+// EeScheduler::checkpointDue, with the usual answer inline: every loop of
+// every generated function carries this.
 #if defined(__GNUC__) || defined(__clang__)
 __attribute__((always_inline))
 #endif
 inline bool PS2Runtime::eeCheckpointDue(uint32_t cycles) noexcept
 {
-    EeCheckpointClock &clock = m_eeClock;
-    const uint64_t elapsed = static_cast<uint64_t>(cycles > 1u ? cycles : 1u) * clock.cycleScale;
-    clock.cycle += elapsed;
-    if (__builtin_expect(!m_memory.tryChargeEeTimers(elapsed), 0))
-    {
-        return eeCheckpointDueTimerFold(elapsed);
-    }
-    if (__builtin_expect(clock.pendingTimerInterrupts != 0u, 0))
-    {
-        clock.checkpointPending.store(true, std::memory_order_release);
-    }
-    if (clock.checkpointPending.load(std::memory_order_acquire) ||
-        clock.stopRequested.load(std::memory_order_acquire))
-    {
-        return true;
-    }
-    const uint64_t nextEventCycle = clock.nextDeadlineCycle.load(std::memory_order_acquire);
-    if (nextEventCycle != 0u && clock.cycle >= nextEventCycle)
-    {
-        clock.checkpointPending.store(true, std::memory_order_release);
-        return true;
-    }
-    if (__builtin_expect(clock.cycle < clock.sliceEndCycle, 1))
-    {
-        return false;
-    }
-    return eeCheckpointDueSliceEnd();
+    return !chargeQuietly(cycles > 1u ? cycles : 1u) && eeCheckpointDueSlow(cycles);
 }
 
 // Up to count calls of eeCheckpointDue() charged at once, as long as every one

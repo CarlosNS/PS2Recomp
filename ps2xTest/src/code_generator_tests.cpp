@@ -296,7 +296,7 @@ void register_code_generator_tests()
 
         t.IsTrue(generated.find("runtime->Store32(rdram, ctx, 0x1000E020u, GPR_U32(ctx, 2));") != std::string::npos,
                  "constant MMIO SW should emit a direct runtime Store32");
-        t.IsTrue(generated.find("WRITE32(ADD32(GPR_U32(ctx, 1)") == std::string::npos,
+        t.IsTrue(generated.find("WRITE32_AT(GPR_U32(ctx, 1)") == std::string::npos,
                  "constant MMIO SW should not go through WRITE32 address classification");
     });
 
@@ -321,9 +321,9 @@ void register_code_generator_tests()
                  "constant RDRAM LW should emit FAST_READ32 with the resolved address");
         t.IsTrue(generated.find("FAST_WRITE32(0x123464u, _value);") != std::string::npos,
                  "constant RDRAM SW should emit FAST_WRITE32 with the resolved address");
-        t.IsTrue(generated.find("READ32(ADD32(GPR_U32(ctx, 1)") == std::string::npos,
+        t.IsTrue(generated.find("READ32_AT(GPR_U32(ctx, 1)") == std::string::npos,
                  "constant RDRAM LW should not go through READ32 address classification");
-        t.IsTrue(generated.find("WRITE32(ADD32(GPR_U32(ctx, 1)") == std::string::npos,
+        t.IsTrue(generated.find("WRITE32_AT(GPR_U32(ctx, 1)") == std::string::npos,
                  "constant RDRAM SW should not go through WRITE32 address classification");
     });
 
@@ -449,7 +449,7 @@ void register_code_generator_tests()
                  "coalesced helper should still run as the return delay slot");
         t.IsTrue(generated.find("runtime->kickGifDmaChainFromMMIO(rdram, ctx, 0x4u, 0x4u, gifDmaKickValue_2e7cb4_2, 0x105u);") != std::string::npos,
                  "loadImage-like GIF DMA stores should coalesce into the native kick helper");
-        t.IsTrue(generated.find("WRITE32(ADD32(GPR_U32(ctx, 3), 0), GPR_U32(ctx, 4));") == std::string::npos,
+        t.IsTrue(generated.find("WRITE32_AT(GPR_U32(ctx, 3), 0, GPR_U32(ctx, 4));") == std::string::npos,
                  "coalesced delay-slot CHCR store should not remain as an individual WRITE32");
     });
 
@@ -1478,6 +1478,32 @@ void register_code_generator_tests()
                      "JAL should dispatch through the runtime branch helper");
             t.IsTrue(generated.find("0xB000u, 0xA008u") != std::string::npos,
                      "JAL should pass the fallthrough PC to the runtime helper");
+        });
+
+        tc.Run("JAL names its function unless the host may replace it", [](TestCase &t) {
+            Function func;
+            func.name = "jal_by_name";
+            func.start = 0xA000;
+            func.end = 0xA010;
+            func.isRecompiled = true;
+
+            Symbol plain, replaceable;
+            plain.name = "plain_func";
+            plain.address = 0xB000;
+            replaceable.name = "replaceable_func";
+            replaceable.address = 0xC000;
+            plain.isFunction = replaceable.isFunction = true;
+
+            CodeGenerator gen({plain, replaceable}, {});
+            gen.setReplaceableFunctions({0xC000u});
+            const std::string generated = gen.generateFunction(
+                func, {makeJal(0xA000, 0xB000), makeNop(0xA004), makeJal(0xA008, 0xC000), makeNop(0xA00C)}, false);
+            t.IsTrue(generated.find("callGuest(rdram, ctx, 0xB000u, 0xA008u, plain_func)") != std::string::npos,
+                     "a call to a function that stays goes straight to it");
+            t.IsTrue(generated.find("callGuest(rdram, ctx, 0xC000u, 0xA010u))") != std::string::npos,
+                     "a call to one that may be replaced looks it up");
+            t.IsTrue(gen.generateFunctionRegistration({func}, {}).find("setReplaceableFunctions({0xc000u, })") != std::string::npos,
+                     "the table tells the runtime which ones");
         });
 
         tc.Run("JAL to a resolved syscall publishes fallthrough before the handler", [](TestCase &t) {

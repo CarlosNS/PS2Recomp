@@ -13,6 +13,7 @@
 #endif
 
 #include "ps2_runtime.h"
+#include "runtime/ps2_guest_memory.h"
 
 static inline int32_t Ps2ExtractEpi32(__m128i v, int index)
 {
@@ -362,6 +363,26 @@ static inline void Ps2DirectWrite(uint8_t *rdram, uint32_t addr, T value)
     std::memcpy(rdram + addr, &value, sizeof(T));
 }
 
+// Main RAM, its mirrors and the scratchpad where the guest sees them, 4 GB
+// from rdram on (ps2_guest_memory.h): an access to them needs no test, one
+// anywhere else faults and is made then by Ps2Slow*. Half the code of a
+// function that was mostly tests, on a CPU with a small instruction cache.
+// PS2X_DIRECT_MEMORY=1 is for ARM64 Linux only: the way back from a fault
+// knows its instructions.
+template <typename T>
+PS2_ALWAYS_INLINE T Ps2ViewRead(const uint8_t *rdram, uint32_t base, int32_t offset)
+{
+    T value;
+    std::memcpy(&value, rdram + static_cast<uint64_t>(base) + static_cast<int64_t>(offset), sizeof(T));
+    return value;
+}
+
+template <typename T>
+PS2_ALWAYS_INLINE void Ps2ViewWrite(uint8_t *rdram, uint32_t base, int32_t offset, T value)
+{
+    std::memcpy(rdram + static_cast<uint64_t>(base) + static_cast<int64_t>(offset), &value, sizeof(T));
+}
+
 // Any view of main RAM in one test: with bit 30 kept, the masked address of
 // everything else (scratchpad, registers, the wrap at the top) is out of range.
 #define PS2_RAM_OFFSET(_addr) ((_addr) & 0x5FFFFFFFu)
@@ -391,24 +412,69 @@ static inline void Ps2DirectWrite(uint8_t *rdram, uint32_t addr, T value)
         else                                                                                    \
             Ps2SlowWrite##N(runtime, rdram, addr, value);                                       \
     }
+#if PS2X_DIRECT_MEMORY
+// Not a branch: with one in every access the compiler gives up on what a
+// function keeps in the guest's registers long before its end.
+#define PS2_ACCESS_AT_FN(T, N)                                                                     \
+    PS2_ALWAYS_INLINE T Ps2Read##N##At(uint8_t *rdram, PS2Runtime *, uint32_t base, int32_t offset) \
+    {                                                                                              \
+        return Ps2ViewRead<T>(rdram, base, offset);                                                \
+    }                                                                                              \
+    PS2_ALWAYS_INLINE void Ps2Write##N##At(uint8_t *rdram, PS2Runtime *, uint32_t base,            \
+                                           int32_t offset, T value)                                \
+    {                                                                                              \
+        Ps2ViewWrite<T>(rdram, base, offset, value);                                               \
+    }
+#else
+#define PS2_ACCESS_AT_FN(T, N)                                                                     \
+    PS2_ALWAYS_INLINE T Ps2Read##N##At(uint8_t *rdram, PS2Runtime *runtime, uint32_t base,         \
+                                       int32_t offset)                                             \
+    {                                                                                              \
+        return Ps2Read##N(rdram, runtime, base + static_cast<uint32_t>(offset));                   \
+    }                                                                                              \
+    PS2_ALWAYS_INLINE void Ps2Write##N##At(uint8_t *rdram, PS2Runtime *runtime, uint32_t base,     \
+                                           int32_t offset, T value)                                \
+    {                                                                                              \
+        Ps2Write##N(rdram, runtime, base + static_cast<uint32_t>(offset), value);                  \
+    }
+#endif
 PS2_ACCESS_FN(uint8_t, 8)
 PS2_ACCESS_FN(uint16_t, 16)
 PS2_ACCESS_FN(uint32_t, 32)
 PS2_ACCESS_FN(uint64_t, 64)
 PS2_ACCESS_FN(__m128i, 128)
 #undef PS2_ACCESS_FN
+PS2_ACCESS_AT_FN(uint8_t, 8)
+PS2_ACCESS_AT_FN(uint16_t, 16)
+PS2_ACCESS_AT_FN(uint32_t, 32)
+PS2_ACCESS_AT_FN(uint64_t, 64)
+PS2_ACCESS_AT_FN(__m128i, 128)
+#undef PS2_ACCESS_AT_FN
 
-#define READ8(addr) Ps2Read8(rdram, runtime, (uint32_t)(addr))
-#define READ16(addr) Ps2Read16(rdram, runtime, (uint32_t)(addr))
-#define READ32(addr) Ps2Read32(rdram, runtime, (uint32_t)(addr))
-#define READ64(addr) Ps2Read64(rdram, runtime, (uint32_t)(addr))
-#define READ128(addr) Ps2Read128(rdram, runtime, (uint32_t)(addr))
+#define READ8(addr) READ8_AT((addr), 0)
+#define READ16(addr) READ16_AT((addr), 0)
+#define READ32(addr) READ32_AT((addr), 0)
+#define READ64(addr) READ64_AT((addr), 0)
+#define READ128(addr) READ128_AT((addr), 0)
 
-#define WRITE8(addr, val) Ps2Write8(rdram, runtime, (uint32_t)(addr), (uint8_t)(val))
-#define WRITE16(addr, val) Ps2Write16(rdram, runtime, (uint32_t)(addr), (uint16_t)(val))
-#define WRITE32(addr, val) Ps2Write32(rdram, runtime, (uint32_t)(addr), (uint32_t)(val))
-#define WRITE64(addr, val) Ps2Write64(rdram, runtime, (uint32_t)(addr), (uint64_t)(val))
-#define WRITE128(addr, val) Ps2Write128(rdram, runtime, (uint32_t)(addr), (__m128i)(val))
+#define WRITE8(addr, val) WRITE8_AT((addr), 0, (val))
+#define WRITE16(addr, val) WRITE16_AT((addr), 0, (val))
+#define WRITE32(addr, val) WRITE32_AT((addr), 0, (val))
+#define WRITE64(addr, val) WRITE64_AT((addr), 0, (val))
+#define WRITE128(addr, val) WRITE128_AT((addr), 0, (val))
+
+// The address as a register and an offset.
+#define READ8_AT(base, offset) Ps2Read8At(rdram, runtime, (uint32_t)(base), (offset))
+#define READ16_AT(base, offset) Ps2Read16At(rdram, runtime, (uint32_t)(base), (offset))
+#define READ32_AT(base, offset) Ps2Read32At(rdram, runtime, (uint32_t)(base), (offset))
+#define READ64_AT(base, offset) Ps2Read64At(rdram, runtime, (uint32_t)(base), (offset))
+#define READ128_AT(base, offset) Ps2Read128At(rdram, runtime, (uint32_t)(base), (offset))
+
+#define WRITE8_AT(base, offset, val) Ps2Write8At(rdram, runtime, (uint32_t)(base), (offset), (uint8_t)(val))
+#define WRITE16_AT(base, offset, val) Ps2Write16At(rdram, runtime, (uint32_t)(base), (offset), (uint16_t)(val))
+#define WRITE32_AT(base, offset, val) Ps2Write32At(rdram, runtime, (uint32_t)(base), (offset), (uint32_t)(val))
+#define WRITE64_AT(base, offset, val) Ps2Write64At(rdram, runtime, (uint32_t)(base), (offset), (uint64_t)(val))
+#define WRITE128_AT(base, offset, val) Ps2Write128At(rdram, runtime, (uint32_t)(base), (offset), (__m128i)(val))
 
 // Packed Compare Greater Than (PCGT)
 #define PS2_PCGTW(a, b) _mm_cmpgt_epi32((__m128i)(a), (__m128i)(b))

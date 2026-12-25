@@ -65,6 +65,11 @@ namespace ps2recomp
             config.patchCop0 = toml::find_or<bool>(general, "patch_cop0", config.patchCop0);
             config.patchCache = toml::find_or<bool>(general, "patch_cache", config.patchCache);
 
+            if (general.contains("replaceable_functions"))
+            {
+                config.replaceableFunctions = toml::find<std::vector<uint32_t>>(general, "replaceable_functions");
+            }
+
             if (general.contains("stubs") && general.at("stubs").is_array())
             {
                 config.stubImplementations = toml::find<std::vector<std::string>>(general, "stubs");
@@ -274,6 +279,10 @@ namespace ps2recomp
         general["patch_syscalls"] = config.patchSyscalls;
         general["patch_cop0"] = config.patchCop0;
         general["patch_cache"] = config.patchCache;
+        if (config.replaceableFunctions)
+        {
+            general["replaceable_functions"] = *config.replaceableFunctions;
+        }
         general["skip"] = config.skipFunctions;
         general["stubs"] = config.stubImplementations;
         data["general"] = general;

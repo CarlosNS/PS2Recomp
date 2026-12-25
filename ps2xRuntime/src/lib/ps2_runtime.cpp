@@ -35,6 +35,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <limits>
+#include <optional>
 #include <chrono>
 #include <atomic>
 #include <thread>
@@ -668,6 +669,7 @@ void PS2Runtime::latchHostPresentationFrame()
 
 PS2Runtime::~PS2Runtime()
 {
+    ps2SetGuestMemoryRuntime(nullptr);
     try
     {
         requestStop();
@@ -870,6 +872,7 @@ bool PS2Runtime::initialize(const char *title)
 {
     try
     {
+        ps2SetGuestMemoryRuntime(this);
         if (!m_memory.initialize())
         {
             std::cerr << "Failed to initialize PS2 memory" << std::endl;
@@ -1345,6 +1348,14 @@ namespace
         return reinterpret_cast<uintptr_t>(&callTargetOrigin) - 0x40000000u; // the program lies on both sides
     }
 
+    // See PS2Runtime::setReplaceableFunctions. Made when first used: the
+    // table sets it before main() starts.
+    std::optional<std::vector<uint32_t>> &replaceableFunctions()
+    {
+        static std::optional<std::vector<uint32_t>> addresses;
+        return addresses;
+    }
+
     __attribute__((noinline)) PS2Runtime::RecompiledFunction findCallTarget(uint32_t pc)
     {
         std::atomic<uint64_t> &entry = callTargetEntry(pc);
@@ -1371,6 +1382,11 @@ namespace
     }
 }
 
+void PS2Runtime::setReplaceableFunctions(std::initializer_list<uint32_t> addresses)
+{
+    replaceableFunctions().emplace(addresses.begin(), addresses.end());
+}
+
 bool PS2Runtime::replaceFunction(uint32_t address, RecompiledFunction func)
 {
     RecompiledFunction *slot = functionTableSlotPointer(address);
@@ -1381,6 +1397,15 @@ bool PS2Runtime::replaceFunction(uint32_t address, RecompiledFunction func)
                   << ", 0x" << g_ps2RecompiledFunctionTableEnd << ")"
                   << " and not claimed by a function-region resolver"
                   << std::dec << std::endl;
+        return false;
+    }
+
+    const auto &replaceable = replaceableFunctions();
+    if (replaceable && address >= g_ps2RecompiledFunctionTableBase && address < g_ps2RecompiledFunctionTableEnd &&
+        std::find(replaceable->begin(), replaceable->end(), address) == replaceable->end())
+    {
+        std::cerr << "[function-table] cannot replace guest PC 0x" << std::hex << address << std::dec
+                  << ": translated code calls it directly; add it to replaceable_functions" << std::endl;
         return false;
     }
 
@@ -1641,23 +1666,15 @@ bool PS2Runtime::callGuest(uint8_t *rdram, PS2_NOESCAPE R5900Context *ctx, uint3
         return dispatchGuestBranchSlow(rdram, ctx, targetPc, fallthroughPc - 8u, fallthroughPc,
                                        GuestBranchKind::DirectCall, "call");
     }
+    return callGuest(rdram, ctx, targetPc, fallthroughPc, target);
+}
+
+bool PS2Runtime::callGuest(uint8_t *rdram, PS2_NOESCAPE R5900Context *ctx, uint32_t targetPc, uint32_t fallthroughPc,
+                           RecompiledFunction target)
+{
     ctx->pc = targetPc;
 
-    // eeCheckpointDue(), when nothing is due.
-    constexpr uint32_t cycles = 8u; // EeScheduler::kGuestDispatchCycles
-    EeCheckpointClock &clock = m_eeClock;
-    const uint64_t elapsed = cycles * clock.cycleScale;
-    const uint64_t cycle = clock.cycle + elapsed;
-    const uint64_t nextEvent = clock.nextDeadlineCycle.load(std::memory_order_relaxed);
-    if (__builtin_expect(clock.pendingTimerInterrupts == 0u && !clock.checkpointPending.load(std::memory_order_relaxed) &&
-                             !clock.stopRequested.load(std::memory_order_relaxed) &&
-                             cycle <= nextEvent - 1u && // 0: no event
-                             cycle < clock.sliceEndCycle && m_memory.tryChargeEeTimers(elapsed),
-                         1))
-    {
-        clock.cycle = cycle;
-    }
-    else if (eeCheckpointDue(cycles))
+    if (eeCheckpointDue(EeScheduler::kGuestDispatchCycles))
     {
         return false;
     }
@@ -2648,7 +2665,36 @@ void PS2Runtime::postEeEvent(EeEvent event)
     m_eeScheduler->postEvent(event);
 }
 
-// eeCheckpointDue's way out when its charge reaches an EE timer fold: the
+// EeScheduler::checkpointDue: charge the cycles, then the same checks in the
+// same order.
+bool PS2Runtime::eeCheckpointDueSlow(uint32_t cycles) noexcept
+{
+    EeCheckpointClock &clock = m_eeClock;
+    const uint64_t elapsed = static_cast<uint64_t>(cycles > 1u ? cycles : 1u) * clock.cycleScale;
+    clock.cycle += elapsed;
+    if (!m_memory.tryChargeEeTimers(elapsed))
+    {
+        return eeCheckpointDueTimerFold(elapsed);
+    }
+    if (clock.pendingTimerInterrupts != 0u)
+    {
+        clock.checkpointPending.store(true, std::memory_order_release);
+    }
+    if (clock.checkpointPending.load(std::memory_order_acquire) ||
+        clock.stopRequested.load(std::memory_order_acquire))
+    {
+        return true;
+    }
+    const uint64_t nextEventCycle = clock.nextDeadlineCycle.load(std::memory_order_acquire);
+    if (nextEventCycle != 0u && clock.cycle >= nextEventCycle)
+    {
+        clock.checkpointPending.store(true, std::memory_order_release);
+        return true;
+    }
+    return clock.cycle >= clock.sliceEndCycle && eeCheckpointDueSliceEnd();
+}
+
+// eeCheckpointDueSlow, when its charge reaches an EE timer fold: the
 // rest of EeScheduler::accountCycles, then the checks in checkpointDue.
 bool PS2Runtime::eeCheckpointDueTimerFold(uint64_t elapsed) noexcept
 {

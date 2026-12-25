@@ -214,11 +214,12 @@ namespace ps2recomp
         m_ss << fmt::format("{}}}\n", indent);
     }
 
-    // callGuest publishes the target's PC itself.
-    void ControlFlowEmitter::emitGuestCall(std::string_view targetExpression, std::string_view indent)
+    // callGuest publishes the target's PC itself. With the function's name the
+    // call goes straight to it.
+    void ControlFlowEmitter::emitGuestCall(std::string_view targetExpression, std::string_view indent, std::string_view function)
     {
-        m_ss << fmt::format("{}if (!runtime->callGuest(rdram, ctx, {}, 0x{:X}u)) {{\n",
-                            indent, targetExpression, fallthroughPc());
+        m_ss << fmt::format("{}if (!runtime->callGuest(rdram, ctx, {}, 0x{:X}u{}{})) {{\n",
+                            indent, targetExpression, fallthroughPc(), function.empty() ? "" : ", ", function);
         m_ss << fmt::format("{}    return;\n", indent);
         m_ss << fmt::format("{}}}\n", indent);
     }
@@ -244,7 +245,12 @@ namespace ps2recomp
     {
         if (kind == StaticBranchKind::Call)
         {
-            emitGuestCall(fmt::format("0x{:X}u", target), indent);
+            std::string function;
+            if (m_gen.m_replaceableFunctions && !m_gen.m_replaceableFunctions->contains(target))
+            {
+                function = m_gen.getFunctionName(target);
+            }
+            emitGuestCall(fmt::format("0x{:X}u", target), indent, function);
             return;
         }
         emitRuntimeBranchDispatch(fmt::format("0x{:X}u", target),

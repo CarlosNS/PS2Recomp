@@ -1,5 +1,7 @@
 #include "runtime/ps2_guest_sources.h"
 
+#include "runtime/ps2_guest_memory.h"
+
 #include <algorithm>
 #include <atomic>
 #include <cstring>
@@ -40,6 +42,19 @@ struct PS2GuestSources::State
     size_t size = 0u, pageBytes = 4096u;
     std::vector<Page> pages;
     uint64_t versions = 0u;
+    bool views = false; // the same pages lie in more than one place
+
+#if defined(__linux__)
+    bool protect(size_t first, size_t count, int access)
+    {
+        if (!views)
+            return mprotect(memory + first * pageBytes, count * pageBytes, access) == 0;
+        bool done = true;
+        for (const uint32_t view : kPs2RamViews)
+            done = mprotect(memory + view + first * pageBytes, count * pageBytes, access) == 0 && done;
+        return done;
+    }
+#endif
 
     // The page was written to, or is about to be. Runs in a signal handler.
     void release(size_t index)
@@ -48,7 +63,7 @@ struct PS2GuestSources::State
         Page &page = pages[index];
         // Writable before the mark goes: from then on the page may be copied,
         // and protected, again.
-        mprotect(memory + index * pageBytes, pageBytes, PROT_READ | PROT_WRITE);
+        protect(index, 1u, PROT_READ | PROT_WRITE);
         if (page.current.exchange(false, std::memory_order_acq_rel))
         {
             const uint8_t writes = page.uses.load(std::memory_order_relaxed) >= kServedWell
@@ -68,8 +83,9 @@ struct PS2GuestSources::State
         for (size_t index = first; index < end; ++index)
             pages[index].current.store(true, std::memory_order_release);
         // From here on a write takes the mark away again.
-        if (mprotect(memory + first * pageBytes, (end - first) * pageBytes, PROT_READ) != 0)
+        if (!protect(first, end - first, PROT_READ))
         {
+            protect(first, end - first, PROT_READ | PROT_WRITE);
             for (size_t index = first; index < end; ++index)
                 pages[index].current.store(false, std::memory_order_release);
             return;
@@ -121,6 +137,7 @@ namespace
     std::atomic<void *> g_state{nullptr};
     std::atomic<uintptr_t> g_begin{0u}, g_end{0u};
     std::atomic<size_t> g_pageBytes{4096u};
+    std::atomic<bool> g_views{false};
     void (*g_release)(void *state, size_t page) = nullptr;
     struct sigaction g_before{};
 
@@ -128,9 +145,14 @@ namespace
     {
         const auto address = reinterpret_cast<uintptr_t>(info->si_addr);
         const uintptr_t begin = g_begin.load(std::memory_order_acquire);
-        if (info->si_code == SEGV_ACCERR && address >= begin && address < g_end.load(std::memory_order_acquire))
+        const uintptr_t size = g_end.load(std::memory_order_acquire) - begin;
+        const size_t views = info->si_code != SEGV_ACCERR ? 0u : g_views.load(std::memory_order_relaxed) ? kPs2RamViews.size() : 1u;
+        for (size_t i = 0u; i < views; ++i)
         {
-            g_release(g_state.load(std::memory_order_acquire), (address - begin) / g_pageBytes.load(std::memory_order_relaxed));
+            const uintptr_t offset = address - begin - kPs2RamViews[i];
+            if (offset >= size)
+                continue;
+            g_release(g_state.load(std::memory_order_acquire), offset / g_pageBytes.load(std::memory_order_relaxed));
             return;
         }
         // Somebody else's: as it would have gone without this handler.
@@ -157,6 +179,7 @@ PS2GuestSources::PS2GuestSources(uint8_t *memory, size_t size)
         return;
     state->memory = reinterpret_cast<uint8_t *>(begin);
     state->size = end - begin;
+    state->views = ps2GuestMemoryHasViews(memory);
     void *copy = mmap(nullptr, state->size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
     if (copy == MAP_FAILED)
         return;
@@ -166,6 +189,7 @@ PS2GuestSources::PS2GuestSources(uint8_t *memory, size_t size)
     g_release = [](void *of, size_t page) { static_cast<State *>(of)->release(page); };
     g_pageBytes.store(state->pageBytes);
     g_state.store(state.get());
+    g_views.store(state->views);
     g_end.store(end);
     g_begin.store(begin);
     static std::once_flag once;
@@ -187,7 +211,7 @@ PS2GuestSources::~PS2GuestSources()
 #if defined(__linux__)
     if (!m_state)
         return;
-    mprotect(m_state->memory, m_state->size, PROT_READ | PROT_WRITE);
+    m_state->protect(0u, m_state->pages.size(), PROT_READ | PROT_WRITE);
     g_begin.store(0u);
     g_end.store(0u);
     g_state.store(nullptr);

@@ -1,5 +1,6 @@
 #include "runtime/ps2_memory.h"
 #include "runtime/ps2_address.h"
+#include "runtime/ps2_guest_memory.h"
 #include "runtime/gs/gs_frontend.h"
 #include "ps2_log.h"
 #include <array>
@@ -467,14 +468,10 @@ PS2Memory::~PS2Memory()
     stopGeometryThread();
     if (m_rdram)
     {
-        delete[] m_rdram;
-        m_rdram = nullptr;
-    }
-
-    if (m_scratchpad)
-    {
         ps2SetScratchpadHostPtr(nullptr);
-        delete[] m_scratchpad;
+        PS2GuestMemory memory{m_rdram, m_scratchpad};
+        ps2FreeGuestMemory(memory);
+        m_rdram = nullptr;
         m_scratchpad = nullptr;
     }
 
@@ -516,8 +513,8 @@ bool PS2Memory::initialize(size_t ramSize)
 {
     auto cleanup = [this]()
     {
-        delete[] m_rdram;
-        delete[] m_scratchpad;
+        PS2GuestMemory memory{m_rdram, m_scratchpad};
+        ps2FreeGuestMemory(memory);
         delete[] iop_ram;
         delete[] m_gsVRAM;
         delete[] m_vu0Code;
@@ -554,13 +551,12 @@ bool PS2Memory::initialize(size_t ramSize)
 
     try
     {
-        // Allocate main RAM
-        m_rdram = new uint8_t[ramSize];
-        std::memset(m_rdram, 0, ramSize);
-
-        // Allocate scratchpad
-        m_scratchpad = new uint8_t[PS2_SCRATCHPAD_SIZE];
-        std::memset(m_scratchpad, 0, PS2_SCRATCHPAD_SIZE);
+        // Main RAM and the scratchpad, cleared.
+        const PS2GuestMemory memory = ps2AllocateGuestMemory(ramSize);
+        if (!memory.ram)
+            throw std::bad_alloc();
+        m_rdram = memory.ram;
+        m_scratchpad = memory.scratchpad;
         ps2SetScratchpadHostPtr(m_scratchpad);
 
         // Initialize EE TLB entries (R5900 has 48 entries).

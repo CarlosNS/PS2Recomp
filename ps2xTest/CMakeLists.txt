@@ -52,6 +52,7 @@ add_library(ps2_test_lib STATIC
     src/ps2_runtime_interrupt_tests.cpp
     src/ee_fiber_tests.cpp
     src/ps2_memory_tests.cpp
+    src/ps2_guest_memory_tests.cpp
     src/ps2_vu1_tests.cpp
     src/ps2_vu1_upper_engine_tests.cpp
     src/ps2_vu1_program_tests.cpp

@@ -11,6 +11,7 @@ void register_ps2_runtime_kernel_tests();
 void register_ps2_runtime_interrupt_tests();
 void register_ee_fiber_tests();
 void register_ps2_memory_tests();
+void register_ps2_guest_memory_tests();
 void register_ps2_vu1_tests();
 void register_ps2_vu1_upper_engine_tests();
 void register_ps2_vu1_program_tests();
@@ -38,6 +39,7 @@ int main()
     register_ps2_runtime_interrupt_tests();
     register_ee_fiber_tests();
     register_ps2_memory_tests();
+    register_ps2_guest_memory_tests();
     register_ps2_vu1_tests();
     register_ps2_vu1_upper_engine_tests();
     register_ps2_vu1_program_tests();

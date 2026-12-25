@@ -916,6 +916,10 @@ namespace ps2recomp
             m_codeGenerator->setBootstrapInfo(m_bootstrapInfo);
             m_codeGenerator->setConfiguredJumpTables(m_config.jumpTables);
             m_codeGenerator->setEmitInstructionComments(true);
+            if (m_config.replaceableFunctions)
+            {
+                m_codeGenerator->setReplaceableFunctions(*m_config.replaceableFunctions);
+            }
 
             fs::create_directories(m_config.outputPath);
 

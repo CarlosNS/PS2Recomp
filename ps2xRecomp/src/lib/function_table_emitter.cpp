@@ -182,6 +182,15 @@ namespace ps2recomp
             ss << "        g_ps2RecompiledFunctionTable[" << std::dec << slot << "] = " << name
                << "; // 0x" << std::hex << address << std::dec << "\n";
         }
+        if (cg.m_replaceableFunctions)
+        {
+            ss << "        PS2Runtime::setReplaceableFunctions({" << std::hex;
+            for (uint32_t address : *cg.m_replaceableFunctions)
+            {
+                ss << "0x" << address << "u, ";
+            }
+            ss << std::dec << "});\n";
+        }
         ss << "    }\n";
         ss << "};\n";
         ss << "static const GeneratedFunctionTableInitializer g_generatedFunctionTableInitializer;\n";

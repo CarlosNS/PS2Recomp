@@ -153,6 +153,7 @@ namespace ps2x::iop
         std::vector<CachedQuery> queryCache;
         mutable std::mutex mutex;
         std::condition_variable progressed;
+        std::condition_variable workToDo; // see waitForWork
         std::vector<std::string> modules;
         std::chrono::steady_clock::time_point lastRender{};
         bool rendered = false;
@@ -164,6 +165,35 @@ namespace ps2x::iop
         uint64_t guestSamples = 0;
         uint32_t rpcWaiting = 0;
         bool guestAligned = false;
+
+        // The EE reports at vblanks. Sound may run one PAL frame plus one audio
+        // callback past the last one, no further: a game's sound thread that
+        // feeds the IOP once per frame (DQ8's music mixer holds two 43 ms
+        // halves) must never find it drained.
+        static constexpr uint64_t kLeadSamples = 960u + 512u;
+        // The same when the IOP falls behind (the device stopped, no processor
+        // free, a state saved while that lasted): making up for more than this
+        // would play a whole half between two frames of the game.
+        static constexpr uint64_t kMostBehind = 480u;
+        // And how far ahead calls that wait for the IOP can leave it.
+        static constexpr uint64_t kMostAhead = kLeadSamples + 2400u;
+
+        // Samples render() may make now.
+        uint64_t room()
+        {
+            if (guestSamples == 0u || rpcWaiting != 0u)
+                return UINT64_MAX;
+            if (!guestAligned)
+            {
+                // Sound starts after the EE has been running for a while.
+                renderedSamples = guestSamples;
+                guestAligned = true;
+            }
+            renderedSamples = std::max(renderedSamples, guestSamples - std::min(guestSamples, kMostBehind));
+            renderedSamples = std::min(renderedSamples, guestSamples + kMostAhead);
+            const uint64_t limit = guestSamples + kLeadSamples;
+            return limit > renderedSamples ? limit - renderedSamples : 0u;
+        }
         std::atomic<uint64_t> producedTotal{0};
         bool loaded = false;
     };
@@ -302,7 +332,10 @@ namespace ps2x::iop
                 if (!waited && stats.enabled)
                     t2 = std::chrono::steady_clock::now();
                 if (!waited)
+                {
                     ++m_impl->rpcWaiting;
+                    m_impl->workToDo.notify_one();
+                }
                 waited = true;
                 if (m_impl->audioRunning())
                     m_impl->progressed.wait_for(lock, std::chrono::milliseconds(20));
@@ -415,8 +448,17 @@ namespace ps2x::iop
 
     void NativeIop::setGuestClock(uint64_t samples)
     {
-        std::lock_guard lock(m_impl->mutex);
-        m_impl->guestSamples = std::max(m_impl->guestSamples, samples);
+        {
+            std::lock_guard lock(m_impl->mutex);
+            m_impl->guestSamples = std::max(m_impl->guestSamples, samples);
+        }
+        m_impl->workToDo.notify_one();
+    }
+
+    bool NativeIop::waitForWork(std::chrono::milliseconds limit)
+    {
+        std::unique_lock lock(m_impl->mutex);
+        return m_impl->workToDo.wait_for(lock, limit, [&] { return m_impl->room() != 0u; });
     }
 
     uint32_t NativeIop::render(int16_t *frames, uint32_t count)
@@ -434,23 +476,7 @@ namespace ps2x::iop
             }
             const auto now = std::chrono::steady_clock::now();
             Impl &impl = *m_impl;
-            if (impl.guestSamples != 0u && !impl.guestAligned)
-            {
-                // Sound starts after the EE has been running for a while.
-                impl.renderedSamples = impl.guestSamples;
-                impl.guestAligned = true;
-            }
-            if (impl.guestSamples != 0u && impl.rpcWaiting == 0u)
-            {
-                // The EE reports at vblanks. Sound may run one PAL frame plus
-                // one audio callback past the last one, no further: a game's
-                // sound thread that feeds the IOP once per frame (DQ8's music
-                // mixer holds two 21 ms halves) must never find it drained.
-                constexpr uint64_t kLeadSamples = 960u + 512u;
-                const uint64_t limit = impl.guestSamples + kLeadSamples;
-                const uint64_t room = limit > impl.renderedSamples ? limit - impl.renderedSamples : 0u;
-                made = static_cast<uint32_t>(std::min<uint64_t>(count, room));
-            }
+            made = static_cast<uint32_t>(std::min<uint64_t>(count, impl.room()));
             if (made != 0u)
                 ++impl.generation;
             for (uint32_t index = 0; index < made; ++index)

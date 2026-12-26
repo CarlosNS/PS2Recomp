@@ -1,5 +1,6 @@
 #include "MiniTest.h"
 #include "ps2x/iop/iop_subsystem.h"
+#include "ps2x/iop/native_iop.h"
 
 #include <algorithm>
 #include <array>
@@ -875,5 +876,30 @@ void register_ps2_iop_tests()
                      "switching to an unmatched ELF should leave no active profile");
         });
 #endif
+
+        tc.Run("the native IOP follows the game's clock and does not hurry after a stop", [](TestCase &t)
+        {
+            using namespace std::chrono_literals;
+            FakeIopHost host;
+            NativeIop iop(host);
+            std::vector<int16_t> sound(2u * 48000u);
+            iop.setGuestClock(96000u);
+            const uint32_t lead = iop.render(sound.data(), 48000u);
+            t.IsTrue(lead > 0u && lead < 2048u, "it starts about a frame ahead of the game");
+            t.Equals(iop.render(sound.data(), 48000u), 0u, "and makes no more until the game goes on");
+            t.IsFalse(iop.waitForWork(1ms), "there is nothing to do meanwhile");
+            for (uint32_t frame = 1u; frame <= 5u; ++frame)
+            {
+                iop.setGuestClock(96000u + 960u * frame);
+                t.IsTrue(iop.waitForWork(1ms), "the game's next frame gives it work");
+                t.Equals(iop.render(sound.data(), 48000u), 960u, "a frame of the game is a frame of sound");
+            }
+            // Twenty seconds behind: a music buffer of 2048 samples must not be
+            // played whole before the game has its next chance to fill it.
+            iop.setGuestClock(96000u + 960u * 1000u);
+            t.IsTrue(iop.render(sound.data(), 48000u) < 2048u, "what it missed is not made up for");
+            iop.setGuestClock(96000u + 960u * 1001u);
+            t.Equals(iop.render(sound.data(), 48000u), 960u, "and it is back in step at once");
+        });
     });
 }

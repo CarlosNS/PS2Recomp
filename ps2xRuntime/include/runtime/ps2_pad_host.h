@@ -22,6 +22,10 @@ uint32_t ps2PadHostSticks();
 // While captured the game sees an untouched pad. Buttons still down when that
 // ends stay hidden from it until they are let go.
 void ps2PadSetCaptured(bool captured);
+// `button` with any of `others` opens a menu of the host: the game sees neither
+// of them then. Until it is let go nobody knows whether `button` was meant for
+// the menu, so that is when the game sees it pressed, if alone. Zero for none.
+void ps2PadSetMenuButtons(uint32_t button, uint32_t others);
 
 // Clock for DQ8_PAD_SCRIPT, in guest vsync ticks rather than host frames: the
 // game runs well under 60 fps, so a script timed in host frames would fire at

@@ -4,6 +4,7 @@
 
 #include "ps2x/archive.h"
 
+#include <chrono>
 #include <cstdint>
 #include <memory>
 #include <string>
@@ -55,7 +56,12 @@ namespace ps2x::iop
         // ahead of the game: a game that falls behind real time (slow device,
         // loading stall) would otherwise find its sound buffers played past
         // the data it had written (dropouts, stale memory played as noise).
+        // Time the IOP could not use in time is lost, not made up for: run
+        // faster than the game, it would play past the data all the same.
         uint32_t render(int16_t *frames, uint32_t count);
+        // Wait until render() may make something: the EE's clock moved on, or
+        // one of its calls needs time to pass on the IOP. False after `limit`.
+        bool waitForWork(std::chrono::milliseconds limit);
         // The EE's emulated time in 48 kHz samples, reported at each vblank.
         void setGuestClock(uint64_t samples);
         // Samples the IOP has produced so far: how far the game's sound has

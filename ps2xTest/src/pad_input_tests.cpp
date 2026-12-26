@@ -2,6 +2,8 @@
 #include "ps2_stubs.h"
 #include "ps2_syscalls.h"
 #include "Stubs/Pad.h"
+#include "runtime/ps2_pad.h"
+#include "runtime/ps2_pad_host.h"
 
 #include <vector>
 #include <cstdint>
@@ -528,6 +530,32 @@ void register_pad_input_tests()
             ps2_stubs::scePadReqIntToStr(rdram.data(), &ctx, nullptr);
             const char *reqStr = reinterpret_cast<const char *>(rdram.data() + kPadDataAddr + 64);
             t.IsTrue(std::string(reqStr).find("COMPLETE") != std::string::npos, "req string should include COMPLETE");
+        });
+
+        tc.Run("the buttons that open the host's menu do not reach the game", [](TestCase &t)
+               {
+            constexpr uint32_t kIdle = 0x80808080u;
+            PSPadBackend pad;
+            const auto buttons = [&](uint32_t held, uint32_t pressed)
+            {
+                ps2PadPublishHostState(held, pressed, kIdle);
+                uint8_t data[32]{};
+                pad.readState(0, 0, data, sizeof(data));
+                return static_cast<uint16_t>(~(data[2] | (data[3] << 8)));
+            };
+            ps2PadSetMenuButtons(kPadBtnSelect, kPadBtnTriangle | kPadBtnSquare);
+            t.Equals(buttons(kPadBtnTriangle, kPadBtnTriangle), kPadBtnTriangle, "Triangle alone is the game's");
+            buttons(0u, 0u);
+            t.Equals(buttons(kPadBtnSelect | kPadBtnUp, kPadBtnSelect | kPadBtnUp), kPadBtnUp, "Select waits");
+            t.Equals(buttons(kPadBtnSelect | kPadBtnTriangle, kPadBtnTriangle), uint16_t{0}, "the pair is hidden");
+            t.Equals(buttons(kPadBtnTriangle, 0u), uint16_t{0}, "whichever is let go first");
+            t.Equals(buttons(0u, 0u), uint16_t{0}, "and nothing comes after it");
+            buttons(kPadBtnSelect, kPadBtnSelect);
+            t.Equals(buttons(0u, 0u), kPadBtnSelect, "Select alone arrives when it is let go");
+            t.Equals(buttons(0u, 0u), kPadBtnSelect, "and long enough to be seen");
+            ps2PadSetMenuButtons(0u, 0u);
+            t.Equals(buttons(kPadBtnSelect, kPadBtnSelect), kPadBtnSelect, "without a menu it arrives at once");
+            buttons(0u, 0u);
         });
     });
 }

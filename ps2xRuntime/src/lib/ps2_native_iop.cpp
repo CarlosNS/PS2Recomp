@@ -15,6 +15,7 @@
 #include <cstdlib>
 #include <iostream>
 #include <mutex>
+#include <thread>
 #include <vector>
 
 namespace ps2_native_iop
@@ -91,10 +92,11 @@ namespace ps2_native_iop
                 {
                     double average = 1.0, lowest = 1.0;
                     uint64_t starved = 0u;
-                    output->takeStats(average, lowest, starved);
+                    uint32_t cuts = 0u;
+                    output->takeStats(average, lowest, starved, cuts);
                     std::fprintf(stderr, "[audio:stats] following the game's clock: playback rate avg %.3f, lowest %.3f, "
-                                         "%.0f ms faded out for lack of sound\n",
-                                 average, lowest, 1000.0 * static_cast<double>(starved) / 48000.0);
+                                         "%.0f ms faded out for lack of sound, %u cuts in the game's own sound\n",
+                                 average, lowest, 1000.0 * static_cast<double>(starved) / 48000.0, cuts);
                 }
                 *this = AudioStats{};
                 enabled = true;
@@ -124,6 +126,36 @@ namespace ps2_native_iop
         class GuestClockedOutput
         {
         public:
+            // The IOP runs on a thread of its own, as the game's time goes by,
+            // and not when the device asks: a device that wants 85 ms at once
+            // would stop the IOP and then hurry it past the music the game had
+            // given it. Made here, `make` waits for that time at most a moment.
+            void make(ps2x::iop::NativeIop &source)
+            {
+                using namespace std::chrono_literals;
+                const uint32_t queued = m_made.load(std::memory_order_relaxed) -
+                                        m_taken.load(std::memory_order_acquire) + m_waiting.load(std::memory_order_relaxed);
+                if (queued > 3u * m_target)
+                {
+                    // The device is not playing it.
+                    std::this_thread::sleep_for(5ms);
+                    return;
+                }
+                if (!source.waitForWork(20ms))
+                    return;
+                std::array<int16_t, kSlice * 2u> slice;
+                const uint32_t made = source.render(slice.data(), kSlice);
+                uint32_t at = m_made.load(std::memory_order_relaxed);
+                for (uint32_t index = 0; index < made; ++index)
+                {
+                    const uint32_t place = (at + index) % kRing * 2u;
+                    m_ring[place] = slice[index * 2u];
+                    m_ring[place + 1u] = slice[index * 2u + 1u];
+                    listen(slice[index * 2u], slice[index * 2u + 1u]);
+                }
+                m_made.store(at + made, std::memory_order_release);
+            }
+
             GuestClockedOutput()
             {
                 for (uint32_t index = 0; index < kGrain; ++index)
@@ -131,24 +163,18 @@ namespace ps2_native_iop
                         0.5 - 0.5 * std::cos(2.0 * 3.14159265358979323846 * index / kGrain));
             }
 
-            uint32_t fill(ps2x::iop::NativeIop &source, int16_t *out, uint32_t frames)
+            void fill(int16_t *out, uint32_t frames)
             {
-                // Keep about twice the target queued; the IOP gives no more
-                // than the game's clock allows anyway.
-                const uint32_t level = unread();
-                uint32_t made = 0u;
-                if (level < 2u * m_target)
+                const uint32_t taken = m_taken.load(std::memory_order_relaxed);
+                const uint32_t made = std::min(m_made.load(std::memory_order_acquire) - taken, kCapacity - inputFrames());
+                compact();
+                for (uint32_t index = 0; index < made; ++index)
                 {
-                    const uint32_t ask = std::min(2u * m_target - level, kCapacity - inputFrames());
-                    if (ask != 0u)
-                    {
-                        m_scratch.resize(static_cast<size_t>(ask) * 2u);
-                        made = source.render(m_scratch.data(), ask);
-                        compact();
-                        for (uint32_t index = 0; index < made * 2u; ++index)
-                            m_in.push_back(static_cast<float>(m_scratch[index]));
-                    }
+                    const uint32_t place = (taken + index) % kRing * 2u;
+                    m_in.push_back(static_cast<float>(m_ring[place]));
+                    m_in.push_back(static_cast<float>(m_ring[place + 1u]));
                 }
+                m_taken.store(taken + made, std::memory_order_release);
                 // Rate = how fast the IOP has been making sound lately (per
                 // 100 ms, smoothed over about half a second), nudged by how far
                 // the queue is from its target, so tempo drifts with the game
@@ -176,12 +202,14 @@ namespace ps2_native_iop
                 m_rateSum += m_rate;
                 m_minRate = std::min(m_minRate, m_rate);
                 ++m_calls;
-                return made;
+                m_waiting.store(unread(), std::memory_order_relaxed);
             }
 
-            // For the stats line: average and lowest rate, frames with nothing to play.
-            void takeStats(double &average, double &lowest, uint64_t &starved)
+            // For the stats line: average and lowest rate, frames with nothing
+            // to play, and cuts in what the game itself was playing.
+            void takeStats(double &average, double &lowest, uint64_t &starved, uint32_t &cuts)
             {
+                cuts = m_cuts.exchange(0u, std::memory_order_relaxed);
                 average = m_calls ? m_rateSum / static_cast<double>(m_calls) : 1.0;
                 lowest = m_calls ? m_minRate : 1.0;
                 starved = m_starvedFrames;
@@ -204,6 +232,8 @@ namespace ps2_native_iop
                 return static_cast<uint32_t>(std::clamp(ms, 40, 300)) * 48u;
             }();
             static constexpr uint32_t kCapacity = 32768u;
+            static constexpr uint32_t kSlice = 240u;           // 5 ms: what the IOP is held for
+            static constexpr uint32_t kRing = 65536u;          // frames, a power of two
             static constexpr double kMinRate = 0.5, kMaxRate = 1.03;
 
             uint32_t inputFrames() const { return static_cast<uint32_t>(m_in.size() / 2u - m_start); }
@@ -337,6 +367,30 @@ namespace ps2_native_iop
                     drop(static_cast<uint32_t>(keepFrom) - 1u);
             }
 
+            // A sound that stops from one sample to the next, and comes back the
+            // same way within 0.1 s: the game's music without data to play.
+            void listen(int left, int right)
+            {
+                const int loud = std::abs(left) + std::abs(right);
+                if (loud == 0)
+                {
+                    ++m_silence;
+                    return;
+                }
+                if (m_silence >= 480u && m_silence <= 4800u && m_before > 100)
+                    m_cuts.fetch_add(1u, std::memory_order_relaxed);
+                m_silence = 0u;
+                m_before = loud;
+            }
+
+            // From make() to fill(), each on its thread.
+            std::vector<int16_t> m_ring = std::vector<int16_t>(kRing * 2u);
+            std::atomic<uint32_t> m_made{0u}, m_taken{0u};
+            std::atomic<uint32_t> m_waiting{0u};               // taken and not played yet
+            std::atomic<uint32_t> m_cuts{0u};
+            uint32_t m_silence = 0u;
+            int m_before = 0;
+
             std::vector<float> m_in;
             uint32_t m_start = 0u;
             std::vector<int16_t> m_scratch;
@@ -353,6 +407,22 @@ namespace ps2_native_iop
         };
         GuestClockedOutput g_output;
 
+        std::thread g_maker;
+        std::atomic<bool> g_making{false};
+
+        void makeSound(ps2x::iop::NativeIop &source)
+        {
+            // Its name in PS2X_THREADS is the device thread's: both must be on time.
+            ThreadNaming::SetCurrentThreadName("Sound");
+            while (g_making.load(std::memory_order_acquire))
+            {
+                if (g_guestClocked.load(std::memory_order_acquire))
+                    g_output.make(source);
+                else
+                    std::this_thread::sleep_for(std::chrono::milliseconds(5));
+            }
+        }
+
         void fill(void *buffer, unsigned int frames)
         {
             // The device's own thread. With a name PS2X_THREADS can put it
@@ -368,7 +438,7 @@ namespace ps2_native_iop
             if (ps2x::iop::NativeIop *source = g_source.load(std::memory_order_acquire))
             {
                 if (g_guestClocked.load(std::memory_order_acquire))
-                    g_output.fill(*source, pcm, frames);
+                    g_output.fill(pcm, frames);
                 else
                     source->render(pcm, frames);
             }
@@ -454,6 +524,8 @@ namespace ps2_native_iop
             return;
         }
         g_source.store(native, std::memory_order_release);
+        g_making.store(true, std::memory_order_release);
+        g_maker = std::thread([native] { makeSound(*native); });
         SetAudioStreamCallback(g_stream, &fill);
         SetAudioStreamVolume(g_stream, g_volume);
         PlayAudioStream(g_stream);
@@ -473,6 +545,9 @@ namespace ps2_native_iop
             return;
         // Unloading takes the mixer lock, so no callback is running after it.
         UnloadAudioStream(g_stream);
+        g_making.store(false, std::memory_order_release);
+        if (g_maker.joinable())
+            g_maker.join();
         g_source.store(nullptr, std::memory_order_release);
         g_streaming = false;
 #endif

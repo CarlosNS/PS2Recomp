@@ -55,6 +55,10 @@ namespace
     uint32_t g_hostSticks = kPadStickNeutral;
     uint32_t g_hidden = 0u; // buttons the game must not see until released
     std::atomic<bool> g_captured{false};
+    std::atomic<uint32_t> g_menuButton{0u}, g_menuOthers{0u}; // see ps2PadSetMenuButtons
+    bool g_menuButtonDown = false, g_menuButtonUsed = false;
+    uint64_t g_menuButtonUntilMs = 0u;       // shown to the game until then
+    constexpr uint64_t kMenuButtonMs = 120u; // a game may look only every other field
 
     struct KeyBinding
     {
@@ -372,6 +376,26 @@ namespace
         {
             g_hidden &= g_hostHeld;
         }
+        if (const uint32_t button = g_menuButton.load(); button != 0u)
+        {
+            const uint32_t others = g_hostHeld & g_menuOthers.load();
+            const bool down = (g_hostHeld & button) != 0u;
+            if (down)
+            {
+                g_menuButtonUsed = (g_menuButtonDown && g_menuButtonUsed) || others != 0u || g_captured.load();
+                g_hidden |= button | others;
+            }
+            else if (g_menuButtonDown && !g_menuButtonUsed && !g_captured.load())
+            {
+                g_menuButtonUntilMs = nowMs() + kMenuButtonMs;
+                pressed |= button;
+            }
+            g_menuButtonDown = down;
+            if (g_captured.load())
+                g_menuButtonUntilMs = 0u;
+            else if (!down && nowMs() < g_menuButtonUntilMs)
+                held |= button;
+        }
         held &= ~g_hidden;
         pressed &= ~g_hidden;
         g_held.store(held);
@@ -416,6 +440,12 @@ uint32_t ps2PadHostSticks()
 void ps2PadSetCaptured(bool captured)
 {
     g_captured.store(captured);
+}
+
+void ps2PadSetMenuButtons(uint32_t button, uint32_t others)
+{
+    g_menuButton.store(button);
+    g_menuOthers.store(others);
 }
 
 void ps2PadSetGuestFrame(uint64_t frame)

@@ -4,6 +4,7 @@
 #include <cmath>
 #include <cstring>
 #include <bit>
+#include <limits>
 #if defined(_MSC_VER)
 #include <intrin.h>
 #elif defined(USE_SSE2NEON)
@@ -659,12 +660,34 @@ inline __m128i ps2_u64_to_epi64_pair(uint64_t value)
 #define PS2_PMFHL_SH(hi, lo) _mm_shufflehi_epi16(_mm_shufflelo_epi16(_mm_packs_epi32(ps2_u64_to_epi64_pair(lo), ps2_u64_to_epi64_pair(hi)), _MM_SHUFFLE(3, 1, 2, 0)), _MM_SHUFFLE(3, 1, 2, 0))
 
 // FPU (COP1) operations
+
+// The R5900 has neither infinities nor NaNs. A division by zero, or one too
+// large, gives the largest number with the sign of the quotient, 0/0 included,
+// and that number times zero is zero. The host's infinity times zero is a NaN,
+// which spreads to all that is computed from it, such as a whole camera.
+static inline float Ps2FpuDiv(R5900Context *ctx, float dividend, float divisor)
+{
+    const float quotient = dividend / divisor;
+    if (std::fabs(quotient) <= std::numeric_limits<float>::max()) [[likely]]
+        return quotient;
+    if (divisor == 0.0f)
+        ctx->fcr31 |= 0x100000; // DZ flag
+    return std::signbit(dividend) != std::signbit(divisor) ? -std::numeric_limits<float>::max()
+                                                           : std::numeric_limits<float>::max();
+}
+
+// The root of a negative number is that of its absolute value.
+static inline float Ps2FpuSqrt(float value)
+{
+    return sqrtf(value < 0.0f ? -value : value);
+}
+
 #define FPU_SET_ACC(ctx, res) (ctx->f_acc = res)
 #define FPU_ADD_S(a, b) ((float)(a) + (float)(b))
 #define FPU_SUB_S(a, b) ((float)(a) - (float)(b))
 #define FPU_MUL_S(a, b) ((float)(a) * (float)(b))
-#define FPU_DIV_S(a, b) ((float)(a) / (float)(b))
-#define FPU_SQRT_S(a) sqrtf((float)(a))
+#define FPU_DIV_S(ctx, a, b) Ps2FpuDiv(ctx, (float)(a), (float)(b))
+#define FPU_SQRT_S(a) Ps2FpuSqrt((float)(a))
 #define FPU_ABS_S(a) fabsf((float)(a))
 #define FPU_MOV_S(a) ((float)(a))
 #define FPU_NEG_S(a) (-(float)(a))

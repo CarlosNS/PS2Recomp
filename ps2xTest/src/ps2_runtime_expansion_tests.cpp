@@ -368,6 +368,25 @@ void register_ps2_runtime_expansion_tests()
             }
         });
 
+        tc.Run("the FPU divides by zero and takes roots without infinities or NaNs", [](TestCase &t)
+        {
+            // Dragon Quest VIII finds the height of a wall's plane this way: its
+            // camera was lost for good when 1/0 * 0 gave a NaN instead of 0.
+            R5900Context ctx{};
+            const float largest = std::numeric_limits<float>::max();
+            t.Equals(FPU_DIV_S(&ctx, 6.0f, 3.0f), 2.0f, "a plain division is the host's");
+            t.Equals(ctx.fcr31 & 0x100000u, 0u, "a plain division leaves the DZ flag alone");
+            t.Equals(FPU_DIV_S(&ctx, 1.0f, 0.0f), largest, "1/0 gives the largest number");
+            t.IsTrue((ctx.fcr31 & 0x100000u) != 0u, "a division by zero sets the DZ flag");
+            t.Equals(FPU_DIV_S(&ctx, -1.0f, 0.0f), -largest, "-1/0 gives its negative");
+            t.Equals(FPU_DIV_S(&ctx, 1.0f, -0.0f), -largest, "the sign of the zero counts");
+            t.Equals(FPU_DIV_S(&ctx, 0.0f, 0.0f), largest, "0/0 gives the largest number too");
+            t.Equals(FPU_DIV_S(&ctx, 1e30f, 1e-30f), largest, "a quotient too large stays finite");
+            t.Equals(FPU_MUL_S(FPU_DIV_S(&ctx, 1.0f, 0.0f), 0.0f), 0.0f, "and times zero it is zero");
+            t.Equals(FPU_SQRT_S(9.0f), 3.0f, "a plain root is the host's");
+            t.Equals(FPU_SQRT_S(-9.0f), 3.0f, "the root of a negative number is that of its absolute value");
+        });
+
         tc.Run("lookupFunction rejects internal resume PCs without exact registration", [](TestCase &t)
         {
             PS2Runtime runtime;

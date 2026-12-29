@@ -755,6 +755,33 @@ void register_code_generator_tests()
                  "multiple resume pcs should register to the same owner wrapper");
     });
 
+    tc.Run("a resume entry shared by overlapping owners goes to the nearest one", [](TestCase &t) {
+        // Enough owners that a hash table's order would not be the sorted one by luck.
+        std::vector<Function> owners;
+        std::unordered_map<uint32_t, std::string> names;
+        std::unordered_map<uint32_t, std::vector<uint32_t>> targets;
+        for (uint32_t start = 0x7000u; start < 0x7100u; start += 0x1Cu)
+        {
+            Function func;
+            func.name = "owner";
+            func.start = start;
+            func.end = 0x7200u;
+            func.isRecompiled = true;
+            func.isStub = false;
+            owners.push_back(func);
+            names[start] = "owner_" + std::to_string(owners.size());
+            targets[start] = {0x7180u};
+        }
+
+        CodeGenerator gen({}, {});
+        gen.setRenamedFunctions(names);
+        gen.setResumeEntryTargets(targets);
+
+        const std::string registration = gen.generateFunctionRegistration(owners, {});
+        t.IsTrue(registration.find("= owner_" + std::to_string(owners.size()) + "; // 0x7180") != std::string::npos,
+                 "the owner with the last start should get the shared resume pc");
+    });
+
     tc.Run("external mid-function entry can register to the owner wrapper", [](TestCase &t) {
         Function caller;
         caller.name = "caller";

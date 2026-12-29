@@ -7,6 +7,8 @@
 
 #include "runtime/gs/gif_segment.h"
 
+class GS;
+
 enum class GifPathId : uint8_t
 {
     Path1 = 1,
@@ -34,7 +36,16 @@ public:
     GifArbiter() = default;
     explicit GifArbiter(ProcessPacketFn processFn);
 
-    void setProcessPacketFn(ProcessPacketFn fn) { m_processFn = std::move(fn); }
+    void setProcessPacketFn(ProcessPacketFn fn)
+    {
+        m_processFn = std::move(fn);
+        m_directGs = nullptr;
+    }
+    // The GS whose processGIFPacket() is all that the packet function does.
+    void setDirectGs(GS *gs) { m_directGs = gs; }
+    // It, for a packet that nothing queued goes before; null when the packet
+    // has to go through submit().
+    GS *directGs() const { return m_queue.empty() ? m_directGs : nullptr; }
     void setProcessSegmentsFn(ProcessSegmentsFn fn) { m_processSegmentsFn = std::move(fn); }
 
     void submit(GifPathId pathId, const uint8_t *data, uint32_t sizeBytes, bool path2DirectHl = false);
@@ -82,6 +93,7 @@ public:
 
 private:
     ProcessPacketFn m_processFn;
+    GS *m_directGs = nullptr;
     ProcessSegmentsFn m_processSegmentsFn;
     std::vector<std::vector<GifSegment>> m_spareSegmentLists;
     std::vector<GifArbiterPacket> m_queue;

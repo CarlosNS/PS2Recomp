@@ -61,6 +61,8 @@ class CompileVuStaticTests(unittest.TestCase):
             self.assertEqual(result.returncode, 0, result.stderr)
             self.assertIn("1 of 1 programs", result.stdout)
             self.assertRegex(text, r"if \(taken\) goto \w+;")
+            # Two rounds before it goes back.
+            self.assertRegex(text, r"\nif \(taken\) \{\n\{\n")
             self.assertIn("goto ended;", text)
             self.assertNotIn("goto left;", text)
 

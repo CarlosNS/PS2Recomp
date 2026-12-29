@@ -67,13 +67,13 @@ namespace
     // several times faster, since rasterising is nearly all of the cost.
     // Transfers still run, so textures uploaded early are there when drawing
     // starts.
+    const uint64_t g_drawFromVsync = [] {
+        const char *value = std::getenv("DQ8_GS_DRAW_FROM_VSYNC");
+        return value ? std::strtoull(value, nullptr, 10) : 0ull;
+    }();
     bool drawsSuppressed(const GSRegisters &regs)
     {
-        static const uint64_t fromVsync = [] {
-            const char *value = std::getenv("DQ8_GS_DRAW_FROM_VSYNC");
-            return value ? std::strtoull(value, nullptr, 10) : 0ull;
-        }();
-        return fromVsync != 0u && regs.vsyncTick.load(std::memory_order_relaxed) < fromVsync;
+        return g_drawFromVsync != 0u && regs.vsyncTick.load(std::memory_order_relaxed) < g_drawFromVsync;
     }
 
     // Those that say something of the next vertices only.
@@ -133,6 +133,11 @@ namespace
         bool known[0x60] = {};
 
         void forget() { of = nullptr; }
+        // Whether it is there. Those that are not kept here never are.
+        bool has(const GS *gs, uint8_t regAddr, uint64_t value) const
+        {
+            return regAddr < std::size(known) && of == gs && known[regAddr] && values[regAddr] == value;
+        }
         // Whether it was there; it is now.
         bool again(const GS *gs, uint8_t regAddr, uint64_t value)
         {
@@ -1176,163 +1181,230 @@ std::atomic<bool> g_gsFrontendTiming{false};
 std::atomic<uint64_t> g_gsUploadNativeNanos{0};
 std::atomic<uint64_t> g_gsUploadNativeCount{0};
 
+namespace
+{
+    // The tag that tryProcessNativeImageUploadPacket() wants first.
+    bool startsImageUpload(const uint8_t *data)
+    {
+        return (loadLE64(data) & (0x7FFFu | 3ull << 58u | 15ull << 60u)) == (4u | 1ull << 60u);
+    }
+}
+
+// VU1 sends thousands of small packets for each picture, hence the care: what
+// they are made of is here, the rest in processGIFTag().
 void GS::processGIFPacket(const uint8_t *data, uint32_t sizeBytes)
 {
-    struct PacketTimer
+    if (g_gsFrontendTiming.load(std::memory_order_relaxed)) [[unlikely]]
     {
-        bool timed = g_gsFrontendTiming.load(std::memory_order_relaxed);
-        std::chrono::steady_clock::time_point start =
-            timed ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
-        ~PacketTimer()
-        {
-            if (!timed)
-                return;
-            g_gsFrontendPacketNanos.fetch_add(
-                static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(
-                                          std::chrono::steady_clock::now() - start)
-                                          .count()),
-                std::memory_order_relaxed);
-            g_gsFrontendPacketCount.fetch_add(1, std::memory_order_relaxed);
-        }
-    } packetTimer;
+        const auto start = std::chrono::steady_clock::now();
+        processGIFTags(data, sizeBytes);
+        g_gsFrontendPacketNanos.fetch_add(
+            static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(
+                                      std::chrono::steady_clock::now() - start)
+                                      .count()),
+            std::memory_order_relaxed);
+        g_gsFrontendPacketCount.fetch_add(1, std::memory_order_relaxed);
+        return;
+    }
+    processGIFTags(data, sizeBytes);
+}
 
+inline void GS::processGIFTags(const uint8_t *data, uint32_t sizeBytes)
+{
     const GSStateHold stateHold;
     const GSStateHold::Lock lock(m_stateMutex);
     if (!data || sizeBytes < 16 || !m_backend)
         return;
+    const bool plain = m_debugHistoryPaused;
     // One in four of a town: a strip that VU1 clipped whole, a tag without data.
-    if (sizeBytes == 16u && m_debugHistoryPaused && (loadLE64(data) & (0x7FFFu | 1ull << 46u)) == 0u)
+    if (sizeBytes == 16u && plain && (loadLE64(data) & (0x7FFFu | 1ull << 46u)) == 0u)
     {
         m_curQ = 1.0f;
         return;
     }
     const GSSubmissionHold hold;
 
-    if (sizeBytes >= 96u && tryProcessNativeImageUploadPacket(data, sizeBytes))
+    if (sizeBytes >= 96u && startsImageUpload(data) && tryProcessNativeImageUploadPacket(data, sizeBytes)) [[unlikely]]
         return;
-
-    PS2_IF_AGRESSIVE_LOGS({
-        const uint32_t packetIndex = s_debugGifPacketCount.fetch_add(1, std::memory_order_relaxed);
-        if (packetIndex < 48u)
-        {
-            const uint64_t tagLo = loadLE64(data);
-            const uint32_t nloop = static_cast<uint32_t>(tagLo & 0x7FFFu);
-            const uint8_t flg = static_cast<uint8_t>((tagLo >> 58) & 0x3u);
-            uint32_t nreg = static_cast<uint32_t>((tagLo >> 60) & 0xFu);
-            if (nreg == 0u)
-                nreg = 16u;
-            RUNTIME_LOG("[gs:gif] idx=" << packetIndex
-                                        << " size=" << sizeBytes
-                                        << " nloop=" << nloop
-                                        << " flg=" << static_cast<uint32_t>(flg)
-                                        << " nreg=" << nreg
-                                        << " ctx0fbp=" << m_ctx[0].frame.fbp
-                                        << " ctx1fbp=" << m_ctx[1].frame.fbp
-                                        << std::endl);
-        }
-    });
 
     uint32_t offset = 0;
     while (offset + 16 <= sizeBytes)
     {
-        uint64_t tagLo = loadLE64(data + offset);
-        uint64_t tagHi = loadLE64(data + offset + 8);
-        offset += 16;
-
-        m_curQ = 1.0f;
-
-        uint32_t nloop = static_cast<uint32_t>(tagLo & 0x7FFF);
-        uint8_t flg = static_cast<uint8_t>((tagLo >> 58) & 0x3);
-        uint32_t nreg = static_cast<uint32_t>((tagLo >> 60) & 0xF);
-        if (nreg == 0)
-            nreg = 16;
-
-        if (!m_debugHistoryPaused)
-            recordGifTagDebugEventUnlocked(sizeBytes, nloop, flg, nreg);
-
-        bool pre = ((tagLo >> 46) & 1) != 0;
-        if (pre)
+        const uint64_t tagLo = loadLE64(data + offset);
+        const uint64_t tagHi = loadLE64(data + offset + 8);
+        const uint32_t nloop = static_cast<uint32_t>(tagLo & 0x7FFFu);
+        // PACKED, without PRE.
+        if (plain && (tagLo & (3ull << 58u | 1ull << 46u)) == 0u) [[likely]]
         {
-            writeRegisterUnlocked(GS_REG_PRIM, (tagLo >> 47) & 0x7FF);
-        }
-
-        // The clipped strips of VU1 leave a tag without data; a register or two
-        // come before most strips.
-        if (nloop == 0u)
-            continue;
-        if (flg == GIF_FMT_PACKED && nreg <= 2u && ((tagHi & 0xFu) == 0xEu || (nreg == 2u && (tagHi & 0xFFu) == 0xE0u)))
-        {
-            for (uint32_t loop = 0u; loop < nloop; ++loop)
-                for (uint32_t r = 0u; r < nreg; ++r, offset += 16u)
+            const uint32_t nreg = static_cast<uint32_t>(tagLo >> 60u);
+            if (nloop == 0u)
+            {
+                m_curQ = 1.0f;
+                offset += 16u;
+                continue;
+            }
+            // Texture, colour and position, whole.
+            const uint32_t registers = static_cast<uint32_t>(tagHi) & 0xFFFu;
+            if (nreg == 3u && (registers == 0x412u || registers == 0x512u) && nloop * 48u <= sizeBytes - offset - 16u)
+            {
+                const uint8_t regs[3] = {2u, 1u, static_cast<uint8_t>(registers >> 8u)};
+                if (takesPackedVertices(regs, 3u))
                 {
+                    m_curQ = 1.0f;
+                    packedVertices(data + offset + 16u, nloop * 3u, regs, 3u);
+                    offset += 16u + nloop * 48u;
+                    continue;
+                }
+            }
+            // A register or two before most strips, nearly always as they were.
+            if ((nreg == 1u && (tagHi & 0xFu) == 0xEu) || (nreg == 2u && (tagHi & 0xFFu) == 0xE0u))
+            {
+                m_curQ = 1.0f;
+                offset += 16u;
+                for (uint32_t loop = 0u; loop < nloop; ++loop)
+                {
+                    if (nreg == 2u)
+                    {
+                        if (offset + 16u > sizeBytes)
+                            return;
+                        writeRegisterQuick(GS_REG_PRIM, loadLE64(data + offset) & 0x7FFu);
+                        offset += 16u;
+                    }
                     if (offset + 16u > sizeBytes)
                         return;
-                    const uint32_t reg = static_cast<uint32_t>(tagHi >> (r * 4u)) & 0xFu;
-                    if (reg == 0xEu) // A+D
-                        writeRegisterUnlocked(data[offset + 8u], loadLE64(data + offset));
-                    else if (reg == 0u)
-                        writeRegisterUnlocked(GS_REG_PRIM, loadLE64(data + offset) & 0x7FFu);
-                    else
-                        writeRegisterPacked(static_cast<uint8_t>(reg), loadLE64(data + offset), loadLE64(data + offset + 8u));
+                    writeRegisterQuick(data[offset + 8u], loadLE64(data + offset));
+                    offset += 16u;
                 }
-            continue;
+                continue;
+            }
         }
+        if (!processGIFTag(data, offset, sizeBytes))
+            return;
+    }
+}
 
-        uint8_t regs[16];
+// writeRegisterUnlocked(), with what brings nothing new here.
+inline void GS::writeRegisterQuick(uint8_t regAddr, uint64_t value)
+{
+    if (m_debugHistoryPaused && g_lastWrites.has(this, regAddr, value))
+    {
+        if (regAddr == GS_REG_PRIM)
+            samePrimAgain();
+        return;
+    }
+    writeRegisterUnlocked(regAddr, value);
+}
+
+inline void GS::samePrimAgain()
+{
+    m_vtxCount = 0;
+    m_vtxIndex = 0;
+    if (m_sent != Sent::Nothing)
+        m_sent = cornersOf(m_prim.type) != 0u ? Sent::Primitive : Sent::Nothing;
+}
+
+// The tag at `offset` and its data, whatever they are; false when they end
+// before they should.
+[[gnu::noinline]] bool GS::processGIFTag(const uint8_t *data, uint32_t &offset, uint32_t sizeBytes)
+{
+    uint64_t tagLo = loadLE64(data + offset);
+    uint64_t tagHi = loadLE64(data + offset + 8);
+    offset += 16;
+
+    m_curQ = 1.0f;
+
+    uint32_t nloop = static_cast<uint32_t>(tagLo & 0x7FFF);
+    uint8_t flg = static_cast<uint8_t>((tagLo >> 58) & 0x3);
+    uint32_t nreg = static_cast<uint32_t>((tagLo >> 60) & 0xF);
+    if (nreg == 0)
+        nreg = 16;
+
+    if (!m_debugHistoryPaused)
+        recordGifTagDebugEventUnlocked(sizeBytes, nloop, flg, nreg);
+
+    bool pre = ((tagLo >> 46) & 1) != 0;
+    if (pre)
+    {
+        writeRegisterUnlocked(GS_REG_PRIM, (tagLo >> 47) & 0x7FF);
+    }
+
+    // The clipped strips of VU1 leave a tag without data; a register or two
+    // come before most strips.
+    if (nloop == 0u)
+        return true;
+    if (flg == GIF_FMT_PACKED && nreg <= 2u && ((tagHi & 0xFu) == 0xEu || (nreg == 2u && (tagHi & 0xFFu) == 0xE0u)))
+    {
+        for (uint32_t loop = 0u; loop < nloop; ++loop)
+            for (uint32_t r = 0u; r < nreg; ++r, offset += 16u)
+            {
+                if (offset + 16u > sizeBytes)
+                    return false;
+                const uint32_t reg = static_cast<uint32_t>(tagHi >> (r * 4u)) & 0xFu;
+                if (reg == 0xEu) // A+D
+                    writeRegisterUnlocked(data[offset + 8u], loadLE64(data + offset));
+                else if (reg == 0u)
+                    writeRegisterUnlocked(GS_REG_PRIM, loadLE64(data + offset) & 0x7FFu);
+                else
+                    writeRegisterPacked(static_cast<uint8_t>(reg), loadLE64(data + offset), loadLE64(data + offset + 8u));
+            }
+        return true;
+    }
+
+    uint8_t regs[16];
 #if defined(__clang__)
 #pragma clang loop vectorize(disable) unroll(disable)
 #endif
-        for (uint32_t i = 0; i < nreg; ++i)
-            regs[i] = static_cast<uint8_t>((tagHi >> (i * 4)) & 0xF);
+    for (uint32_t i = 0; i < nreg; ++i)
+        regs[i] = static_cast<uint8_t>((tagHi >> (i * 4)) & 0xF);
 
-        if (flg == GIF_FMT_PACKED)
+    if (flg == GIF_FMT_PACKED)
+    {
+        const uint32_t whole = std::min(nloop * nreg, (sizeBytes - offset) / 16u);
+        if (whole > 1u && takesPackedVertices(regs, nreg))
         {
-            const uint32_t whole = std::min(nloop * nreg, (sizeBytes - offset) / 16u);
-            if (whole > 1u && takesPackedVertices(regs, nreg))
-            {
-                packedVertices(data + offset, whole, regs, nreg);
-                offset += whole * 16u;
-                if (whole != nloop * nreg)
-                    return;
-                continue;
-            }
-            for (uint32_t loop = 0; loop < nloop; ++loop)
-            {
-                for (uint32_t r = 0; r < nreg; ++r)
-                {
-                    if (offset + 16 > sizeBytes)
-                        return;
-                    uint64_t lo = loadLE64(data + offset);
-                    uint64_t hi = loadLE64(data + offset + 8);
-                    offset += 16;
-                    writeRegisterPacked(regs[r], lo, hi);
-                }
-            }
+            packedVertices(data + offset, whole, regs, nreg);
+            offset += whole * 16u;
+            if (whole != nloop * nreg)
+                return false;
+            return true;
         }
-        else if (flg == GIF_FMT_REGLIST)
+        for (uint32_t loop = 0; loop < nloop; ++loop)
         {
-            for (uint32_t loop = 0; loop < nloop; ++loop)
+            for (uint32_t r = 0; r < nreg; ++r)
             {
-                for (uint32_t r = 0; r < nreg; ++r)
-                {
-                    if (offset + 8 > sizeBytes)
-                        return;
-                    writeRegisterUnlocked(regs[r], loadLE64(data + offset));
-                    offset += 8;
-                }
+                if (offset + 16 > sizeBytes)
+                    return false;
+                uint64_t lo = loadLE64(data + offset);
+                uint64_t hi = loadLE64(data + offset + 8);
+                offset += 16;
+                writeRegisterPacked(regs[r], lo, hi);
             }
-            if ((nloop * nreg) & 1)
-                offset += 8;
-        }
-        else if (flg == GIF_FMT_IMAGE)
-        {
-            uint32_t imageBytes = nloop * 16;
-            if (offset + imageBytes > sizeBytes)
-                imageBytes = sizeBytes - offset;
-            processImageData(data + offset, imageBytes);
-            offset += imageBytes;
         }
     }
+    else if (flg == GIF_FMT_REGLIST)
+    {
+        for (uint32_t loop = 0; loop < nloop; ++loop)
+        {
+            for (uint32_t r = 0; r < nreg; ++r)
+            {
+                if (offset + 8 > sizeBytes)
+                    return false;
+                writeRegisterUnlocked(regs[r], loadLE64(data + offset));
+                offset += 8;
+            }
+        }
+        if ((nloop * nreg) & 1)
+            offset += 8;
+    }
+    else if (flg == GIF_FMT_IMAGE)
+    {
+        uint32_t imageBytes = nloop * 16;
+        if (offset + imageBytes > sizeBytes)
+            imageBytes = sizeBytes - offset;
+        processImageData(data + offset, imageBytes);
+        offset += imageBytes;
+    }
+    return true;
 }
 
 namespace
@@ -1893,12 +1965,8 @@ void GS::writeRegisterUnlocked(uint8_t regAddr, uint64_t value)
     if (g_compareState && m_debugHistoryPaused && (stateRegister || regAddr == GS_REG_PRIM) &&
         g_lastWrites.again(this, regAddr, value))
     {
-        if (regAddr != GS_REG_PRIM)
-            return;
-        m_vtxCount = 0;
-        m_vtxIndex = 0;
-        if (m_sent != Sent::Nothing)
-            m_sent = cornersOf(m_prim.type) != 0u ? Sent::Primitive : Sent::Nothing;
+        if (regAddr == GS_REG_PRIM)
+            samePrimAgain();
         return;
     }
 
@@ -2554,6 +2622,12 @@ namespace
         return space;
     }
 
+    // PS2X_PACKED_VERTICES=0: one register at a time, to compare.
+    const bool g_verticesOneByOne = [] {
+        const char *value = std::getenv("PS2X_PACKED_VERTICES");
+        return value && std::strcmp(value, "0") == 0;
+    }();
+
     inline float texturedQ(float q)
     {
         return q == 0.0f ? 1.0f : q;
@@ -2604,9 +2678,9 @@ namespace
     template <Shape shape>
     struct VertexWriter
     {
-        GSVertex *const vertices;
-        uint32_t *const firsts;
-        const uint32_t base, corners;
+        GSVertex *vertices;
+        uint32_t *firsts;
+        uint32_t base, corners;
         uint32_t held;       // written
         uint32_t start = 0u; // of the primitive under way
         uint32_t primitives = 0u;
@@ -2659,21 +2733,59 @@ namespace
                 to[i - start] = vertices[i];
             return held - start;
         }
+        // `count` vertices of three quadwords. On a copy that no one else sees,
+        // which stays in registers.
+        template <bool Fogged>
+        void write(const uint8_t *from, uint32_t count, uint32_t uv, uint8_t fog)
+        {
+            VertexWriter mine = *this;
+            const uint8_t *const end = from + count * 48u;
+            // Each vertex of a strip ends a primitive, but for the first ones.
+            for (; from != end && (shape != Shape::Strip || mine.held - mine.start + 1u < mine.corners); from += 48u)
+            {
+#if defined(__GNUC__)
+                __builtin_prefetch(from + 192u);
+#endif
+                writeVertex<Fogged>(mine.next(), from, uv, fog);
+                mine.done((from[45] & 0x80u) == 0u);
+            }
+            if (shape == Shape::Strip && from != end)
+            {
+                GSVertex *to = mine.vertices + mine.held;
+                uint32_t *first = mine.firsts + mine.primitives;
+                uint32_t index = mine.base + mine.start;
+                const uint32_t more = static_cast<uint32_t>(end - from) / 48u;
+                uint32_t drawn;
+                do
+                {
+#if defined(__GNUC__)
+                    __builtin_prefetch(from + 192u);
+                    __builtin_prefetch(to + 4, 1);
+#endif
+                    writeVertex<Fogged>(*to++, from, uv, fog);
+                    drawn = (from[45] >> 7u) ^ 1u;
+                    *first = index++;
+                    first += drawn;
+                    from += 48u;
+                } while (from != end);
+                mine.held += more;
+                mine.start += more;
+                mine.primitives = static_cast<uint32_t>(first - mine.firsts);
+                mine.lastDrawn = drawn != 0u;
+            }
+            *this = mine;
+        }
         // One after the last vertex of a primitive.
         uint32_t used() const { return primitives == 0u ? 0u : firsts[primitives - 1u] - base + corners; }
     };
+
 }
 
 // Whether packedVertices() can take a tag with these registers: vertices of
 // triangles or lines, and nothing that has a say beyond them.
-// PS2X_PACKED_VERTICES=0: one register at a time, to compare.
 bool GS::takesPackedVertices(const uint8_t *regs, uint32_t nreg) const
 {
-    static const bool off = [] {
-        const char *value = std::getenv("PS2X_PACKED_VERTICES");
-        return value && std::strcmp(value, "0") == 0;
-    }();
-    if (off || !m_debugHistoryPaused || cornersOf(m_prim.type) == 0u)
+    if (g_verticesOneByOne || !m_debugHistoryPaused || cornersOf(m_prim.type) == 0u)
         return false;
     for (uint32_t r = 0u; r < nreg; ++r)
         if (regs[r] == 0u || regs[r] > 5u)
@@ -2717,22 +2829,11 @@ void GS::packedVertices(const uint8_t *data, uint32_t count, const uint8_t *regs
                 {
                     const uint32_t uv = static_cast<uint32_t>(m_curU) | static_cast<uint32_t>(m_curV) << 16u;
                     const uint8_t fog = m_curFog;
-                    const auto all = [&]<bool Fogged>() {
-                        const uint8_t *from = data;
-                        for (const uint8_t *const end = from + most * 48u; from != end; from += 48u)
-                        {
-#if defined(__GNUC__)
-                            __builtin_prefetch(from + 192u);
-#endif
-                            writeVertex<Fogged>(out.next(), from, uv, fog);
-                            out.done((from[45] & 0x80u) == 0u);
-                        }
-                        data = from;
-                    };
                     if (regs[2] == 4u)
-                        all.template operator()<true>();
+                        out.template write<true>(data, most, uv, fog);
                     else
-                        all.template operator()<false>();
+                        out.template write<false>(data, most, uv, fog);
+                    data += most * 48u;
                     // The last one leaves its texture and colour behind.
                     data -= 48u;
                     float stq[3];
@@ -2800,6 +2901,12 @@ void GS::packedVertices(const uint8_t *data, uint32_t count, const uint8_t *regs
         }
     }
 
+    packedVerticesApart(data, count, regs, nreg);
+}
+
+// Gathered here before they go to the backend.
+[[gnu::noinline]] void GS::packedVerticesApart(const uint8_t *data, uint32_t count, const uint8_t *regs, uint32_t nreg)
+{
     constexpr uint32_t kMost = 96u;
     // Not set to anything first: that took longer than most packets, which
     // hold five vertices.

@@ -36,6 +36,16 @@ namespace
 {
     constexpr uint8_t kGifFmtImage = 2u;
 
+    // Asks for the data that comes next while there is something else to do: it
+    // was written by another core, in memory not touched since the last picture.
+    // Past the end of the data it is harmless.
+    template <uint32_t Lines>
+    inline void prefetchAhead(const uint8_t *from)
+    {
+        for (uint32_t line = 0; line < Lines; ++line)
+            __builtin_prefetch(from + line * 64u);
+    }
+
     uint32_t gifImageQwcFromTag(const uint8_t *data, uint32_t sizeBytes)
     {
         if (!data || sizeBytes < 16u)
@@ -514,6 +524,7 @@ void PS2Memory::processVIF1Data(const uint8_t *data, uint32_t sizeBytes)
             {
                 vif1_regs.code = cmd;
                 vif1_regs.num = (cmd >> 16) & 0xFFu;
+                prefetchAhead<2u>(data + pos + std::max(bytes, 128u));
                 const uint32_t address = (cmd & 0x8000u) != 0u ? cmd + vif1_regs.tops : cmd;
                 kUnpackRuns[(cmd >> 14) & 1u][format](m_vu1Data, data + pos, kUnpackBytes[format], count, address & 0x3FFu,
                                                       std::max(1u, vif1_regs.cycle & 0xFFu), 1u);
@@ -611,6 +622,7 @@ void PS2Memory::processVIF1Data(const uint8_t *data, uint32_t sizeBytes)
                 vif1_regs.tops = (vif1_regs.base + vif1_regs.ofst) & 0x3FFu;
             vif1_regs.stat ^= (1u << 7); // toggle DBF
 
+            prefetchAhead<6u>(data + pos);
             if (m_vu1MscalCallback)
                 m_vu1MscalCallback(startPC, runTop, runItop);
             continue;
@@ -629,6 +641,7 @@ void PS2Memory::processVIF1Data(const uint8_t *data, uint32_t sizeBytes)
                 vif1_regs.tops = (vif1_regs.base + vif1_regs.ofst) & 0x3FFu;
             vif1_regs.stat ^= (1u << 7); // toggle DBF
 
+            prefetchAhead<6u>(data + pos);
             if (m_vu1MscntCallback)
                 m_vu1MscntCallback(runTop, runItop);
             continue;
@@ -671,6 +684,7 @@ void PS2Memory::processVIF1Data(const uint8_t *data, uint32_t sizeBytes)
                 uint32_t copyBytes = mpgBytes;
                 if (destAddr + copyBytes > PS2_VU1_CODE_SIZE)
                     copyBytes = PS2_VU1_CODE_SIZE - destAddr;
+                prefetchAhead<4u>(data + pos + 64u);
                 // More than half of DQ8's uploads bring what is there already.
                 if (pos + copyBytes <= sizeBytes &&
                     std::memcmp(m_vu1Code + destAddr, data + pos, copyBytes) != 0)

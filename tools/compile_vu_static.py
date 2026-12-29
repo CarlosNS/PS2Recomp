@@ -857,6 +857,17 @@ class ProgramCompiler:
                 block.lines.append(go(target))
             return block
 
+    @staticmethod
+    def twice(lines, label):
+        """A loop of one block with two rounds in each. Microcode reads registers
+        that the next round is writing already, so a compiled round spends about a
+        tenth of its time moving values from one register to another; the second
+        one finds them where they are."""
+        again = f"if (taken) goto {label};"
+        if len(lines) < 2 or lines[-2] != again:
+            return lines
+        return ["{", *lines[:-2], "}", "if (taken) {", "{", *lines[:-2], "}", again, "}", lines[-1]]
+
     def compile(self):
         everything = (1 << 128) - 16 # VF0 always holds plain numbers
         entries = [self.label(entry, Pipelines(), True) for entry in self.entries]
@@ -884,7 +895,7 @@ class ProgramCompiler:
             # A register jump's block holds its successors in both walks alike.
             block = self.walk(key, raw.get(key, everything))
             body.append(f"{self.labels[key]}: {{")
-            body += block.lines + ["}"]
+            body += self.twice(block.lines, self.labels[key]) + ["}"]
         assert not self.work
 
         used = sorted(self.vf_read | self.vf_written)

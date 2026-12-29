@@ -1,5 +1,6 @@
 #include "ps2_vu1_static.h"
 
+#include "runtime/gs/gs_frontend.h"
 #include "runtime/gs/gs_submission_hold.h"
 #include "runtime/gs/ps2_gif_arbiter.h"
 #include "runtime/ps2_memory.h"
@@ -356,7 +357,14 @@ void kickPacket(Context &context, uint32_t quadword)
         context.capture->insert(context.capture->end(), packet, packet + size);
     }
     else if (context.memory)
-        context.memory->submitGifPacket(GifPathId::Path1, packet, size);
+    {
+        // Thousands of a few vertices for each picture.
+        const GifArbiter *const arbiter = context.memory->gifArbiter();
+        if (GS *const gs = arbiter ? arbiter->directGs() : nullptr)
+            gs->processGIFPacket(packet, size);
+        else
+            context.memory->submitGifPacket(GifPathId::Path1, packet, size);
+    }
 }
 #endif
 

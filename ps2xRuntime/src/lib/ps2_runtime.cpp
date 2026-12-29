@@ -1669,21 +1669,15 @@ bool PS2Runtime::callGuest(uint8_t *rdram, PS2_NOESCAPE R5900Context *ctx, uint3
     return callGuest(rdram, ctx, targetPc, fallthroughPc, target);
 }
 
-bool PS2Runtime::callGuest(uint8_t *rdram, PS2_NOESCAPE R5900Context *ctx, uint32_t targetPc, uint32_t fallthroughPc,
-                           RecompiledFunction target)
+// A callee that did not come back to fallthroughPc. One that left the PC alone,
+// as the runtime's own functions do, did return; from any other the caller goes
+// back to the scheduler. A stop is seen at the next safe point.
+bool PS2Runtime::returnedElsewhere(PS2_NOESCAPE R5900Context *ctx, uint32_t targetPc, uint32_t fallthroughPc) const noexcept
 {
-    ctx->pc = targetPc;
-
-    if (eeCheckpointDue(EeScheduler::kGuestDispatchCycles))
-    {
+    if (ctx->pc != targetPc || m_eeClock.leaving)
         return false;
-    }
-    target(rdram, ctx, this);
-    if (m_stopRequested.load(std::memory_order_relaxed) || ctx->pc == 0u)
-        return false;
-    if (ctx->pc == targetPc)
-        ctx->pc = fallthroughPc;
-    return ctx->pc == fallthroughPc;
+    ctx->pc = fallthroughPc;
+    return true;
 }
 
 bool PS2Runtime::dispatchGuestBranchSlow(uint8_t *rdram,
@@ -1702,6 +1696,7 @@ bool PS2Runtime::dispatchGuestBranchSlow(uint8_t *rdram,
     // this charge bounds straight-line call chains that have no local loop.
     if (m_eeScheduler && m_eeScheduler->checkpointDue(EeScheduler::kGuestDispatchCycles))
     {
+        m_eeClock.leaving = true;
         return false;
     }
 
@@ -1738,7 +1733,6 @@ bool PS2Runtime::dispatchGuestBranchSlow(uint8_t *rdram,
     }
 
     RecompiledFunction targetFn = lookupFunction(targetPc);
-    const uint32_t entryPc = ctx->pc;
     targetFn(rdram, ctx, this);
 
     if (isStopRequested() || ctx->pc == 0u)
@@ -1746,12 +1740,7 @@ bool PS2Runtime::dispatchGuestBranchSlow(uint8_t *rdram,
         return false;
     }
 
-    if (ctx->pc == entryPc)
-    {
-        ctx->pc = fallthroughPc;
-    }
-
-    return ctx->pc == fallthroughPc;
+    return ctx->pc == fallthroughPc || returnedElsewhere(ctx, targetPc, fallthroughPc);
 }
 
 void PS2Runtime::SignalException(PS2_NOESCAPE R5900Context *ctx, PS2Exception exception)
@@ -2670,56 +2659,43 @@ void PS2Runtime::postEeEvent(EeEvent event)
 bool PS2Runtime::eeCheckpointDueSlow(uint32_t cycles) noexcept
 {
     EeCheckpointClock &clock = m_eeClock;
-    const uint64_t elapsed = static_cast<uint64_t>(cycles > 1u ? cycles : 1u) * clock.cycleScale;
-    clock.cycle += elapsed;
-    if (!m_memory.tryChargeEeTimers(elapsed))
-    {
-        return eeCheckpointDueTimerFold(elapsed);
-    }
-    if (clock.pendingTimerInterrupts != 0u)
-    {
-        clock.checkpointPending.store(true, std::memory_order_release);
-    }
-    if (clock.checkpointPending.load(std::memory_order_acquire) ||
-        clock.stopRequested.load(std::memory_order_acquire))
-    {
-        return true;
-    }
+    m_eeScheduler->accountCycles(cycles);
     const uint64_t nextEventCycle = clock.nextDeadlineCycle.load(std::memory_order_acquire);
-    if (nextEventCycle != 0u && clock.cycle >= nextEventCycle)
+    if (!clock.checkpointPending.load(std::memory_order_acquire) &&
+        !clock.stopRequested.load(std::memory_order_acquire))
     {
-        clock.checkpointPending.store(true, std::memory_order_release);
-        return true;
+        if (nextEventCycle != 0u && clock.cycle >= nextEventCycle)
+        {
+            clock.checkpointPending.store(true, std::memory_order_release);
+        }
+        else if (clock.cycle < clock.sliceEndCycle || !eeCheckpointDueSliceEnd())
+        {
+            refreshQuietCycles();
+            return false;
+        }
     }
-    return clock.cycle >= clock.sliceEndCycle && eeCheckpointDueSliceEnd();
+    clock.leaving = true;
+    return true;
 }
 
-// eeCheckpointDueSlow, when its charge reaches an EE timer fold: the
-// rest of EeScheduler::accountCycles, then the checks in checkpointDue.
-bool PS2Runtime::eeCheckpointDueTimerFold(uint64_t elapsed) noexcept
+// How far the safe points can go without looking at anything but the clock.
+void PS2Runtime::refreshQuietCycles() noexcept
 {
     EeCheckpointClock &clock = m_eeClock;
-    clock.pendingTimerInterrupts |= m_memory.advanceEeTimers(elapsed);
-    if (clock.pendingTimerInterrupts != 0u)
+    const auto quiet = [&clock]
     {
-        clock.checkpointPending.store(true, std::memory_order_release);
-    }
-    if (clock.checkpointPending.load(std::memory_order_acquire) ||
-        clock.stopRequested.load(std::memory_order_acquire))
-    {
-        return true;
-    }
-    const uint64_t nextEventCycle = clock.nextDeadlineCycle.load(std::memory_order_acquire);
-    if (nextEventCycle != 0u && clock.cycle >= nextEventCycle)
-    {
-        clock.checkpointPending.store(true, std::memory_order_release);
-        return true;
-    }
-    if (clock.cycle < clock.sliceEndCycle)
-    {
-        return false;
-    }
-    return eeCheckpointDueSliceEnd();
+        if (clock.pendingTimerInterrupts != 0u || clock.checkpointPending.load(std::memory_order_seq_cst) ||
+            clock.stopRequested.load(std::memory_order_seq_cst))
+            return uint64_t{0u};
+        const uint64_t next = clock.nextDeadlineCycle.load(std::memory_order_seq_cst);
+        return next != 0u ? std::min(next, clock.sliceEndCycle) : clock.sliceEndCycle;
+    };
+    const uint64_t until = std::min(quiet(), m_memory.nextEeTimerFold());
+    clock.quietUntil.store(until, std::memory_order_seq_cst);
+    // Another thread may have left something meanwhile, and its disturb() come
+    // before the line above.
+    if (quiet() < until)
+        clock.disturb();
 }
 
 bool PS2Runtime::eeCheckpointDueSliceEnd() noexcept

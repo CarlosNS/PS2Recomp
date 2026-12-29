@@ -171,7 +171,7 @@ namespace ps2x::iop::lle
         (void)core;
     }
 
-    int32_t Spu2::voiceSample(int core, int index)
+    void Spu2::advanceVoice(int core, int index)
     {
         Core &c = m_cores[core];
         Voice &v = c.voices[index];
@@ -210,7 +210,10 @@ namespace ps2x::iop::lle
                     v.nextAddress = (v.nextAddress + 8u) & kAddressMask;
             }
         }
+    }
 
+    int32_t Spu2::voiceSample(const Voice &v) const
+    {
         // Four-point Catmull-Rom between the last two samples.
         const int32_t t = static_cast<int32_t>(v.counter);
         const int32_t p0 = v.window[0], p1 = v.window[1], p2 = v.window[2], p3 = v.window[3];
@@ -359,7 +362,15 @@ namespace ps2x::iop::lle
         }
         const uint32_t size = c.effectEnd - c.effectStart + 1u;
         const auto address = [&](uint32_t offset) {
-            return c.effectStart + (c.reverbPos + offset) % size;
+            // Hardly ever further round than once, and dividing is slow.
+            uint32_t place = c.reverbPos + offset;
+            if (place >= size)
+            {
+                place -= size;
+                if (place >= size)
+                    place %= size;
+            }
+            return c.effectStart + place;
         };
         const auto readAt = [&](uint32_t offset) {
             return static_cast<int32_t>(static_cast<int16_t>(m_ram[address(offset) & kAddressMask]));
@@ -423,9 +434,16 @@ namespace ps2x::iop::lle
                         m_awake[core] &= ~(1u << index);
                     continue;
                 }
-                int32_t sample = (c.noise & (1u << index)) != 0u ? c.noiseLevel : voiceSample(core, index);
+                const bool noise = (c.noise & (1u << index)) != 0u;
+                if (!noise)
+                    advanceVoice(core, index);
                 stepEnvelope(v);
-                sample = scale(sample, v.envelope.level);
+                if (v.envelope.level == 0)
+                {
+                    v.output = 0;
+                    continue;
+                }
+                const int32_t sample = scale(noise ? c.noiseLevel : voiceSample(v), v.envelope.level);
                 v.output = sample;
                 const int32_t l = scale(sample, v.left.level);
                 const int32_t r = scale(sample, v.right.level);

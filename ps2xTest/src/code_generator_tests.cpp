@@ -1618,17 +1618,19 @@ void register_code_generator_tests()
         tc.Run("backward internal JAL stays inline and does not return to dispatcher", [](TestCase &t) {
             Function func;
             func.name = "jal_internal_backward";
-            func.start = 0xC100;
+            func.start = 0xC0F8;
             func.end = 0xC120;
             func.isRecompiled = true;
             func.isStub = false;
 
+            Instruction first = makeNop(0xC0F8);
+            Instruction second = makeNop(0xC0FC);
             Instruction loopHead = makeNop(0xC100);
             Instruction backwardJal = makeJal(0xC108, 0xC100);
             Instruction delay = makeNop(0xC10C);
 
             CodeGenerator gen({}, {});
-            std::string generated = gen.generateFunction(func, {loopHead, backwardJal, delay}, false);
+            std::string generated = gen.generateFunction(func, {first, second, loopHead, backwardJal, delay}, false);
             printGeneratedCode("backward internal JAL stays inline and does not return to dispatcher", generated);
 
             t.IsTrue(generated.find("SET_GPR_U32(ctx, 31, 0xC110u);") != std::string::npos,
@@ -1637,6 +1639,23 @@ void register_code_generator_tests()
                      "backward internal JAL should still re-enter the internal target directly");
             t.IsTrue(generated.find("if (runtime->shouldPreemptGuestExecution())") == std::string::npos,
                      "backward internal JAL should not expose a mid-call dispatcher return");
+        });
+
+        tc.Run("a function that calls itself does not go to its own start", [](TestCase &t) {
+            Function func;
+            func.name = "jal_recursive";
+            func.start = 0xC200;
+            func.end = 0xC220;
+            func.isRecompiled = true;
+            func.isStub = false;
+
+            CodeGenerator gen({}, {});
+            const std::string generated = gen.generateFunction(
+                func, {makeNop(0xC200), makeNop(0xC204), makeJal(0xC208, 0xC200), makeNop(0xC20C), makeNop(0xC210)}, false);
+
+            t.IsTrue(generated.find("callItself(rdram, ctx, 0xC200u, 0xC210u") != std::string::npos,
+                     "the call should come back to the caller, not to the scheduler");
+            t.IsTrue(generated.find("goto label_c200;") == std::string::npos, "it should not be a goto");
         });
 
         tc.Run("JALR emits indirect call", [](TestCase &t) {

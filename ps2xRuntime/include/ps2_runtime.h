@@ -68,12 +68,23 @@ struct EeEvent;
 struct EeCheckpointClock
 {
     uint64_t cycle = 0;
-    uint64_t sliceEndCycle = 0;
+    // Until here a safe point has nothing to see to: no event, timer or end of
+    // slice comes before, and nothing was pending when it was worked out. 0: not
+    // known, all has to be looked at. Any thread that leaves something to see to
+    // calls disturb() afterwards.
+    std::atomic<uint64_t> quietUntil{0};
     uint64_t cycleScale = 1;
+    uint64_t sliceEndCycle = 0;
     uint32_t pendingTimerInterrupts = 0;
+    // A safe point was due: every guest function up to the scheduler returns,
+    // whatever the PC says. A function that calls itself can stop at its own
+    // start, or right after the call, just where its caller looks for it.
+    bool leaving = false;
     std::atomic<bool> checkpointPending{false};
     std::atomic<bool> stopRequested{false};
     std::atomic<uint64_t> nextDeadlineCycle{0};
+
+    void disturb() noexcept { quietUntil.store(0u, std::memory_order_seq_cst); }
 };
 
 enum PS2Exception
@@ -439,8 +450,16 @@ public:
     // the callee returned to fallthroughPc; otherwise the caller returns.
     bool callGuest(uint8_t *rdram, PS2_NOESCAPE R5900Context *ctx, uint32_t targetPc, uint32_t fallthroughPc);
     // To a function that nothing can take the place of.
-    bool callGuest(uint8_t *rdram, PS2_NOESCAPE R5900Context *ctx, uint32_t targetPc, uint32_t fallthroughPc,
-                   RecompiledFunction target);
+    inline bool callGuest(uint8_t *rdram, PS2_NOESCAPE R5900Context *ctx, uint32_t targetPc, uint32_t fallthroughPc,
+                          RecompiledFunction target);
+    // To the function that is calling.
+    template <typename... Target>
+    bool callItself(uint8_t *rdram, PS2_NOESCAPE R5900Context *ctx, uint32_t targetPc, uint32_t fallthroughPc,
+                    Target... target)
+    {
+        return callGuest(rdram, ctx, targetPc, fallthroughPc, target...) && !m_eeClock.leaving;
+    }
+    bool returnedElsewhere(PS2_NOESCAPE R5900Context *ctx, uint32_t targetPc, uint32_t fallthroughPc) const noexcept;
     bool dispatchGuestBranchSlow(uint8_t *rdram,
                                  PS2_NOESCAPE R5900Context *ctx,
                                  uint32_t targetPc,
@@ -515,7 +534,7 @@ public:
     inline uint32_t chargeQuietCheckpoints(uint32_t count) noexcept;
     inline bool chargeQuietly(uint32_t cycles) noexcept;
     bool eeCheckpointDueSlow(uint32_t cycles) noexcept;
-    bool eeCheckpointDueTimerFold(uint64_t elapsed) noexcept;
+    void refreshQuietCycles() noexcept;
     bool eeCheckpointDueSliceEnd() noexcept;
     [[noreturn]] void eeWaitVSyncTicks(uint32_t ticks, uint32_t resumePc);
 
@@ -686,16 +705,8 @@ __attribute__((always_inline))
 inline bool PS2Runtime::chargeQuietly(uint32_t cycles) noexcept
 {
     EeCheckpointClock &clock = m_eeClock;
-    const uint64_t elapsed = cycles * clock.cycleScale;
-    const uint64_t cycle = clock.cycle + elapsed;
-    const uint64_t nextEvent = clock.nextDeadlineCycle.load(std::memory_order_relaxed);
-    // One test for the three, without a branch each.
-    const uint32_t pending = clock.pendingTimerInterrupts |
-                             static_cast<uint32_t>(clock.checkpointPending.load(std::memory_order_relaxed)) |
-                             static_cast<uint32_t>(clock.stopRequested.load(std::memory_order_relaxed));
-    if (__builtin_expect(pending == 0u && cycle <= nextEvent - 1u && // 0: no event
-                             cycle < clock.sliceEndCycle && m_memory.tryChargeEeTimers(elapsed),
-                         1))
+    const uint64_t cycle = clock.cycle + cycles * clock.cycleScale;
+    if (__builtin_expect(cycle < clock.quietUntil.load(std::memory_order_relaxed), 1))
     {
         clock.cycle = cycle;
         return true;
@@ -719,18 +730,7 @@ inline bool PS2Runtime::eeCheckpointDue(uint32_t cycles) noexcept
 inline uint32_t PS2Runtime::chargeQuietCheckpoints(uint32_t count) noexcept
 {
     EeCheckpointClock &clock = m_eeClock;
-    if (clock.pendingTimerInterrupts != 0u ||
-        clock.checkpointPending.load(std::memory_order_acquire) ||
-        clock.stopRequested.load(std::memory_order_acquire))
-    {
-        return 0u;
-    }
-    uint64_t limit = clock.sliceEndCycle;
-    const uint64_t nextEventCycle = clock.nextDeadlineCycle.load(std::memory_order_acquire);
-    if (nextEventCycle != 0u && nextEventCycle < limit)
-    {
-        limit = nextEventCycle;
-    }
+    const uint64_t limit = clock.quietUntil.load(std::memory_order_relaxed);
     const uint64_t each = 32u * clock.cycleScale;
     if (clock.cycle >= limit || each == 0u)
     {
@@ -741,12 +741,24 @@ inline uint32_t PS2Runtime::chargeQuietCheckpoints(uint32_t count) noexcept
     {
         count = static_cast<uint32_t>(room);
     }
-    if (count == 0u || !m_memory.tryChargeEeTimers(count * each))
-    {
-        return 0u;
-    }
     clock.cycle += count * each;
     return count;
+}
+
+// Inline because a picture has a hundred thousand: a callee that comes back to
+// where it was called from, as nearly all do, needs nothing else.
+#if defined(__GNUC__) || defined(__clang__)
+__attribute__((always_inline))
+#endif
+inline bool PS2Runtime::callGuest(uint8_t *rdram, PS2_NOESCAPE R5900Context *ctx, uint32_t targetPc,
+                                  uint32_t fallthroughPc, RecompiledFunction target)
+{
+    ctx->pc = targetPc;
+    if (eeCheckpointDue(8u /* EeScheduler::kGuestDispatchCycles */))
+        return false;
+    using Callee = void (*)(uint8_t *, PS2_NOESCAPE R5900Context *, PS2Runtime *);
+    reinterpret_cast<Callee>(target)(rdram, ctx, this);
+    return __builtin_expect(ctx->pc == fallthroughPc, 1) || returnedElsewhere(ctx, targetPc, fallthroughPc);
 }
 
 // Same steps as dispatchGuestBranchSlow takes for a direct call whose target
@@ -770,16 +782,7 @@ inline bool PS2Runtime::dispatchGuestBranch(uint8_t *rdram,
             const RecompiledFunction target = g_ps2RecompiledFunctionTable[slot];
             if (target != nullptr)
             {
-                ctx->pc = targetPc;
-                if (eeCheckpointDue(8u /* EeScheduler::kGuestDispatchCycles */))
-                    return false;
-                using Callee = void (*)(uint8_t *, PS2_NOESCAPE R5900Context *, PS2Runtime *);
-                reinterpret_cast<Callee>(target)(rdram, ctx, this);
-                if (m_stopRequested.load(std::memory_order_relaxed) || ctx->pc == 0u)
-                    return false;
-                if (ctx->pc == targetPc)
-                    ctx->pc = fallthroughPc;
-                return ctx->pc == fallthroughPc;
+                return callGuest(rdram, ctx, targetPc, fallthroughPc, target);
             }
         }
     }

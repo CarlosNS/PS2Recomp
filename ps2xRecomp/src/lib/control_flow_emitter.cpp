@@ -216,10 +216,11 @@ namespace ps2recomp
 
     // callGuest publishes the target's PC itself. With the function's name the
     // call goes straight to it.
-    void ControlFlowEmitter::emitGuestCall(std::string_view targetExpression, std::string_view indent, std::string_view function)
+    void ControlFlowEmitter::emitGuestCall(std::string_view targetExpression, std::string_view indent, std::string_view function,
+                                           bool toItself)
     {
-        m_ss << fmt::format("{}if (!runtime->callGuest(rdram, ctx, {}, 0x{:X}u{}{})) {{\n",
-                            indent, targetExpression, fallthroughPc(), function.empty() ? "" : ", ", function);
+        m_ss << fmt::format("{}if (!runtime->{}(rdram, ctx, {}, 0x{:X}u{}{})) {{\n",
+                            indent, toItself ? "callItself" : "callGuest", targetExpression, fallthroughPc(), function.empty() ? "" : ", ", function);
         m_ss << fmt::format("{}    return;\n", indent);
         m_ss << fmt::format("{}}}\n", indent);
     }
@@ -250,7 +251,7 @@ namespace ps2recomp
             {
                 function = m_gen.getFunctionName(target);
             }
-            emitGuestCall(fmt::format("0x{:X}u", target), indent, function);
+            emitGuestCall(fmt::format("0x{:X}u", target), indent, function, target == m_function.start);
             return;
         }
         emitRuntimeBranchDispatch(fmt::format("0x{:X}u", target),
@@ -350,7 +351,10 @@ namespace ps2recomp
         emitDelaySlot("    ");
 
         const uint32_t target = buildAbsoluteJumpTarget(m_branchInst.address, m_branchInst.target);
-        if (isInternalTarget(target))
+        // A function that calls itself does it like any other: gone to with a
+        // goto, its return would leave every caller up to the scheduler.
+        const bool recursive = kind == StaticBranchKind::Call && target == m_function.start;
+        if (isInternalTarget(target) && !recursive)
         {
             emitInternalTarget(target, branchPc(), "    ");
             return;

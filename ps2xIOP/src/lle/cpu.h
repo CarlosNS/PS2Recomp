@@ -51,6 +51,10 @@ namespace ps2x::iop::lle
         bool mixLoop(CpuContext &context, uint64_t &cycles, uint64_t budget);
 
         Bus &m_bus;
+        // The mixing loop last seen, and the register its volume is in (0 =
+        // none seen yet). Only speeds up knowing it again: not in states.
+        uint32_t m_mixLoopCode[21]{};
+        uint32_t m_mixLoopRegister = 0;
         uint32_t m_syscallCode = 0;
         uint32_t m_faultPc = 0;
         uint32_t m_status = 0;

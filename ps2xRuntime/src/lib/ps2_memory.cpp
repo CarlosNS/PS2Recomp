@@ -616,6 +616,7 @@ bool PS2Memory::initialize(size_t ramSize)
 
 void PS2Memory::resetEeTimers() noexcept
 {
+    settleEeTimers();
     m_eeTimers = {};
     m_anyEeTimerCued = false;
     m_eeTimerPendingCycles = 0u;
@@ -655,7 +656,8 @@ uint32_t PS2Memory::advanceEeTimers(uint64_t eeCycles) noexcept
     // cued timer to its compare value or past 0xFFFF; folding them in then is
     // the same integer arithmetic as folding each charge as it comes, and
     // nothing visible changes before that point.
-    if (eeCycles == 0u || !m_anyEeTimerCued)
+    settleEeTimers();
+    if (!m_anyEeTimerCued || (eeCycles == 0u && m_eeTimerPendingCycles == 0u))
     {
         return 0u;
     }
@@ -697,6 +699,11 @@ uint64_t PS2Memory::cyclesUntilEeTimerCrossing() const noexcept
 
 void PS2Memory::flushEeTimers() noexcept
 {
+    settleEeTimers();
+    if (m_eeClockQuietUntil != nullptr)
+    {
+        m_eeClockQuietUntil->store(0u, std::memory_order_relaxed);
+    }
     if (m_eeTimerPendingCycles != 0u)
     {
         m_eeTimerHeldInterrupts |= foldEeTimers();
@@ -788,8 +795,9 @@ uint32_t PS2Memory::stepEeTimers(uint64_t eeCycles) noexcept
     return interruptMask;
 }
 
-uint64_t PS2Memory::cyclesUntilNextEeTimerInterrupt() const noexcept
+uint64_t PS2Memory::cyclesUntilNextEeTimerInterrupt() noexcept
 {
+    settleEeTimers();
     if (!m_anyEeTimerCued)
     {
         return std::numeric_limits<uint64_t>::max();

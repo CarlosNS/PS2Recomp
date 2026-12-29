@@ -41,24 +41,24 @@ namespace ps2x::iop::lle
             return false;
 
         uint8_t *const ram = m_bus.ram();
-        uint32_t volumeRegister = 0;
-        uint64_t sum = 0xCBF29CE484222325ull;
-        for (uint32_t index = 0; index < kMixLoopWords; ++index)
+        // The code that passed the checksum last is known by comparing it.
+        static_assert(sizeof(m_mixLoopCode) == kMixLoopWords * 4u);
+        if (m_mixLoopRegister == 0u || std::memcmp(m_mixLoopCode, ram + code, codeBytes) != 0)
         {
-            uint32_t word;
-            std::memcpy(&word, ram + code + index * 4u, 4u);
-            if (index == kMixLoopVolume)
-            {
-                volumeRegister = (word >> 16) & 31u;
-                word &= ~(31u << 16);
-            }
-            sum = (sum ^ word) * 0x100000001B3ull;
+            uint32_t words[kMixLoopWords];
+            std::memcpy(words, ram + code, codeBytes);
+            const uint32_t volumeRegister = (words[kMixLoopVolume] >> 16) & 31u;
+            uint64_t sum = 0xCBF29CE484222325ull;
+            for (uint32_t index = 0; index < kMixLoopWords; ++index)
+                sum = (sum ^ (index == kMixLoopVolume ? words[index] & ~(31u << 16) : words[index])) * 0x100000001B3ull;
+            // The loop itself writes 1 to 4, 7 and 8.
+            if (sum != kMixLoopSum || volumeRegister < 5u || volumeRegister == 7u || volumeRegister == 8u)
+                return false;
+            std::memcpy(m_mixLoopCode, words, codeBytes);
+            m_mixLoopRegister = volumeRegister;
         }
-        // The loop itself writes 1 to 4, 7 and 8.
-        if (sum != kMixLoopSum || volumeRegister < 5u || volumeRegister == 7u || volumeRegister == 8u)
-            return false;
 
-        const uint32_t volume = r[volumeRegister];
+        const uint32_t volume = r[m_mixLoopRegister];
         const auto sample = [ram](uint32_t address) {
             int16_t value;
             std::memcpy(&value, ram + address, 2u);
@@ -102,27 +102,45 @@ namespace ps2x::iop::lle
     StopReason Cpu::run(CpuContext &c, uint64_t &cycles, uint64_t budget)
     {
         uint32_t *const r = c.gpr;
+        // Where this is and what is on its way (the address after the next
+        // one, a load that has not landed) stay out of memory until the end.
+        uint32_t here = c.pc;
+        uint32_t following = c.branchPending ? c.branchTarget : here + 4u;
+        uint32_t loadRegister = c.loadRegister;
+        uint32_t loadValue = c.loadValue;
+        const auto leave = [&](StopReason reason) {
+            c.pc = here;
+            c.branchPending = following != here + 4u;
+            c.branchTarget = following;
+            c.loadRegister = static_cast<uint8_t>(loadRegister);
+            c.loadValue = loadValue;
+            return reason;
+        };
         while (cycles < budget)
         {
-            const uint32_t pc = c.pc;
+            const uint32_t pc = here;
             const uint32_t op = m_bus.fetch(pc);
-            if (op == kMixLoopStart && !c.branchPending && c.loadRegister == 0u && mixLoop(c, cycles, budget))
-                continue;
+            if (op == kMixLoopStart && following == pc + 4u && loadRegister == 0u)
+            {
+                c.pc = pc;
+                if (mixLoop(c, cycles, budget))
+                {
+                    here = c.pc;
+                    following = here + 4u;
+                    continue;
+                }
+            }
             ++cycles;
 
             // Leaving a delay slot takes the branch; otherwise fall through.
-            uint32_t next = pc + 4u;
-            if (c.branchPending)
-            {
-                next = c.branchTarget;
-                c.branchPending = false;
-            }
+            const uint32_t next = following;
+            following = next + 4u;
 
             // A load issued by the previous instruction lands after this one
             // reads its operands.
-            const uint8_t delayedRegister = c.loadRegister;
-            const uint32_t delayedValue = c.loadValue;
-            c.loadRegister = 0;
+            const uint32_t delayedRegister = loadRegister;
+            const uint32_t delayedValue = loadValue;
+            loadRegister = 0;
 
             const uint32_t rs = (op >> 21) & 31u;
             const uint32_t rt = (op >> 16) & 31u;
@@ -136,17 +154,13 @@ namespace ps2x::iop::lle
                 writeValue = value;
             };
             const auto branch = [&](bool taken, uint32_t target) {
-                if (taken)
-                {
-                    c.branchPending = true;
-                    c.branchTarget = target;
-                }
+                following = taken ? target : following;
             };
             const auto load = [&](uint32_t reg, uint32_t value) {
                 if (reg != 0u)
                 {
-                    c.loadRegister = static_cast<uint8_t>(reg);
-                    c.loadValue = value;
+                    loadRegister = reg;
+                    loadValue = value;
                 }
             };
             const uint32_t address = r[rs] + static_cast<uint32_t>(simm);
@@ -169,10 +183,10 @@ namespace ps2x::iop::lle
                     break;
                 case 0x0C:                                                                   // SYSCALL
                     m_syscallCode = (op >> 6) & 0xFFFFFu;
-                    c.pc = next;
+                    here = next;
                     if (delayedRegister != 0u)
                         r[delayedRegister] = delayedValue;
-                    return StopReason::Syscall;
+                    return leave(StopReason::Syscall);
                 case 0x0D: break;                                                            // BREAK
                 case 0x10: set(rd, c.hi); break;                                             // MFHI
                 case 0x11: c.hi = r[rs]; break;                                              // MTHI
@@ -236,7 +250,8 @@ namespace ps2x::iop::lle
                 case 0x2B: set(rd, r[rs] < r[rt] ? 1u : 0u); break;                          // SLTU
                 default:
                     m_faultPc = pc;
-                    return StopReason::Fault;
+                    following = pc + 4u;
+                    return leave(StopReason::Fault);
                 }
                 break;
             case 0x01:                                                                       // REGIMM
@@ -320,7 +335,8 @@ namespace ps2x::iop::lle
             case 0x2F: case 0x33: break;                                                     // CACHE, PREF
             default:
                 m_faultPc = pc;
-                return StopReason::Fault;
+                following = pc + 4u;
+                return leave(StopReason::Fault);
             }
 
             // An ALU result written in a load delay slot wins over the load.
@@ -329,12 +345,12 @@ namespace ps2x::iop::lle
             if (writeRegister != 0u)
             {
                 r[writeRegister] = writeValue;
-                if (c.loadRegister == writeRegister)
-                    c.loadRegister = 0;
+                if (loadRegister == writeRegister)
+                    loadRegister = 0;
             }
             r[0] = 0;
-            c.pc = next;
+            here = next;
         }
-        return StopReason::Budget;
+        return leave(StopReason::Budget);
     }
 }

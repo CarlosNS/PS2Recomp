@@ -312,24 +312,41 @@ public:
     // EE timers advance from the scheduler's emulated EE-cycle clock. The
     // returned mask uses bits 0..3 for newly raised TIM0..TIM3 interrupts.
     uint32_t advanceEeTimers(uint64_t eeCycles) noexcept;
-    // advanceEeTimers for a charge that folds nothing: takes it and returns
-    // true, or leaves everything as it was and returns false when the charge
-    // would reach a fold (advanceEeTimers must then take it).
-    bool tryChargeEeTimers(uint64_t eeCycles) noexcept
+    // The clock the timers follow by themselves from now on, besides what
+    // advanceEeTimers is given, and what is zeroed when a register of theirs
+    // changes: see EeCheckpointClock::quietUntil.
+    void followEeClock(const uint64_t *cycle, std::atomic<uint64_t> *quietUntil) noexcept
+    {
+        m_eeClockCycle = cycle;
+        m_eeClockQuietUntil = quietUntil;
+        m_eeTimerSeenCycle = *cycle;
+    }
+    // Takes in what the clock has gone on since the last time.
+    void settleEeTimers() noexcept
+    {
+        if (m_eeClockCycle == nullptr)
+        {
+            return;
+        }
+        const uint64_t elapsed = *m_eeClockCycle - m_eeTimerSeenCycle;
+        m_eeTimerSeenCycle += elapsed;
+        if (m_anyEeTimerCued)
+        {
+            m_eeTimerPendingCycles += elapsed;
+        }
+    }
+    // The clock's cycle at which advanceEeTimers has to be called again.
+    [[nodiscard]] uint64_t nextEeTimerFold() const noexcept
     {
         if (!m_anyEeTimerCued)
         {
-            return true;
+            return ~uint64_t{0u};
         }
-        const uint64_t pending = m_eeTimerPendingCycles + eeCycles;
-        if (pending >= m_eeTimerFoldCycles)
-        {
-            return false;
-        }
-        m_eeTimerPendingCycles = pending;
-        return true;
+        return m_eeTimerFoldCycles > m_eeTimerPendingCycles
+                   ? m_eeTimerSeenCycle + std::min(m_eeTimerFoldCycles - m_eeTimerPendingCycles, ~m_eeTimerSeenCycle)
+                   : 0u;
     }
-    [[nodiscard]] uint64_t cyclesUntilNextEeTimerInterrupt() const noexcept;
+    [[nodiscard]] uint64_t cyclesUntilNextEeTimerInterrupt() noexcept;
     void resetEeTimers() noexcept;
 
     // A VIFcode carrying the i bit raises INTC VIF0/VIF1. Bit 0 is VIF0,
@@ -525,6 +542,9 @@ public:
     uint64_t m_eeTimerPendingCycles = 0;
     uint64_t m_eeTimerFoldCycles = 0;
     uint32_t m_eeTimerHeldInterrupts = 0;
+    const uint64_t *m_eeClockCycle = nullptr;
+    std::atomic<uint64_t> *m_eeClockQuietUntil = nullptr;
+    uint64_t m_eeTimerSeenCycle = 0; // of m_eeClockCycle
     uint32_t foldEeTimers() noexcept;
     uint32_t stepEeTimers(uint64_t eeCycles) noexcept;
     uint64_t cyclesUntilEeTimerCrossing() const noexcept;

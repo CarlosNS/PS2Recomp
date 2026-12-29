@@ -71,6 +71,21 @@ namespace
         }
     }
 
+    // What the recompiler emits for a function that calls itself, until a safe
+    // point stops it at its own start.
+    uint32_t g_recursions = 0u, g_wrongReturns = 0u;
+    void testRecursiveHandler(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
+    {
+        const uint32_t ra = GPR_U32(ctx, 31);
+        if (++g_recursions == 5u)
+            runtime->requestStop(); // due at the next one
+        SET_GPR_U32(ctx, 31, 0x3610u);
+        if (!runtime->callItself(rdram, ctx, 0x3600u, 0x3610u, &testRecursiveHandler))
+            return;
+        ++g_wrongReturns;
+        ctx->pc = ra;
+    }
+
     uint32_t makeVifCmd(uint8_t opcode, uint8_t num, uint16_t imm)
     {
         return (static_cast<uint32_t>(opcode) << 24) |
@@ -506,6 +521,23 @@ void register_ps2_runtime_expansion_tests()
                      "unchanged callee PC should be converted to call fallthrough");
             t.Equals(::getRegU32(&ctx, 2), 0x00FACE42u,
                      "callee should still execute normally");
+        });
+
+        tc.Run("a function that calls itself and stops at its own start did not return", [](TestCase &t)
+        {
+            PS2Runtime runtime;
+            runtime.registerFunction(0x3600u, &testRecursiveHandler);
+            g_recursions = g_wrongReturns = 0u;
+
+            R5900Context ctx{};
+            ctx.pc = 0x2000u;
+            SET_GPR_U32(&ctx, 31, 0x2008u);
+            const bool returned = runtime.callGuest(nullptr, &ctx, 0x3600u, 0x2008u);
+
+            t.Equals(g_recursions, 5u, "the safe point stops the sixth call");
+            t.IsFalse(returned, "the caller should go back to the scheduler too");
+            t.Equals(ctx.pc, 0x3600u, "the scheduler goes on from where it stopped");
+            t.Equals(g_wrongReturns, 0u, "no call in between should take it for a return");
         });
 
         tc.Run("dispatchGuestBranch jump returns to central dispatcher without nesting", [](TestCase &t)

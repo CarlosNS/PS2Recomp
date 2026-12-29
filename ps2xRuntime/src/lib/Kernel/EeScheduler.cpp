@@ -244,6 +244,8 @@ EeScheduler::EeScheduler(PS2Runtime &runtime)
     clock.checkpointPending.store(false, std::memory_order_relaxed);
     clock.stopRequested.store(false, std::memory_order_relaxed);
     clock.nextDeadlineCycle.store(0, std::memory_order_relaxed);
+    clock.disturb();
+    m_runtime.memory().followEeClock(&clock.cycle, &clock.quietUntil);
 }
 
 EeScheduler::~EeScheduler()
@@ -293,7 +295,10 @@ void EeScheduler::reset(uint8_t *rdram, const R5900Context &mainContext)
     m_timeSliceExpired = false;
     m_insideInterrupt = false;
     m_pendingEeTimerInterrupts = 0u;
+    m_runtime.memory().settleEeTimers();
     m_eeCycle = 0u;
+    m_runtime.memory().followEeClock(&m_eeCycle, &m_runtime.m_eeClock.quietUntil);
+    m_runtime.m_eeClock.disturb();
     m_sliceEndCycle = kDefaultTimeSliceCycles;
     m_stopRequested.store(false, std::memory_order_release);
     m_checkpointPending.store(false, std::memory_order_release);
@@ -571,7 +576,7 @@ void EeScheduler::run()
 void EeScheduler::requestStop()
 {
     m_stopRequested.store(true, std::memory_order_release);
-    m_checkpointPending.store(true, std::memory_order_release);
+    leaveCheckpoint();
     m_eventCv.notify_all();
 }
 
@@ -723,6 +728,12 @@ double EeScheduler::hostSpeed() const
     return m_pacingSpeed;
 }
 
+void EeScheduler::leaveCheckpoint() noexcept
+{
+    m_checkpointPending.store(true, std::memory_order_seq_cst);
+    m_runtime.m_eeClock.disturb();
+}
+
 void EeScheduler::postEvent(EeEvent event)
 {
     if (event.type == EeEventType::Stop)
@@ -735,7 +746,7 @@ void EeScheduler::postEvent(EeEvent event)
         std::lock_guard lock(m_eventMutex);
         m_events.push_back(event);
         m_pendingEventCount.fetch_add(1u, std::memory_order_release);
-        m_checkpointPending.store(true, std::memory_order_release);
+        leaveCheckpoint();
     }
     m_eventCv.notify_one();
 }
@@ -753,7 +764,7 @@ bool EeScheduler::checkpointDue(uint32_t cycles) noexcept
     const uint64_t nextEventCycle = m_nextDeadlineCycle.load(std::memory_order_acquire);
     if (nextEventCycle != 0u && m_eeCycle >= nextEventCycle)
     {
-        m_checkpointPending.store(true, std::memory_order_release);
+        leaveCheckpoint();
         return true;
     }
 
@@ -816,11 +827,11 @@ void EeScheduler::accountCycles(uint32_t cycles) noexcept
     // Only raises the floor: a frame still cannot retire before its host
     // deadline, so this can never run the game faster than real time.
     const uint64_t elapsed = std::max<uint64_t>(1u, cycles) * g_eeCycleScale;
-    m_eeCycle += elapsed;
-    m_pendingEeTimerInterrupts |= m_runtime.memory().advanceEeTimers(elapsed);
+    m_eeCycle += elapsed; // the timers follow it
+    m_pendingEeTimerInterrupts |= m_runtime.memory().advanceEeTimers(0u);
     if (m_pendingEeTimerInterrupts != 0u)
     {
-        m_checkpointPending.store(true, std::memory_order_release);
+        leaveCheckpoint();
     }
 }
 
@@ -1632,7 +1643,7 @@ void EeScheduler::queueInvocation(GuestInvocation invocation)
     assertExecutor();
     invocation.sequence = ++m_invocationSequence;
     m_pendingInvocations.push_back(std::move(invocation));
-    m_checkpointPending.store(true, std::memory_order_release);
+    leaveCheckpoint();
 }
 
 [[noreturn]] void EeScheduler::invokeCurrent(GuestInvocation invocation)
@@ -2342,6 +2353,7 @@ void EeScheduler::enterGuest(GuestThread &thread)
     m_activeFiber = thread.fiber.get();
     m_dispatchedThreadId = thread.id;
     thread.inGuestCall = true;
+    m_runtime.m_eeClock.leaving = false;
     m_activeFiber->resume();
     m_activeFiber = previous;
     // Cleared by the fiber when a dispatch finishes; still set means it
@@ -2472,7 +2484,7 @@ void EeScheduler::requestPreemptionIfHigher(const GuestThread &readyThread, bool
     m_rescheduleRequested = true;
     if (interruptSafe || m_insideInterrupt)
     {
-        m_checkpointPending.store(true, std::memory_order_release);
+        leaveCheckpoint();
     }
 }
 
@@ -2550,7 +2562,8 @@ void EeScheduler::processPendingEvents()
     const bool pendingWork = m_pendingEventCount.load(std::memory_order_acquire) != 0u ||
                              cycleEventDue ||
                              m_stopRequested.load(std::memory_order_acquire);
-    m_checkpointPending.store(pendingWork, std::memory_order_release);
+    m_checkpointPending.store(pendingWork, std::memory_order_seq_cst);
+    m_runtime.m_eeClock.disturb();
     applyPendingPreemption();
 }
 
@@ -2893,7 +2906,7 @@ void EeScheduler::waitForEvent()
             accountCycles(step);
             remaining -= step;
         }
-        m_checkpointPending.store(true, std::memory_order_release);
+        leaveCheckpoint();
     }
 }
 
@@ -2920,7 +2933,8 @@ void EeScheduler::updateNextDeadline()
 {
     if (m_deadlines.empty())
     {
-        m_nextDeadlineCycle.store(0u, std::memory_order_release);
+        m_nextDeadlineCycle.store(0u, std::memory_order_seq_cst);
+        m_runtime.m_eeClock.disturb();
         return;
     }
     const auto it = std::min_element(m_deadlines.begin(), m_deadlines.end(),
@@ -2932,7 +2946,8 @@ void EeScheduler::updateNextDeadline()
                                          }
                                          return left.sequence < right.sequence;
                                      });
-    m_nextDeadlineCycle.store(it->deadlineCycle, std::memory_order_release);
+    m_nextDeadlineCycle.store(it->deadlineCycle, std::memory_order_seq_cst);
+    m_runtime.m_eeClock.disturb();
 }
 
 bool EeScheduler::hasReadyAtOrAbovePriority(int priority) const

@@ -300,7 +300,10 @@ namespace ps2x::save
                ee.m_dmacHeadOrder, ee.m_dmacTailOrder, ee.m_enabledIntcMask, ee.m_enabledDmacMask, ee.m_pendingIntcMask,
                ee.m_pendingDmacMask, ee.m_currentThreadId, ee.m_lastRunThreadId, ee.m_rescheduleRequested,
                ee.m_timeSliceExpired, ee.m_iopDelaySequence);
+            ee.m_runtime.memory().settleEeTimers();
             ar(ee.m_eeCycle, ee.m_sliceEndCycle, ee.m_pendingEeTimerInterrupts);
+            if (ar.loading())
+                ee.m_runtime.memory().followEeClock(&ee.m_eeCycle, &ee.m_runtime.m_eeClock.quietUntil);
             ar(ee.m_invocationSequence, ee.m_vsyncTick, ee.m_vsyncFlagAddress, ee.m_vsyncTickAddress,
                ee.m_gsVSyncCallback, ee.m_gsVSyncCallbackGp, ee.m_gsVSyncCallbackSp, ee.m_invocationStackTops,
                ee.m_freeInvocationStacks);
@@ -341,7 +344,7 @@ namespace ps2x::save
                 throw Error("a thread that does not exist is running");
             ee.m_pendingEventCount.store(static_cast<uint32_t>(ee.m_events.size()), std::memory_order_release);
             ee.updateNextDeadline();
-            ee.m_checkpointPending.store(true, std::memory_order_release);
+            ee.leaveCheckpoint();
             ee.m_insideInterrupt = false;
             ee.m_dispatchedThreadId = 0;
             ee.m_debugPublishCountdown = 0u;

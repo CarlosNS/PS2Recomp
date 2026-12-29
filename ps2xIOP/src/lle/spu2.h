@@ -128,7 +128,8 @@ namespace ps2x::iop::lle
         void keyOff(int core, uint32_t mask);
         void checkIrq(uint32_t address);
         void decodeBlock(int core, Voice &voice);
-        int32_t voiceSample(int core, int index);
+        void advanceVoice(int core, int index);
+        int32_t voiceSample(const Voice &voice) const;
         void stepEnvelope(Voice &voice);
         void stepNoise(Core &core);
         void readInput(int core);

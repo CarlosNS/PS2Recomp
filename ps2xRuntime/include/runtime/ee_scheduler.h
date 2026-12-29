@@ -304,6 +304,8 @@ public:
     // earlier answered: slice expiry and rotation to a ready peer.
     [[nodiscard]] bool checkpointSliceEnd() noexcept;
     void accountCycles(uint32_t cycles) noexcept;
+    // The next safe point has something to see to. Any thread.
+    void leaveCheckpoint() noexcept;
     [[nodiscard]] bool isExecutingGuest() const noexcept;
     // Every EE syscall passes here first; a thread that makes one is doing
     // more than spinning on RotateThreadReadyQueue.

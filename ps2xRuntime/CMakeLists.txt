@@ -83,6 +83,16 @@ else()
     )
     FetchContent_MakeAvailable(raylib)
 
+    # raylib resamples every stream, even one already at the device's rate, so
+    # that its pitch can change. Only whole sounds change pitch here: on a
+    # stream at equal rates that is a copy, one frame late, for ever.
+    file(READ "${raylib_SOURCE_DIR}/src/raudio.c" PS2X_RAUDIO)
+    string(REPLACE "converterConfig.allowDynamicSampleRate = true;"
+                   "converterConfig.allowDynamicSampleRate = (usage == AUDIO_BUFFER_USAGE_STATIC);" PS2X_RAUDIO_LIGHT "${PS2X_RAUDIO}")
+    if(NOT PS2X_RAUDIO_LIGHT STREQUAL PS2X_RAUDIO)
+        file(WRITE "${raylib_SOURCE_DIR}/src/raudio.c" "${PS2X_RAUDIO_LIGHT}")
+    endif()
+
     if(PS2X_ENABLE_DEBUG_UI AND NOT PS2X_IS_ANDROID)
         FetchContent_Declare(
             imgui

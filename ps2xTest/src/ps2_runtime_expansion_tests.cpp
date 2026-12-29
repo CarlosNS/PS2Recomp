@@ -334,6 +334,66 @@ namespace
 
 }
 
+namespace
+{
+    // A guest that demuxes a run of audio packets into a ring with room for
+    // only some of them at a time, as Dragon Quest VIII does.
+    constexpr uint32_t kFullRingMpegAddr = 0x00123000u;
+    constexpr uint32_t kFullRingCallback = 0x00124000u;
+    constexpr uint32_t kFullRingDemux = 0x00124100u;
+    constexpr uint32_t kFullRingData = 0x00128000u;
+    uint32_t gFullRingRoom = 0u;
+    uint32_t gFullRingLeft = 0u;
+    uint32_t gFullRingCalls = 0u;
+    std::vector<uint8_t> gFullRingTaken;
+    std::vector<uint32_t> gFullRingConsumed;
+
+    void testFullRingCallback(uint8_t *rdram, R5900Context *ctx, PS2Runtime *)
+    {
+        uint32_t dataAddr = 0u, len = 0u;
+        std::memcpy(&dataAddr, rdram + ::getRegU32(ctx, 5) + 0x08u, sizeof(dataAddr));
+        std::memcpy(&len, rdram + ::getRegU32(ctx, 5) + 0x0Cu, sizeof(len));
+        const bool taken = gFullRingRoom >= len;
+        if (taken)
+        {
+            gFullRingRoom -= len;
+            gFullRingTaken.insert(gFullRingTaken.end(), rdram + dataAddr, rdram + dataAddr + len);
+        }
+        SET_GPR_U32(ctx, 2, taken ? 1u : 0u);
+        ctx->pc = 0u;
+    }
+
+    void testFullRingDemux(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
+    {
+        static uint32_t position = 0u;
+        if (gFullRingCalls == 0u)
+        {
+            position = 0u;
+        }
+        else
+        {
+            const uint32_t consumed = ::getRegU32(ctx, 2);
+            gFullRingConsumed.push_back(consumed);
+            position += consumed;
+            gFullRingLeft -= consumed;
+            gFullRingRoom = 24u; // some of what it holds has been played
+        }
+        if (gFullRingLeft == 0u || gFullRingCalls++ == 20u)
+        {
+            ctx->pc = 0u;
+            runtime->requestStop();
+            return;
+        }
+        SET_GPR_U32(ctx, 4, kFullRingMpegAddr);
+        SET_GPR_U32(ctx, 5, kFullRingData + position);
+        SET_GPR_U32(ctx, 6, gFullRingLeft);
+        SET_GPR_U32(ctx, 7, kFullRingData);
+        SET_GPR_U32(ctx, 8, 0x1000u);
+        ctx->pc = kFullRingDemux;
+        ps2_stubs::sceMpegDemuxPssRing(rdram, ctx, runtime);
+    }
+}
+
 void register_ps2_runtime_expansion_tests()
 {
     MiniTest::Case("PS2RuntimeExpansion", [](TestCase &tc)
@@ -781,6 +841,52 @@ void register_ps2_runtime_expansion_tests()
             t.Equals(gMpegStreamCallbackCount.load(std::memory_order_acquire), 1u,
                      "new MPEG create should allow callbacks for the next stream");
 
+            runtime.requestStop();
+        });
+
+        tc.Run("a demux call stops at the audio packet the game has no room for", [](TestCase &t)
+        {
+            PS2Runtime runtime;
+            std::vector<uint8_t> rdram(PS2_RAM_SIZE, 0u);
+            ps2_stubs::resetMpegStubState();
+            runtime.registerFunction(kFullRingCallback, &testFullRingCallback);
+            runtime.registerFunction(kFullRingDemux, &testFullRingDemux);
+
+            R5900Context addCtx{};
+            setRegU32(addCtx, 4, kFullRingMpegAddr);
+            setRegU32(addCtx, 5, 2u);
+            setRegU32(addCtx, 6, 0u);
+            setRegU32(addCtx, 7, kFullRingCallback);
+            ps2_stubs::sceMpegAddStrCallback(rdram.data(), &addCtx, &runtime);
+
+            // Ten packets of ten bytes of sound, each with a nine byte header.
+            std::vector<uint8_t> sound;
+            uint32_t end = kFullRingData;
+            for (uint8_t packet = 0u; packet < 10u; ++packet)
+            {
+                const uint8_t header[9] = {0x00u, 0x00u, 0x01u, 0xBDu, 0x00u, 13u, 0x80u, 0x00u, 0x00u};
+                std::memcpy(rdram.data() + end, header, sizeof(header));
+                for (uint8_t index = 0u; index < 10u; ++index)
+                {
+                    sound.push_back(static_cast<uint8_t>(0x10u + packet * 10u + index));
+                    rdram[end + 9u + index] = sound.back();
+                }
+                end += 19u;
+            }
+            gFullRingRoom = 32u;
+            gFullRingLeft = end - kFullRingData;
+            gFullRingCalls = 0u;
+            gFullRingTaken.clear();
+            gFullRingConsumed.clear();
+
+            R5900Context guest{};
+            guest.pc = kFullRingDemux;
+            runtime.eeScheduler().reset(rdram.data(), guest);
+            runtime.eeScheduler().run();
+
+            t.IsTrue(gFullRingTaken == sound, "all the sound arrives once and in order");
+            t.IsTrue(gFullRingConsumed == std::vector<uint32_t>{57u, 38u, 38u, 38u, 19u},
+                     "each call uses up only the packets the game took");
             runtime.requestStop();
         });
 

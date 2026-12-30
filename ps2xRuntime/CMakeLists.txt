@@ -418,6 +418,7 @@ add_library(ps2_runtime STATIC
     src/lib/vu/ps2_vu1_cache.cpp
     src/lib/vu/ps2_vu1_program.cpp
     src/lib/vu/ps2_vu1_static.cpp
+    src/lib/vu/ps2_vu1_still.cpp
     src/lib/games_database.cpp
 )
 
@@ -531,6 +532,7 @@ if(PS2X_VU_PROGRAM_PROFILES)
     # The same recordings again, as whole programs whose timing is resolved at
     # compile time. They run first; the routines above take what they leave.
     option(PS2X_VU_STATIC_PROGRAMS "Compile VU1 programs with their timing resolved ahead of time" ON)
+    set(PS2X_VU_STATIC_TRACKED "1" CACHE STRING "How many of the largest ones to compile again noting what they touch, to repeat still pictures")
     if(PS2X_VU_STATIC_PROGRAMS)
         set(PS2X_VU_STATIC_STEM "${CMAKE_CURRENT_BINARY_DIR}/generated/vu_static")
         set(PS2X_VU_STATIC_TABLES "${PS2X_VU_STATIC_STEM}.inc" "${PS2X_VU_STATIC_STEM}_regions.inc"
@@ -539,10 +541,12 @@ if(PS2X_VU_PROGRAM_PROFILES)
         foreach(SHARD RANGE ${PS2X_VU_PROGRAM_LAST_SHARD})
             list(APPEND PS2X_VU_STATIC_SOURCES "${PS2X_VU_STATIC_STEM}_${SHARD}.cpp")
         endforeach()
+        list(APPEND PS2X_VU_STATIC_SOURCES "${PS2X_VU_STATIC_STEM}_tracked.cpp")
         add_custom_command(
             OUTPUT ${PS2X_VU_STATIC_TABLES} ${PS2X_VU_STATIC_SOURCES}
             COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/../tools/compile_vu_static.py"
                     --output "${PS2X_VU_STATIC_STEM}.inc" --shards ${PS2X_VU_PROGRAM_SHARDS}
+                    --tracked ${PS2X_VU_STATIC_TRACKED}
                     ${PS2X_VU_PROGRAM_PROFILES}
             DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/../tools/compile_vu_static.py"
                     "${CMAKE_CURRENT_SOURCE_DIR}/../tools/compile_vu_programs.py" ${PS2X_VU_PROGRAM_LISTS}

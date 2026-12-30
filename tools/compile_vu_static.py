@@ -440,6 +440,40 @@ def rotated(lanes):
     return ((lanes << 1) & 15) | (lanes >> 3)
 
 
+# Registers as the bits of a number, four for each quadword of VU1State from its
+# start: VF, VI, then ACC and Q, P and I. In the order of memory: X is the first.
+def vf_bits(register, lanes):
+    return sum(1 << (4 * register + lane) for lane in range(4) if lanes & (8 >> lane))
+
+
+def vi_bits(register):
+    return 1 << (128 + register)
+
+
+ACC, Q, P, I = 36, 1 << 148, 1 << 149, 1 << 150
+
+
+class Touches:
+    """The registers a block reads as they were before it, those it writes and
+    those it leaves changed: a Q or P is only written once it lands."""
+
+    def __init__(self):
+        self.read = self.written = self.left = 0
+        self.old = 0 # of the last VI written: whether it still was as before
+
+    def reads(self, bits):
+        self.read |= bits & ~self.written
+
+    def writes(self, bits):
+        self.written |= bits
+        self.left |= bits
+
+    def statement(self):
+        words = [bits >> shift & 0xFFFFFFFFFFFFFFFF for bits in (self.read, self.written, self.left)
+                 for shift in (0, 64, 128)]
+        return f"touchRegisters({', '.join(f'0x{word:x}ull' for word in words)});"
+
+
 class Block:
     def __init__(self):
         self.lines = []
@@ -450,8 +484,10 @@ class Block:
 class ProgramCompiler:
     """Emits one function."""
 
-    def __init__(self, name, programs, subroutines):
+    def __init__(self, name, programs, subroutines, tracked=False):
         self.name = name
+        self.tracked = tracked
+        self.touches = Touches()
         shared = {}
         for region in programs:
             shared.update(region.pairs)
@@ -513,10 +549,12 @@ class ProgramCompiler:
             state.q = max(0, state.q - cycles)
             if state.q == 0:
                 lines.append("q = qNext;")
+                self.touches.writes(Q)
         state.p = [left - cycles for left in state.p]
         while state.p and state.p[0] <= 0:
             state.p.pop(0)
             lines.append("p = p0; p0 = p1;")
+            self.touches.writes(P)
         for name, pending in (("clip", state.clip), ("mac", state.mac)):
             left = [value - cycles for value in pending]
             due = sum(value <= 0 for value in left)
@@ -540,6 +578,8 @@ class ProgramCompiler:
         return value if value and lanes & ~held == 0 else None
 
     def vf(self, register, lanes=ALL_LANES):
+        if register:
+            self.touches.reads(vf_bits(register, lanes))
         value = self.newest(register, lanes)
         if value:
             return value
@@ -547,6 +587,7 @@ class ProgramCompiler:
         return f"vf{register}"
 
     def acc(self, lanes):
+        self.touches.reads(vf_bits(ACC, lanes))
         return self.newest("acc", lanes) or "acc"
 
     def operand(self, register, lanes, exact=False):
@@ -558,6 +599,7 @@ class ProgramCompiler:
     def vi(self, register):
         if register == 0:
             return "0"
+        self.touches.reads(vi_bits(register))
         self.vi_used.add(register)
         return f"vi{register}"
 
@@ -587,6 +629,7 @@ class ProgramCompiler:
         elif op.source == "v":
             b = self.operand(op.ft, op.dest, op.name in ("MAX", "MINI"))
         else:
+            self.touches.reads({"q": Q, "i": I}[op.source])
             b = f"splat({op.source})"
         return f"{function}({accumulate}{a}, {b})"
 
@@ -709,6 +752,7 @@ class ProgramCompiler:
         elif name == "MFIR":
             value = f"splatInt({self.vi(vs)})"
         elif name == "MFP":
+            self.touches.reads(P)
             value, value_raw = "splat(p)", 0
         elif name in ("XTOP", "XITOP"):
             integer = "top" if name == "XTOP" else "itop"
@@ -719,13 +763,17 @@ class ProgramCompiler:
             if name != "SQRT":
                 divisor = f"divide({self.scalar(lower.fs, (word >> 21) & 3)}, {divisor})"
             out.append(f"qNext = {divisor};")
+            self.touches.left |= Q
         elif name in EFU:
             out.append(f"p{len(state.p)} = {self.efu_value(lower)};")
+            self.touches.left |= P
         elif name == "XGKICK":
             out.append(f"context.kick(context, static_cast<uint32_t>({self.vi(vs)}) & 1023u);")
         elif name in ("JR", "JALR"):
             out.append(f"jump = {self.vi(vs)} & {PAIRS - 1};")
         elif name in CONDITIONS:
+            if backup and backup in (vs, vt):
+                self.touches.read |= self.touches.old
             a, b = (("viOld" if backup == register and register else self.vi(register)) for register in (vs, vt))
             comparison = CONDITIONS[name]
             out.append(f"taken = {a} {comparison}{f' {b}' if len(comparison) == 2 and name in ('IBEQ', 'IBNE') else ''};")
@@ -745,8 +793,11 @@ class ProgramCompiler:
                 out.append(f"viOld = vi{lower.vi_write};")
             out.append(f"vi{lower.vi_write} = static_cast<int16_t>({integer});")
             state.vi[lower.vi_write] = lower.vi_latency
+            self.touches.old = vi_bits(lower.vi_write) & ~self.touches.written
+            self.touches.writes(vi_bits(lower.vi_write))
         if pair.immediate:
             out.append(f"i = fromBits(0x{normalized(pair.lower):08X}u);")
+            self.touches.writes(I)
         for target, lanes, source in ((lower_target, lower.vf_write[1], lower_name), (upper_target, upper.vf_write[1], upper_name)):
             if target:
                 self.vf_written.add(target)
@@ -754,6 +805,7 @@ class ProgramCompiler:
                 out.append(f"vf{target} = merge<{lanes}>(vf{target}, {source});" if lanes != ALL_LANES
                            else f"vf{target} = {source};")
                 self.written(target, lanes, source)
+                self.touches.writes(vf_bits(target, lanes))
                 for lane in range(4):
                     if lanes & (8 >> lane):
                         state.vf[(target, lane)] = VF_LATENCY
@@ -770,6 +822,7 @@ class ProgramCompiler:
         if upper.acc and upper.dest:
             out.append(f"acc = {upper_name};" if upper.dest == ALL_LANES else f"acc = merge<{upper.dest}>(acc, {upper_name});")
             self.written("acc", upper.dest, upper_name)
+            self.touches.writes(vf_bits(ACC, upper.dest))
 
         if name in FDIV:
             state.q = FDIV[name]
@@ -798,9 +851,13 @@ class ProgramCompiler:
         state, block = Pipelines(pipelines), Block()
         self.raw = raw
         self.fresh = {}
+        self.touches = Touches()
 
         def go(target, prefix=""):
-            successor = self.label(target, Pipelines(state.key()))
+            there = Pipelines(state.key())
+            successor = self.label(target, there)
+            if there.backup:
+                self.touches.read |= self.touches.old
             block.successors.append(successor)
             return f"{prefix}goto {self.labels[successor]};"
 
@@ -894,6 +951,8 @@ class ProgramCompiler:
         for key in blocks:
             # A register jump's block holds its successors in both walks alike.
             block = self.walk(key, raw.get(key, everything))
+            if self.tracked:
+                block.lines.insert(0, self.touches.statement())
             body.append(f"{self.labels[key]}: {{")
             body += self.twice(block.lines, self.labels[key]) + ["}"]
         assert not self.work
@@ -936,9 +995,9 @@ def normalized(bits):
 
 def compile_program(job):
     """The function's name, its text and block versions, or why it was left out."""
-    name, programs, subroutines = job
+    name, programs, subroutines, *tracked = job
     try:
-        program = ProgramCompiler(name, programs, subroutines)
+        program = ProgramCompiler(name, programs, subroutines, *tracked)
         return name, program.compile(), program.versions, None
     except Unsupported as error:
         return name, None, 0, str(error)
@@ -994,6 +1053,8 @@ def main():
     parser.add_argument("--output", type=Path, required=True,
                         help="registry include; declarations and shards are written beside it")
     parser.add_argument("--shards", type=int, default=8)
+    parser.add_argument("--tracked", type=int, default=1,
+                        help="how many of the largest programs to build a second time, to note what they touch")
     parser.add_argument("profiles", type=Path, nargs="*")
     args = parser.parse_args()
     if args.shards < 1:
@@ -1011,8 +1072,12 @@ def main():
             print(f"compile_vu_static: program_{number} holds {len(programs)} entries and "
                   f"{len(subroutines)} subroutines; only {MAX_REGIONS} fit")
         jobs.append((f"program_{number}", programs[:MAX_REGIONS], subroutines[:room]))
+    # The groups come by size.
+    twice = {name for name, *_ in jobs[:args.tracked]}
+    again = [(f"{name}_tracked", programs, extra, True) for name, programs, extra in jobs if name in twice]
     with ProcessPoolExecutor() as pool:
-        results = list(pool.map(compile_program, jobs))
+        results = list(pool.map(compile_program, jobs + again))
+    results, tracked = results[:len(jobs)], [text for _, text, *_ in results[len(jobs):] if text]
 
     output = args.output
     output.parent.mkdir(parents=True, exist_ok=True)
@@ -1035,8 +1100,11 @@ def main():
             continue
         held = [numbers.setdefault(region.key, len(numbers)) for region in programs + extra]
         tables.append(f"bool {name}(Context &, uint32_t);\n")
+        if name in twice:
+            tables.append(f"bool {name}_tracked(Context &, uint32_t);\n")
         tables.append(f"const uint16_t {name}_regions[] = {{{', '.join(map(str, held))}}};\n")
-        registry.append(f"{{&generated::{name}, {len(programs)}u, {len(held)}u, generated::{name}_regions}},\n")
+        second = f"&generated::{name}_tracked" if name in twice else "nullptr"
+        registry.append(f"{{&generated::{name}, {second}, {len(programs)}u, {len(held)}u, generated::{name}_regions}},\n")
     regions = [header]
     for (entry, words), number in numbers.items():
         tables.append(f"const uint16_t region_{number}_pairs[] = {{{', '.join(str(index) for index, _ in words)}}};\n")
@@ -1048,9 +1116,11 @@ def main():
     output.write_text("".join(registry))
     output.with_name(output.stem + "_regions.inc").write_text("".join(regions))
     output.with_name(output.stem + "_tables.inc").write_text("".join(tables))
-    for index, shard in enumerate(shards):
-        output.with_name(f"{output.stem}_{index}.cpp").write_text(
-            header + '#include "ps2_vu1_static.h"\n\n#if PS2_VU_STATIC_SUPPORTED\n'
+    files = [(str(index), "", shard) for index, shard in enumerate(shards)]
+    files.append(("tracked", "#define PS2_VU_STATIC_TRACKED 1\n", tracked))
+    for suffix, define, shard in files:
+        output.with_name(f"{output.stem}_{suffix}.cpp").write_text(
+            header + define + '#include "ps2_vu1_static.h"\n\n#if PS2_VU_STATIC_SUPPORTED\n'
             "namespace ps2_vu_static::generated\n{\n" + "\n".join(shard) + "}\n#endif\n")
     print(f"compile_vu_static: {len(jobs) - len(left_out)} of {len(jobs)} programs with {len(subroutines)} shared "
           f"subroutines from {len(images)} images, {sum(result[2] for result in results)} block versions")

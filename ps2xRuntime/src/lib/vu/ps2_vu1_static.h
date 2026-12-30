@@ -84,6 +84,7 @@ struct Region
 struct Image
 {
     Program run;
+    Program tracked;      // the same, noting what it touches; see Touched. May be null.
     uint32_t entryCount;  // regions it can be started at; the rest are subroutines
     uint32_t regionCount;
     const uint16_t *regions; // indices into the table of regions
@@ -92,6 +93,7 @@ struct Image
 struct Lookup
 {
     Program run = nullptr;
+    Program tracked = nullptr;
     uint32_t entry = 0u;
     RegionSet regions;
 };
@@ -99,6 +101,26 @@ struct Lookup
 // The program that starts at pc in this microcode, if one was compiled. In the
 // 4 KiB of VU0 only one that leaves VU memory alone: addresses wrap for VU1's.
 Lookup find(const uint8_t *code, uint32_t codeSize, uint32_t pc, uint64_t generation);
+
+// What a tracked program does to each quadword of VU1 memory, and to the
+// registers: those are four bits for each quadword of VU1State, up to I.
+struct Touched
+{
+    static constexpr uint8_t kRead = 1u;    // before writing all of it
+    static constexpr uint8_t kWritten = 2u;
+    static constexpr uint8_t kKicked = 4u;  // part of a packet
+
+    const uint8_t *data = nullptr;
+    bool rewritten = false; // a packet, after it was kicked
+    uint8_t quadwords[1024] = {};
+    uint64_t registersRead[3] = {}; // before writing them
+    uint64_t registersWritten[3] = {};
+    uint64_t registersLeft[3] = {}; // written in the end
+};
+extern thread_local Touched t_touched;
+
+// A new picture's geometry starts: see ps2_vu1_still.h.
+void nextPicture();
 
 // Whether any program was compiled into this build.
 bool available();
@@ -161,6 +183,62 @@ void countMissing();
 
 #if PS2_VU_STATIC_SUPPORTED
 
+#if !defined(__aarch64__)
+// A product too large for a float has lost how far it was over. The exact sum
+// decides whether the result is, as in the interpreter.
+__m128 overflowed(__m128 acc, __m128 a, __m128 b, __m128 sum, bool subtract);
+#endif
+
+#if defined(PS2_VU_STATIC_TRACKED)
+// Programs that note what they touch have functions of their own.
+inline namespace tracked
+{
+inline void touchRead(const void *from)
+{
+    const size_t offset = static_cast<size_t>(static_cast<const uint8_t *>(from) - t_touched.data);
+    if (offset >= sizeof(Touched::quadwords) * 16u)
+        return; // a register
+    uint8_t &quadword = t_touched.quadwords[offset / 16u];
+    if ((quadword & Touched::kWritten) == 0u)
+        quadword |= Touched::kRead;
+}
+
+inline void touchWrite(const void *to)
+{
+    const size_t offset = static_cast<size_t>(static_cast<const uint8_t *>(to) - t_touched.data);
+    if (offset >= sizeof(Touched::quadwords) * 16u)
+        return;
+    uint8_t &quadword = t_touched.quadwords[offset / 16u];
+    t_touched.rewritten |= (quadword & Touched::kKicked) != 0u;
+    quadword |= Touched::kWritten;
+}
+
+// By a block of a program.
+inline void touchRegisters(uint64_t read0, uint64_t read1, uint64_t read2, uint64_t written0, uint64_t written1,
+                           uint64_t written2, uint64_t left0, uint64_t left1, uint64_t left2)
+{
+    const uint64_t read[3] = {read0, read1, read2}, written[3] = {written0, written1, written2};
+    const uint64_t left[3] = {left0, left1, left2};
+    for (int i = 0; i < 3; ++i)
+    {
+        t_touched.registersRead[i] |= read[i] & ~t_touched.registersWritten[i];
+        t_touched.registersWritten[i] |= written[i];
+        t_touched.registersLeft[i] |= left[i];
+    }
+}
+
+// The rest of the quadword stays as it was.
+inline void touchPart(const void *to)
+{
+    touchRead(to);
+    touchWrite(to);
+}
+#else
+PS2_VU_STATIC_INLINE void touchRead(const void *) {}
+PS2_VU_STATIC_INLINE void touchWrite(const void *) {}
+PS2_VU_STATIC_INLINE void touchPart(const void *) {}
+#endif
+
 PS2_VU_STATIC_INLINE float fromBits(uint32_t bits)
 {
     float value;
@@ -219,8 +297,8 @@ PS2_VU_STATIC_INLINE uint32x4_t asBits(Vec v) { return vreinterpretq_u32_f32(v);
 PS2_VU_STATIC_INLINE Vec fromInt(int32x4_t v) { return vreinterpretq_f32_s32(v); }
 PS2_VU_STATIC_INLINE Vec fromBits(uint32x4_t v) { return vreinterpretq_f32_u32(v); }
 
-PS2_VU_STATIC_INLINE Vec load(const void *from) { return vreinterpretq_f32_u8(vld1q_u8(static_cast<const uint8_t *>(from))); }
-PS2_VU_STATIC_INLINE void store(void *to, Vec v) { vst1q_u8(static_cast<uint8_t *>(to), vreinterpretq_u8_f32(v)); }
+PS2_VU_STATIC_INLINE Vec load(const void *from) { touchRead(from); return vreinterpretq_f32_u8(vld1q_u8(static_cast<const uint8_t *>(from))); }
+PS2_VU_STATIC_INLINE void store(void *to, Vec v) { touchWrite(to); vst1q_u8(static_cast<uint8_t *>(to), vreinterpretq_u8_f32(v)); }
 PS2_VU_STATIC_INLINE Vec make(float x, float y, float z, float w) { return Vec{x, y, z, w}; }
 PS2_VU_STATIC_INLINE Vec splat(float v) { return vdupq_n_f32(v); }
 PS2_VU_STATIC_INLINE Vec splatInt(int32_t v) { return fromInt(vdupq_n_s32(v)); }
@@ -251,6 +329,7 @@ template <int Mask> PS2_VU_STATIC_INLINE Vec merge(Vec to, Vec from)
 
 template <int Mask> PS2_VU_STATIC_INLINE void storeLanes(void *to, Vec v)
 {
+    touchPart(to);
     float *const lanes = static_cast<float *>(to);
     if constexpr ((Mask & 12) == 12) vst1_f32(lanes, vget_low_f32(v));
     else
@@ -352,8 +431,8 @@ using HostFloatMode = FloatMode;
 PS2_VU_STATIC_INLINE __m128i asBits(Vec v) { return _mm_castps_si128(v); }
 PS2_VU_STATIC_INLINE Vec fromBits(__m128i v) { return _mm_castsi128_ps(v); }
 
-PS2_VU_STATIC_INLINE Vec load(const void *from) { return fromBits(_mm_loadu_si128(static_cast<const __m128i *>(from))); }
-PS2_VU_STATIC_INLINE void store(void *to, Vec v) { _mm_storeu_si128(static_cast<__m128i *>(to), asBits(v)); }
+PS2_VU_STATIC_INLINE Vec load(const void *from) { touchRead(from); return fromBits(_mm_loadu_si128(static_cast<const __m128i *>(from))); }
+PS2_VU_STATIC_INLINE void store(void *to, Vec v) { touchWrite(to); _mm_storeu_si128(static_cast<__m128i *>(to), asBits(v)); }
 PS2_VU_STATIC_INLINE Vec make(float x, float y, float z, float w) { return _mm_setr_ps(x, y, z, w); }
 PS2_VU_STATIC_INLINE Vec splat(float v) { return _mm_set1_ps(v); }
 PS2_VU_STATIC_INLINE Vec splatInt(int32_t v) { return fromBits(_mm_set1_epi32(v)); }
@@ -398,10 +477,6 @@ PS2_VU_STATIC_INLINE float result(float v)
 PS2_VU_STATIC_INLINE Vec add(Vec a, Vec b) { return flush(_mm_add_ps(a, b)); }
 PS2_VU_STATIC_INLINE Vec sub(Vec a, Vec b) { return flush(_mm_sub_ps(a, b)); }
 PS2_VU_STATIC_INLINE Vec mul(Vec a, Vec b) { return flush(_mm_mul_ps(a, b)); }
-
-// A product too large for a float has lost how far it was over. The exact sum
-// decides whether the result is, as in the interpreter.
-Vec overflowed(Vec acc, Vec a, Vec b, Vec sum, bool subtract);
 
 template <bool Subtract> PS2_VU_STATIC_INLINE Vec accumulate(Vec acc, Vec a, Vec b)
 {
@@ -460,6 +535,7 @@ PS2_VU_STATIC_INLINE uint32_t macFlags(Vec v, uint32_t lanes)
 
 PS2_VU_STATIC_INLINE int32_t loadInt(const uint8_t *from)
 {
+    touchRead(from);
     int16_t value;
     std::memcpy(&value, from, sizeof(value));
     return value;
@@ -467,6 +543,7 @@ PS2_VU_STATIC_INLINE int32_t loadInt(const uint8_t *from)
 
 PS2_VU_STATIC_INLINE void storeInt(uint8_t *to, int32_t value)
 {
+    touchPart(to);
     const uint32_t word = static_cast<uint16_t>(value);
     std::memcpy(to, &word, sizeof(word));
 }
@@ -500,6 +577,10 @@ PS2_VU_STATIC_INLINE float sumLanes(Vec v)
     sum += lane<3>(v);
     return sum;
 }
+
+#if defined(PS2_VU_STATIC_TRACKED)
+} // namespace tracked
+#endif
 
 #endif
 }

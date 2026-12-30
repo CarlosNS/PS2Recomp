@@ -492,6 +492,9 @@ void PS2Memory::processVIF1Data(uint32_t srcPhys, uint32_t sizeBytes)
 
 void PS2Memory::processVIF1Data(const uint8_t *data, uint32_t sizeBytes)
 {
+    // The small ones come beside a picture's geometry.
+    if (sizeBytes >= 32768u)
+        ps2_vu_static::nextPicture();
     if (sizeBytes == 0u)
         return;
 

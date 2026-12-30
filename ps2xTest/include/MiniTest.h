@@ -1,4 +1,5 @@
 #pragma once
+#include <cstdlib>
 #include <functional>
 #include <string>
 #include <vector>
@@ -120,8 +121,10 @@ public:
         m_beforeEach = fn;
     }
 
+    // Environment variable PS2_TEST_ONLY: only the tests with that in their names.
     static int Run()
     {
+        const char *const only = std::getenv("PS2_TEST_ONLY");
         int failedCount = 0;
         int totalTests = 0;
 
@@ -144,6 +147,10 @@ public:
             {
                 const std::string& testName = cc.first;
                 const TestRunnerCallback& testFn = cc.second;
+                if (only && testName.find(only) == std::string::npos)
+                {
+                    continue;
+                }
 
                 totalTests++;
                 testCase.ClearFailures();

@@ -411,6 +411,71 @@ void register_ps2_vu1_program_tests()
             }
         });
 
+        tc.Run("programs that repeat those of the picture before leave the same", [](TestCase &t)
+        {
+            std::string error;
+            const auto entries = loadEntries(error);
+            t.IsTrue(error.empty(), error);
+            constexpr uint32_t kMatrix = 0u;
+            ps2_vu_static::setStillMatrix(kMatrix);
+            uint32_t tried = 0u;
+            const uint64_t repeatedBefore = ps2_vu_static::stillRuns();
+            for (const auto &entry : entries)
+            {
+                Side side;
+                if (!side.initialize(entry.code, true))
+                {
+                    t.Fail("VU1 fixtures should initialize");
+                    return;
+                }
+                const auto program = ps2_vu_static::find(side.mem.getVU1Code(), PS2_VU1_CODE_SIZE, entry.pc,
+                                                         side.mem.getVU1CodeGeneration());
+                if (!program.run || !program.tracked)
+                    continue;
+                ++tried;
+                auto plain = program;
+                plain.tracked = nullptr;
+                // The matrix, and then a word of memory, are other ones in the later pictures.
+                for (uint32_t picture = 0u; picture < 12u; ++picture)
+                {
+                    std::vector<uint8_t> data = initialData();
+                    data[kMatrix * 16u] ^= picture / 10u;
+                    if (picture >= 5u)
+                        data[(picture * 1237u * 16u + 64u) % PS2_VU1_DATA_SIZE] ^= 1u;
+                    VU1State states[2] = {initialState(), initialState()};
+                    // One that few programs read.
+                    states[0].vf[29][3] = states[1].vf[29][3] = static_cast<float>(picture / 4u);
+                    uint32_t clips[2] = {states[0].clip, states[1].clip};
+                    std::vector<uint8_t> left[2];
+                    decltype(side.packets) packets[2];
+                    bool ended[2];
+                    ps2_vu_static::nextPicture();
+                    for (int which = 0; which < 2; ++which)
+                    {
+                        states[which].pc = entry.pc;
+                        side.reset(states[which], data);
+                        const int rounding = std::fegetround();
+                        std::fesetround(FE_TOWARDZERO);
+                        ended[which] = ps2_vu_static::run(which == 0 ? plain : program, states[which], clips[which],
+                                                          side.mem.getVU1Data(), &side.mem);
+                        std::fesetround(rounding);
+                        left[which].assign(side.mem.getVU1Data(), side.mem.getVU1Data() + PS2_VU1_DATA_SIZE);
+                        packets[which] = side.packets;
+                    }
+                    t.IsTrue(ended[0] == ended[1] && std::memcmp(&states[0], &states[1], sizeof(VU1State)) == 0 &&
+                                 clips[0] == clips[1] && left[0] == left[1] && packets[0] == packets[1],
+                             entry.name + " from " + std::to_string(entry.pc) + ", picture " + std::to_string(picture));
+                }
+            }
+            ps2_vu_static::nextPicture();
+            ps2_vu_static::setStillMatrix(~0u);
+            if (tried != 0u)
+                t.IsTrue(ps2_vu_static::stillRuns() != repeatedBefore, "some were not run again");
+            if (std::getenv("PS2_VU_REQUIRE_PROGRAMS"))
+                std::printf("    %u entries, %llu runs repeated\n", tried,
+                            static_cast<unsigned long long>(ps2_vu_static::stillRuns() - repeatedBefore));
+        });
+
         tc.Run("VU0 runs programs with static timing that leave its memory alone", [](TestCase &t)
         {
             std::string error;

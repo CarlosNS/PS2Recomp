@@ -17,6 +17,21 @@ namespace ps2_vu_program
     struct Access;
 }
 
+namespace ps2_vu_static
+{
+// Runs of VU1 that would do what they did in the picture before are not run
+// again: their results are copied. For that a game says from which quadword its
+// programs keep the four of the matrix that takes an object to the screen: only
+// where one comes back from the picture before is there anything to look for.
+// Nothing is, while it has not been said.
+// Environment variable PS2_VU_STILL: 0 never does it, and "verify" runs each
+// one all the same and reports any difference.
+void setStillMatrix(uint32_t quadword);
+
+// How many were not run again so far.
+uint64_t stillRuns();
+}
+
 struct VU1State
 {
     float vf[32][4];

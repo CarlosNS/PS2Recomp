@@ -107,6 +107,20 @@ class CompileVuStaticTests(unittest.TestCase):
                 self.assertIn("if (context.regions.has(2u)) goto", function)
                 self.assertIn("goto left;", function)
 
+    def test_the_tracked_copy_says_which_registers_a_block_reads_and_writes(self):
+        with tempfile.TemporaryDirectory() as directory:
+            pairs = [NOP] * 8
+            pairs[0] = (vu.immediate15(0x08, 2, 3, 5), vu.UPPER_NOP)       # IADDIU vi2, vi3, 5
+            pairs[1] = (vu.immediate15(0x08, 4, 2, 1), vu.UPPER_NOP)       # IADDIU vi4, vi2, 1
+            pairs[2] = END
+            result, text = compile_pairs(Path(directory), pairs, [0])
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertNotIn("touchRegisters", text)
+            tracked = (Path(directory) / "out" / "vu_static_tracked.cpp").read_text()
+            # vi2 is written here before it is read.
+            self.assertIn("touchRegisters(0x0ull, 0x0ull, 0x8ull, 0x0ull, 0x0ull, 0x14ull, 0x0ull, 0x0ull, 0x14ull);", tracked)
+            self.assertIn("bool program_0_tracked(", tracked)
+
     def test_a_program_that_reads_the_flags_of_the_one_before_is_left_out(self):
         with tempfile.TemporaryDirectory() as directory:
             pairs = [NOP] * 4

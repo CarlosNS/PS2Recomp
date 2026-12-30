@@ -1,4 +1,5 @@
 #include "ps2_vu1_static.h"
+#include "ps2_vu1_still.h"
 
 #include "runtime/gs/gs_frontend.h"
 #include "runtime/gs/gs_submission_hold.h"
@@ -219,7 +220,7 @@ private:
                 continue;
             if (entry != image.entryCount && count > most)
             {
-                best = {image.run, entry, regions};
+                best = {image.run, image.tracked, entry, regions};
                 most = count;
             }
         }
@@ -298,9 +299,10 @@ std::atomic<Mode> &modeSetting()
 #if PS2_VU_STATIC_SUPPORTED
 constexpr uint32_t kDataSize = 16384u;
 constexpr uint32_t kMaxPacket = 65536u;
+#endif
+}
 
-// The size of the GIF packet at an address of VU memory, through its last
-// GIFtag's data; 0 when it is not one PATH1 can take.
+#if PS2_VU_STATIC_SUPPORTED
 uint32_t packetSize(const uint8_t *data, uint32_t address)
 {
     uint32_t size = 0u;
@@ -323,6 +325,11 @@ uint32_t packetSize(const uint8_t *data, uint32_t address)
     }
 }
 
+#endif
+
+namespace
+{
+#if PS2_VU_STATIC_SUPPORTED
 void kickPacket(Context &context, uint32_t quadword)
 {
     const HostFloatMode hostFloats;
@@ -399,7 +406,9 @@ bool run(const Lookup &lookup, VU1State &state, uint32_t &workingClip, uint8_t *
     const GSStateHold stateHold;
     const GSSubmissionHold submissionHold;
     const FloatMode vuFloats;
-    const bool ended = lookup.run(context, lookup.entry);
+    bool ended = true;
+    if (!lookup.tracked || capture || !runStill(lookup, context, ended))
+        ended = lookup.run(context, lookup.entry);
     workingClip = context.workingClip;
     return ended;
 #else

@@ -117,7 +117,7 @@ struct Touched
     uint64_t registersWritten[3] = {};
     uint64_t registersLeft[3] = {}; // written in the end
 };
-extern thread_local Touched t_touched;
+extern constinit thread_local Touched t_touched;
 
 // A new picture's geometry starts: see ps2_vu1_still.h.
 void nextPicture();

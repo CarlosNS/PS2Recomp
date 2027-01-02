@@ -435,16 +435,18 @@ void register_ps2_vu1_program_tests()
                 ++tried;
                 auto plain = program;
                 plain.tracked = nullptr;
-                // The matrix, and then a word of memory, are other ones in the later pictures.
-                for (uint32_t picture = 0u; picture < 12u; ++picture)
+                // Three matrices, each for enough pictures that the runs are kept.
+                // In the last ones of each, a register or a word of memory changes.
+                for (uint32_t picture = 0u; picture < 3u * 20u; ++picture)
                 {
+                    const uint32_t round = picture / 20u, late = picture % 20u >= 16u ? picture % 20u - 15u : 0u;
                     std::vector<uint8_t> data = initialData();
-                    data[kMatrix * 16u] ^= picture / 10u;
-                    if (picture >= 5u)
-                        data[(picture * 1237u * 16u + 64u) % PS2_VU1_DATA_SIZE] ^= 1u;
+                    data[kMatrix * 16u] ^= round;
+                    if (round == 1u && late != 0u)
+                        data[((late + entry.pc) * 1237u * 16u + 64u) % PS2_VU1_DATA_SIZE] ^= 1u;
                     VU1State states[2] = {initialState(), initialState()};
                     // One that few programs read.
-                    states[0].vf[29][3] = states[1].vf[29][3] = static_cast<float>(picture / 4u);
+                    states[0].vf[29][3] = states[1].vf[29][3] = static_cast<float>(round == 0u ? late / 2u : 0u);
                     uint32_t clips[2] = {states[0].clip, states[1].clip};
                     std::vector<uint8_t> left[2];
                     decltype(side.packets) packets[2];

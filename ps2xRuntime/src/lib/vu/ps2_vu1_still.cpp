@@ -13,7 +13,7 @@
 
 namespace ps2_vu_static
 {
-thread_local Touched t_touched;
+constinit thread_local Touched t_touched;
 
 namespace
 {
@@ -152,6 +152,7 @@ public:
                 m_picture = t_picture;
                 m_kept = 0u;
                 g_repeated.fetch_add(std::exchange(m_repeated, 0u), std::memory_order_relaxed);
+                sweep();
             }
             std::memcpy(m_matrix, matrix, sizeof(m_matrix));
             m_matrixKey = keyOf(1u, matrix, sizeof(m_matrix) / 8u);
@@ -169,55 +170,70 @@ public:
         Slot &slot = slotOf(key);
         if (slot.key != key)
         {
-            slot = {key, 0u, m_picture, 0u, 0u};
+            // Most come once. They do not push out what goes on coming.
+            if (slot.streak != 0u && m_picture - slot.picture <= kRecent)
+                return false;
+            forget(slot);
+            slot.key = key;
+            slot.picture = m_picture;
+            slot.rests = slot.misses = slot.streak = 0u;
             return false;
         }
-        const bool again = slot.picture == m_picture;
-        slot.picture = m_picture;
-        if (slot.at != 0u && m_end <= slot.at + kRoom)
+        if (slot.picture != m_picture)
         {
-            const Kept &kept = *reinterpret_cast<const Kept *>(m_memory.get() + slot.at % kRoom);
+            slot.streak = m_picture - slot.picture <= kRecent ? slot.streak + 1u : 0u;
+            slot.picture = m_picture;
+        }
+        if (slot.kept)
+        {
+            const Kept &kept = *reinterpret_cast<const Kept *>(slot.kept.get());
             if (matches(kept, key, lookup, context))
             {
                 ++m_repeated;
+                ++slot.repeats;
                 if (verifies())
                     return check(kept, lookup, context, ended);
                 give(kept, context);
                 ended = true;
                 return true;
             }
-            slot.at = 0u;
-            // Something else about it changes each time.
-            if (++slot.misses >= 3u)
-            {
-                slot.misses = 0u;
-                slot.rests = m_picture + 100u;
-            }
+            forget(slot);
+            // Something else about it changes. If that was soon it does each
+            // time, more likely than not: longer and longer until the next try.
+            slot.misses = slot.repeats < kPays ? std::min(slot.misses + 1u, 4u) : 0u;
+            slot.rests = m_picture + (8u << 3u * slot.misses);
             return false;
         }
-        if (again || m_kept >= kMostKept || int32_t(slot.rests - m_picture) > 0)
+        if (slot.streak < kStreak || m_kept >= kMostKept || m_bytes >= kMostBytes || int32_t(slot.rests - m_picture) > 0)
             return false;
+        slot.streak = 0u;
         ++m_kept;
         ended = keep(slot, lookup, context);
         return true;
     }
 
 private:
-    // Room for the runs of a few pictures. The oldest make way.
-    static constexpr uint64_t kRoom = 12u << 20u;
-    static constexpr uint32_t kSlotBits = 12u;
-    // In a picture: they cost more than running.
-    static constexpr uint32_t kMostKept = 200u;
+    // The runs of a crowded picture take some 5 MB, 6 KB each.
+    static constexpr size_t kMostBytes = 9u << 20u;
+    static constexpr uint32_t kSlotBits = 13u;
+    // Keeping one costs as much as running it several times: only those that
+    // came back in this many pictures one after the other, and only a few in a
+    // picture. After so many repeats it has paid.
+    static constexpr uint32_t kStreak = 8u;
+    static constexpr uint32_t kMostKept = 48u;
+    static constexpr uint32_t kPays = 10u;
     // Not what the picture before had, but one of those.
     static constexpr uint32_t kRecent = 3u;
 
     struct Slot
     {
         uint64_t key = 0u;
-        uint64_t at = 0u; // in bytes since the start, never 0
+        std::unique_ptr<uint8_t[]> kept; // a Kept
         uint32_t picture = 0u;
         uint32_t rests = 0u; // until that picture
         uint32_t misses = 0u;
+        uint32_t streak = 0u;  // of pictures it came in
+        uint32_t repeats = 0u; // of what is kept
     };
 
     struct Seen
@@ -241,12 +257,37 @@ private:
         return m_picture - seen.before <= kRecent;
     }
 
+    void forget(Slot &slot)
+    {
+        if (slot.kept)
+            m_bytes -= reinterpret_cast<const Kept *>(slot.kept.get())->bytes;
+        slot.kept.reset();
+        slot.repeats = 0u;
+    }
+
+    // Lets go of what has not come for a while, some slots in each picture.
+    void sweep()
+    {
+        for (uint32_t i = 0u; i < 256u; ++i)
+        {
+            Slot &slot = m_slots[m_swept++ % m_slots.size()];
+            if (slot.kept && m_picture - slot.picture > 25u)
+                forget(slot);
+        }
+    }
+
     Slot &slotOf(uint64_t key)
     {
-        Slot *const pair = &m_slots[key >> (64u - kSlotBits + 1u) << 1u];
-        if (pair[0].key == key)
-            return pair[0];
-        return pair[1].key == key || int32_t(pair[1].picture - pair[0].picture) < 0 ? pair[1] : pair[0];
+        Slot *const row = &m_slots[key >> (64u - kSlotBits + 2u) << 2u];
+        Slot *oldest = row;
+        for (uint32_t i = 0u; i < 4u; ++i)
+        {
+            if (row[i].key == key)
+                return row[i];
+            if (int32_t(row[i].picture - oldest->picture) < 0)
+                oldest = row + i;
+        }
+        return *oldest;
     }
 
     static bool matches(const Kept &kept, uint64_t key, const Lookup &lookup, const Context &context)
@@ -347,8 +388,6 @@ private:
     // Runs the tracked program, and keeps what it did. As the program returns.
     bool keep(Slot &slot, const Lookup &lookup, Context &context)
     {
-        if (!m_memory)
-            m_memory = std::make_unique_for_overwrite<uint8_t[]>(kRoom + alignof(Kept));
         VU1State &state = *context.state;
         std::memcpy(m_dataBefore, context.data, kDataBytes);
         std::memcpy(static_cast<void *>(m_registersBefore), &state, kRegisterBytes);
@@ -421,12 +460,9 @@ private:
         kept.readQuadwords = static_cast<uint16_t>(readQuadwords);
         kept.bytes = static_cast<uint32_t>(sizeof(Kept) + (kept.listBytes() + 15u) / 16u * 16u +
                                            (m_registersRead.size() + m_registersLeft.size() + readQuadwords + writtenQuadwords) * 16u);
-        // In one piece.
-        if (m_end % kRoom + kept.bytes > kRoom)
-            m_end += kRoom - m_end % kRoom;
-        slot.at = m_end;
-        m_end += kept.bytes;
-        uint8_t *to = m_memory.get() + slot.at % kRoom;
+        slot.kept = std::make_unique_for_overwrite<uint8_t[]>(kept.bytes);
+        m_bytes += kept.bytes;
+        uint8_t *to = slot.kept.get();
         const auto add = [&to](const void *from, size_t bytes) {
             std::memcpy(to, from, bytes);
             to += bytes;
@@ -487,10 +523,10 @@ private:
     uint64_t m_matrixKey = 0u;
     bool m_still = false;
     uint32_t m_kept = 0u, m_repeated = 0u; // in this picture
-    uint64_t m_end = 16u;
+    size_t m_bytes = 0u; // of all that is kept
+    uint32_t m_swept = 0u;
     std::array<Seen, 2048> m_seen{};
     std::vector<Slot> m_slots = std::vector<Slot>(size_t(1) << kSlotBits);
-    std::unique_ptr<uint8_t[]> m_memory;
     std::vector<Range> m_read, m_written;
     alignas(16) uint8_t m_dataBefore[kDataBytes];
     std::vector<uint16_t> m_registersRead, m_registersLeft;

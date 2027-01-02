@@ -131,6 +131,12 @@ struct GuestThread
     // call and must be resumed, not re-entered from the saved pc.
     std::unique_ptr<EeFiber> fiber;
     bool inGuestCall = false;
+    // Idle-loop tracking (see EeScheduler::rotateReadyQueue): where the
+    // current run began, syscalls made since, and how many rotations in a row
+    // came after almost no work.
+    uint64_t runStartCycle = 0;
+    uint32_t syscallsSinceRun = 0;
+    uint32_t idleRotations = 0;
 
     [[nodiscard]] R5900Context &activeContext()
     {
@@ -291,9 +297,23 @@ public:
     void run();
     void requestStop();
     void postEvent(EeEvent event);
+    // A DMA transfer that started now ends in so many cycles.
+    void scheduleDmac(uint64_t cycles, uint32_t cause);
     [[nodiscard]] bool checkpointDue(uint32_t cycles = kGeneratedCheckpointCycles) noexcept;
+    // The tail of checkpointDue once the cycles are charged and nothing
+    // earlier answered: slice expiry and rotation to a ready peer.
+    [[nodiscard]] bool checkpointSliceEnd() noexcept;
     void accountCycles(uint32_t cycles) noexcept;
+    // The next safe point has something to see to. Any thread.
+    void leaveCheckpoint() noexcept;
     [[nodiscard]] bool isExecutingGuest() const noexcept;
+    // Every EE syscall passes here first; a thread that makes one is doing
+    // more than spinning on RotateThreadReadyQueue.
+    void noteSyscall() noexcept;
+    // Blocks the running thread for this many EE cycles while other threads
+    // run, as a blocking call into the IOP does on hardware. Does nothing
+    // where the thread cannot be suspended (interrupt handlers, callbacks).
+    void delayCurrentForIop(uint64_t cycles);
 
     // Kernel object API. All calls except postEvent/requestStop execute on the
     // EE executor and therefore need no host synchronization.
@@ -334,6 +354,7 @@ public:
     [[nodiscard]] bool hasInvocation(GuestInvocationKind kind, uint64_t tag) const;
     [[nodiscard]] uint32_t invocationStackTop();
     void releaseInvocationStacks(int threadId);
+    void releaseInvocationStack(int threadId, size_t depth);
 
     int addIrqHandler(bool dmac,
                       uint32_t cause,
@@ -392,6 +413,7 @@ public:
 
 private:
     friend struct EeSchedulerPacingTestAccess;
+    friend struct ps2x::save::Access;
     struct ScheduledEvent
     {
         uint64_t deadlineCycle = 0;
@@ -421,6 +443,7 @@ private:
     void makeRunning(GuestThread &thread);
     void makeDormant(GuestThread &thread);
     void removeFromWaitObject(GuestThread &thread);
+    void skipIdleRotations(GuestThread &self);
     [[noreturn]] void blockCurrent(EeWaitState wait);
     // Suspends the guest stack instead of unwinding it; see the definition for
     // when that is allowed.
@@ -503,14 +526,15 @@ private:
     bool m_rescheduleRequested = false;
     bool m_timeSliceExpired = false;
     bool m_insideInterrupt = false;
-    uint32_t m_pendingEeTimerInterrupts = 0;
-    uint64_t m_eeCycle = 0;
-    uint64_t m_sliceEndCycle = kDefaultTimeSliceCycles;
+    // Bound to PS2Runtime::m_eeClock so eeCheckpointDue can run inline.
+    uint32_t &m_pendingEeTimerInterrupts = m_runtime.m_eeClock.pendingTimerInterrupts;
+    uint64_t &m_eeCycle = m_runtime.m_eeClock.cycle;
+    uint64_t &m_sliceEndCycle = m_runtime.m_eeClock.sliceEndCycle;
     std::thread::id m_executorThread{};
     std::atomic<bool> m_running{false};
     std::atomic<bool> m_guestExecuting{false};
-    std::atomic<bool> m_stopRequested{false};
-    std::atomic<bool> m_checkpointPending{false};
+    std::atomic<bool> &m_stopRequested = m_runtime.m_eeClock.stopRequested;
+    std::atomic<bool> &m_checkpointPending = m_runtime.m_eeClock.checkpointPending;
     uint32_t m_debugPublishCountdown = 0u;
     // The thread whose C++ stack the executor is standing in, or 0 outside a
     // guest dispatch. A yield back onto this thread can skip the unwind.
@@ -519,6 +543,7 @@ private:
     // Guest code runs on a per-thread fiber so a yield can suspend the stack
     // instead of unwinding it. Null while the executor is on its own stack.
     EeFiber *m_activeFiber = nullptr;
+    uint64_t m_iopDelaySequence = 0;
     // Handed to the fiber for the dispatch it is about to run.
     PS2Runtime::RecompiledFunction m_pendingFunction = nullptr;
     R5900Context *m_pendingContext = nullptr;
@@ -550,7 +575,7 @@ private:
     // Freed by releaseInvocationStacks() when a thread record goes away; the
     // underlying pool only bumps down and cannot hand memory back itself.
     std::vector<uint32_t> m_freeInvocationStacks;
-    std::atomic<uint64_t> m_nextDeadlineCycle{0};
+    std::atomic<uint64_t> &m_nextDeadlineCycle = m_runtime.m_eeClock.nextDeadlineCycle;
 
     mutable std::mutex m_snapshotMutex;
     EeKernelSnapshot m_snapshot;

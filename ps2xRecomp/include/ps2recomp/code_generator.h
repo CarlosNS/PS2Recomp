@@ -5,6 +5,8 @@
 #include <string>
 #include <vector>
 #include <map>
+#include <optional>
+#include <set>
 #include <unordered_map>
 #include <unordered_set>
 #include "ps2recomp/control_flow_analyzer.h"
@@ -55,6 +57,7 @@ namespace ps2recomp
         void setResumeEntryTargets(const std::unordered_map<uint32_t, std::vector<uint32_t>> &resumeTargetsByOwner);
         void setEmitInstructionComments(bool emitInstructionComments);
         void setReporter(RecompilerReporter *reporter);
+        void setReplaceableFunctions(const std::vector<uint32_t> &addresses);
 
         AnalysisResult collectInternalBranchTargets(const Function &function,
                                                   const std::vector<Instruction> &instructions,
@@ -69,6 +72,8 @@ namespace ps2recomp
         const std::vector<Section>& m_sections;
         BootstrapInfo m_bootstrapInfo;
         bool m_emitInstructionComments = true;
+        // Unset: every call looks its target up in the function table.
+        std::optional<std::set<uint32_t>> m_replaceableFunctions;
         RecompilerReporter *m_reporter = nullptr;
         std::string m_currentFunctionName;
 

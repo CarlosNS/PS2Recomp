@@ -601,4 +601,16 @@ namespace GSMem
 	void ReadRowCT32(u8* data, u32 bp, u32 bw, u32 x, u32 y, u32 count, u8* dst);
 	void ReadRowZ32(u8* data, u32 bp, u32 bw, u32 x, u32 y, u32 count, u8* dst);
 	void ReadRowP8(u8* data, u32 bp, u32 bw, u32 x, u32 y, u32 count, u8* dst);
+	// The swizzle of one storage mode, for callers that address many pixels
+	// of one buffer and want the page arithmetic outside their loops:
+	// table[(block * pageHeight + yInPage) * pageWidth + xInPage] is the pixel
+	// index inside a page, exactly as Read()/Write() compute it. Null for a
+	// mode without a table.
+	struct SwizzleTable
+	{
+		const u16* table = nullptr;
+		u32 pageWidth = 0;
+		u32 pageHeight = 0;
+	};
+	SwizzleTable GetSwizzleTable(u32 psm);
 }

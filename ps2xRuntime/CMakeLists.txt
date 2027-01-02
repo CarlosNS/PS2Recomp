@@ -83,6 +83,16 @@ else()
     )
     FetchContent_MakeAvailable(raylib)
 
+    # raylib resamples every stream, even one already at the device's rate, so
+    # that its pitch can change. Only whole sounds change pitch here: on a
+    # stream at equal rates that is a copy, one frame late, for ever.
+    file(READ "${raylib_SOURCE_DIR}/src/raudio.c" PS2X_RAUDIO)
+    string(REPLACE "converterConfig.allowDynamicSampleRate = true;"
+                   "converterConfig.allowDynamicSampleRate = (usage == AUDIO_BUFFER_USAGE_STATIC);" PS2X_RAUDIO_LIGHT "${PS2X_RAUDIO}")
+    if(NOT PS2X_RAUDIO_LIGHT STREQUAL PS2X_RAUDIO)
+        file(WRITE "${raylib_SOURCE_DIR}/src/raudio.c" "${PS2X_RAUDIO_LIGHT}")
+    endif()
+
     if(PS2X_ENABLE_DEBUG_UI AND NOT PS2X_IS_ANDROID)
         FetchContent_Declare(
             imgui
@@ -384,14 +394,21 @@ add_library(ps2_runtime STATIC
     src/lib/ps2_audio.cpp
     src/lib/ps2_audio_vag.cpp
     src/lib/gs/ps2_gs_memory.cpp
+    src/lib/gs/frame_skip.cpp
     src/lib/gs/gs_frontend.cpp
     src/lib/gs/gs_cpu_backend.cpp
     src/lib/gs/gs_threaded_backend.cpp
+    src/lib/host_options.cpp
+    src/lib/ps2_geometry_thread.cpp
+    src/lib/ps2_guest_memory.cpp
+    src/lib/ps2_guest_sources.cpp
     src/lib/ps2_iop_host.cpp
     src/lib/ps2_memory.cpp
     src/lib/ps2_native_iop.cpp
     src/lib/ps2_pad.cpp
     src/lib/ps2_runtime.cpp
+    src/lib/ps2_save_file.cpp
+    src/lib/ps2_save_state.cpp
     src/lib/ps2_vif1_interpreter.cpp
     src/lib/vu/ps2_vu1_core.cpp
     src/lib/vu/ps2_vu1_upper.cpp
@@ -400,6 +417,8 @@ add_library(ps2_runtime STATIC
     src/lib/vu/ps2_vu1_capture.cpp
     src/lib/vu/ps2_vu1_cache.cpp
     src/lib/vu/ps2_vu1_program.cpp
+    src/lib/vu/ps2_vu1_static.cpp
+    src/lib/vu/ps2_vu1_still.cpp
     src/lib/games_database.cpp
 )
 
@@ -508,6 +527,43 @@ if(PS2X_VU_PROGRAM_PROFILES)
         INCLUDE_DIRECTORIES "${CMAKE_CURRENT_SOURCE_DIR}/src/lib/vu")
     if(CMAKE_CXX_COMPILER_ID MATCHES "Clang|GNU")
         set_source_files_properties(${PS2X_VU_PROGRAM_SOURCES} PROPERTIES COMPILE_OPTIONS "-g0")
+    endif()
+
+    # The same recordings again, as whole programs whose timing is resolved at
+    # compile time. They run first; the routines above take what they leave.
+    option(PS2X_VU_STATIC_PROGRAMS "Compile VU1 programs with their timing resolved ahead of time" ON)
+    set(PS2X_VU_STATIC_TRACKED "1" CACHE STRING "How many of the largest ones to compile again noting what they touch, to repeat still pictures")
+    if(PS2X_VU_STATIC_PROGRAMS)
+        set(PS2X_VU_STATIC_STEM "${CMAKE_CURRENT_BINARY_DIR}/generated/vu_static")
+        set(PS2X_VU_STATIC_TABLES "${PS2X_VU_STATIC_STEM}.inc" "${PS2X_VU_STATIC_STEM}_regions.inc"
+            "${PS2X_VU_STATIC_STEM}_tables.inc")
+        set(PS2X_VU_STATIC_SOURCES)
+        foreach(SHARD RANGE ${PS2X_VU_PROGRAM_LAST_SHARD})
+            list(APPEND PS2X_VU_STATIC_SOURCES "${PS2X_VU_STATIC_STEM}_${SHARD}.cpp")
+        endforeach()
+        list(APPEND PS2X_VU_STATIC_SOURCES "${PS2X_VU_STATIC_STEM}_tracked.cpp")
+        add_custom_command(
+            OUTPUT ${PS2X_VU_STATIC_TABLES} ${PS2X_VU_STATIC_SOURCES}
+            COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/../tools/compile_vu_static.py"
+                    --output "${PS2X_VU_STATIC_STEM}.inc" --shards ${PS2X_VU_PROGRAM_SHARDS}
+                    --tracked ${PS2X_VU_STATIC_TRACKED}
+                    ${PS2X_VU_PROGRAM_PROFILES}
+            DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/../tools/compile_vu_static.py"
+                    "${CMAKE_CURRENT_SOURCE_DIR}/../tools/compile_vu_programs.py" ${PS2X_VU_PROGRAM_LISTS}
+            VERBATIM)
+        add_custom_target(ps2_vu_static DEPENDS ${PS2X_VU_STATIC_TABLES} ${PS2X_VU_STATIC_SOURCES})
+        add_dependencies(ps2_runtime ps2_vu_static)
+        target_sources(ps2_runtime PRIVATE ${PS2X_VU_STATIC_SOURCES})
+        set_source_files_properties(src/lib/vu/ps2_vu1_static.cpp PROPERTIES COMPILE_DEFINITIONS
+            "PS2X_VU_STATIC_INCLUDE=\"${PS2X_VU_STATIC_STEM}.inc\";PS2X_VU_STATIC_REGIONS_INCLUDE=\"${PS2X_VU_STATIC_STEM}_regions.inc\";PS2X_VU_STATIC_TABLES_INCLUDE=\"${PS2X_VU_STATIC_STEM}_tables.inc\"")
+        set_source_files_properties(${PS2X_VU_STATIC_SOURCES} PROPERTIES
+            SKIP_UNITY_BUILD_INCLUSION ON
+            INCLUDE_DIRECTORIES "${CMAKE_CURRENT_SOURCE_DIR}/src/lib/vu")
+        if(CMAKE_CXX_COMPILER_ID MATCHES "Clang|GNU")
+            # Programs run rounding toward zero, so nothing may be folded to nearest.
+            set_source_files_properties(${PS2X_VU_STATIC_SOURCES} PROPERTIES COMPILE_OPTIONS
+                "-g0;-O2;-frounding-math")
+        endif()
     endif()
 endif()
 

@@ -197,7 +197,7 @@ void register_code_generator_tests()
         const uint32_t rawFpu = (OPCODE_COP1 << 26) | (COP1_S << 21) | (4u << 16) |
                                 (9u << 11) | (2u << 6) | COP1_S_RSQRT;
         const auto fpu = gen.translateInstruction(decoder.decodeInstruction(0x1000, rawFpu));
-        t.IsTrue(fpu.find("ctx->f[2] = ctx->f[9] / sqrtf(ctx->f[4]);") != std::string::npos,
+        t.IsTrue(fpu.find("ctx->f[2] = FPU_DIV_S(ctx, ctx->f[9], FPU_SQRT_S(ctx->f[4]));") != std::string::npos,
                  "RSQRT.S divides fs by the root of ft");
 
         // vrsqrt Q, vf12x, vf6x, as Dragon Quest VIII's distance constraints use it.
@@ -296,7 +296,7 @@ void register_code_generator_tests()
 
         t.IsTrue(generated.find("runtime->Store32(rdram, ctx, 0x1000E020u, GPR_U32(ctx, 2));") != std::string::npos,
                  "constant MMIO SW should emit a direct runtime Store32");
-        t.IsTrue(generated.find("WRITE32(ADD32(GPR_U32(ctx, 1)") == std::string::npos,
+        t.IsTrue(generated.find("WRITE32_AT(GPR_U32(ctx, 1)") == std::string::npos,
                  "constant MMIO SW should not go through WRITE32 address classification");
     });
 
@@ -321,10 +321,61 @@ void register_code_generator_tests()
                  "constant RDRAM LW should emit FAST_READ32 with the resolved address");
         t.IsTrue(generated.find("FAST_WRITE32(0x123464u, _value);") != std::string::npos,
                  "constant RDRAM SW should emit FAST_WRITE32 with the resolved address");
-        t.IsTrue(generated.find("READ32(ADD32(GPR_U32(ctx, 1)") == std::string::npos,
+        t.IsTrue(generated.find("READ32_AT(GPR_U32(ctx, 1)") == std::string::npos,
                  "constant RDRAM LW should not go through READ32 address classification");
-        t.IsTrue(generated.find("WRITE32(ADD32(GPR_U32(ctx, 1)") == std::string::npos,
+        t.IsTrue(generated.find("WRITE32_AT(GPR_U32(ctx, 1)") == std::string::npos,
                  "constant RDRAM SW should not go through WRITE32 address classification");
+    });
+
+    tc.Run("struct copy loops start with a call that does all but the last iteration", [](TestCase &t) {
+        // DQ8's 0x2FFF80: 594 bytes, two at a time.
+        const auto loopAt = [](uint32_t head) {
+            Instruction branch = makeIType(head + 0x18, OPCODE_BGTZ, 4, 0, static_cast<uint16_t>(-7));
+            branch.isBranch = true;
+            branch.hasDelaySlot = true;
+            return std::vector<Instruction>{
+                makeAddiu(head - 4, 4, 0, 0x129),
+                makeIType(head + 0x00, OPCODE_LB, 6, 3, 0),
+                makeAddiu(head + 0x04, 4, 4, 0xFFFF),
+                makeIType(head + 0x08, OPCODE_LB, 6, 2, 1),
+                makeIType(head + 0x0C, OPCODE_SB, 5, 3, 0),
+                makeIType(head + 0x10, OPCODE_SB, 5, 2, 1),
+                makeAddiu(head + 0x14, 6, 6, 2),
+                branch,
+                makeAddiu(head + 0x1C, 5, 5, 2),
+            };
+        };
+        Function func;
+        func.name = "copy_loop";
+        func.start = 0x5000;
+        func.end = 0x5024;
+        func.isRecompiled = true;
+
+        const auto generate = [&](const std::vector<Instruction> &instructions) {
+            CodeGenerator gen({}, {});
+            return gen.generateFunction(func, instructions, false);
+        };
+        const std::string generated = generate(loopAt(0x5004));
+        printGeneratedCode("struct copy loops start with a call that does all but the last iteration", generated);
+        t.IsTrue(generated.find("label_5004:\n    Ps2SkipCopyLoop<6, 5, 4, 2, 1>(rdram, ctx, runtime);\n") != std::string::npos,
+                 "the copy should be skipped at the loop head");
+        t.IsTrue(generated.find("goto label_5004;") != std::string::npos,
+                 "the loop itself should stay for the last iteration");
+
+        const auto unchanged = [&](size_t index, uint16_t immediate, const char *why) {
+            std::vector<Instruction> instructions = loopAt(0x5004);
+            instructions[index].immediate = immediate;
+            instructions[index].simmediate = signExtend16(immediate);
+            t.IsTrue(generate(instructions).find("Ps2SkipCopyLoop") == std::string::npos, why);
+        };
+        unchanged(2, 0xFFFE, "a counter that steps by two is another loop");
+        unchanged(5, 2, "a store at another offset is not a copy");
+        unchanged(6, 4, "a source that skips bytes is not a copy");
+        unchanged(8, 1, "a destination that repeats bytes is not a copy");
+        std::vector<Instruction> instructions = loopAt(0x5004);
+        instructions[5].rt = 7;
+        t.IsTrue(generate(instructions).find("Ps2SkipCopyLoop") == std::string::npos,
+                 "a store of something that wasn't loaded is not a copy");
     });
 
     tc.Run("known GIF DMA MMIO sequence emits native kick helper", [](TestCase &t) {
@@ -398,7 +449,7 @@ void register_code_generator_tests()
                  "coalesced helper should still run as the return delay slot");
         t.IsTrue(generated.find("runtime->kickGifDmaChainFromMMIO(rdram, ctx, 0x4u, 0x4u, gifDmaKickValue_2e7cb4_2, 0x105u);") != std::string::npos,
                  "loadImage-like GIF DMA stores should coalesce into the native kick helper");
-        t.IsTrue(generated.find("WRITE32(ADD32(GPR_U32(ctx, 3), 0), GPR_U32(ctx, 4));") == std::string::npos,
+        t.IsTrue(generated.find("WRITE32_AT(GPR_U32(ctx, 3), 0, GPR_U32(ctx, 4));") == std::string::npos,
                  "coalesced delay-slot CHCR store should not remain as an individual WRITE32");
     });
 
@@ -675,7 +726,7 @@ void register_code_generator_tests()
         std::string generated = gen.generateFunction(func, instructions, false);
         printGeneratedCode("resume entry targets emit a top-level pc switch in the owner wrapper", generated);
 
-        t.IsTrue(generated.find("switch (ctx->pc)") != std::string::npos,
+        t.IsTrue(generated.find("switch (resumePc)") != std::string::npos,
                  "owner wrapper should dispatch resumable pcs with a switch");
         t.IsTrue(generated.find("case 0x6008u: goto label_6008;") != std::string::npos,
                  "resume pc should jump directly to the internal label");
@@ -702,6 +753,33 @@ void register_code_generator_tests()
                  "resume entry pc should register to the owner wrapper");
         t.IsTrue(registration.find("g_ps2RecompiledFunctionTable[3] = resume_owner_0x7000; // 0x700c") != std::string::npos,
                  "multiple resume pcs should register to the same owner wrapper");
+    });
+
+    tc.Run("a resume entry shared by overlapping owners goes to the nearest one", [](TestCase &t) {
+        // Enough owners that a hash table's order would not be the sorted one by luck.
+        std::vector<Function> owners;
+        std::unordered_map<uint32_t, std::string> names;
+        std::unordered_map<uint32_t, std::vector<uint32_t>> targets;
+        for (uint32_t start = 0x7000u; start < 0x7100u; start += 0x1Cu)
+        {
+            Function func;
+            func.name = "owner";
+            func.start = start;
+            func.end = 0x7200u;
+            func.isRecompiled = true;
+            func.isStub = false;
+            owners.push_back(func);
+            names[start] = "owner_" + std::to_string(owners.size());
+            targets[start] = {0x7180u};
+        }
+
+        CodeGenerator gen({}, {});
+        gen.setRenamedFunctions(names);
+        gen.setResumeEntryTargets(targets);
+
+        const std::string registration = gen.generateFunctionRegistration(owners, {});
+        t.IsTrue(registration.find("= owner_" + std::to_string(owners.size()) + "; // 0x7180") != std::string::npos,
+                 "the owner with the last start should get the shared resume pc");
     });
 
     tc.Run("external mid-function entry can register to the owner wrapper", [](TestCase &t) {
@@ -1420,15 +1498,39 @@ void register_code_generator_tests()
             // SET_GPR_U32(ctx, 31, 0xA008u);
             // ctx->pc = 0xA004u;
             // ... delay slot ...
-            // runtime->dispatchGuestBranch(..., DirectCall, "JAL")
+            // runtime->callGuest(rdram, ctx, target, fallthrough)
 
             t.IsTrue(generated.find("SET_GPR_U32(ctx, 31, 0xA008u);") != std::string::npos, "JAL should set RA");
-            t.IsTrue(generated.find("runtime->dispatchGuestBranch(rdram, ctx, 0xB000u") != std::string::npos,
+            t.IsTrue(generated.find("runtime->callGuest(rdram, ctx, 0xB000u") != std::string::npos,
                      "JAL should dispatch through the runtime branch helper");
-            t.IsTrue(generated.find("PS2Runtime::GuestBranchKind::DirectCall") != std::string::npos,
-                     "JAL should identify itself as a direct call");
-            t.IsTrue(generated.find("0xA000u, 0xA008u") != std::string::npos,
-                     "JAL should pass call-site and fallthrough PCs to the runtime helper");
+            t.IsTrue(generated.find("0xB000u, 0xA008u") != std::string::npos,
+                     "JAL should pass the fallthrough PC to the runtime helper");
+        });
+
+        tc.Run("JAL names its function unless the host may replace it", [](TestCase &t) {
+            Function func;
+            func.name = "jal_by_name";
+            func.start = 0xA000;
+            func.end = 0xA010;
+            func.isRecompiled = true;
+
+            Symbol plain, replaceable;
+            plain.name = "plain_func";
+            plain.address = 0xB000;
+            replaceable.name = "replaceable_func";
+            replaceable.address = 0xC000;
+            plain.isFunction = replaceable.isFunction = true;
+
+            CodeGenerator gen({plain, replaceable}, {});
+            gen.setReplaceableFunctions({0xC000u});
+            const std::string generated = gen.generateFunction(
+                func, {makeJal(0xA000, 0xB000), makeNop(0xA004), makeJal(0xA008, 0xC000), makeNop(0xA00C)}, false);
+            t.IsTrue(generated.find("callGuest(rdram, ctx, 0xB000u, 0xA008u, plain_func)") != std::string::npos,
+                     "a call to a function that stays goes straight to it");
+            t.IsTrue(generated.find("callGuest(rdram, ctx, 0xC000u, 0xA010u))") != std::string::npos,
+                     "a call to one that may be replaced looks it up");
+            t.IsTrue(gen.generateFunctionRegistration({func}, {}).find("setReplaceableFunctions({0xc000u, })") != std::string::npos,
+                     "the table tells the runtime which ones");
         });
 
         tc.Run("JAL to a resolved syscall publishes fallthrough before the handler", [](TestCase &t) {
@@ -1481,9 +1583,9 @@ void register_code_generator_tests()
 
             t.IsTrue(generated.find("SET_GPR_U32(ctx, 31, 0xA108u);") != std::string::npos,
                      "truncated trailing JAL should still set RA");
-            t.IsTrue(generated.find("runtime->dispatchGuestBranch(rdram, ctx, 0xB000u") != std::string::npos,
+            t.IsTrue(generated.find("runtime->callGuest(rdram, ctx, 0xB000u") != std::string::npos,
                      "truncated trailing JAL should still emit the call dispatch");
-            t.IsTrue(generated.find("0xA100u, 0xA108u") != std::string::npos,
+            t.IsTrue(generated.find("0xB000u, 0xA108u") != std::string::npos,
                      "truncated trailing JAL should still pass the fallthrough to runtime dispatch");
             t.IsTrue(generated.find("// JAL 0xB000 - Handled by branch logic") == std::string::npos,
                      "truncated trailing JAL must not degrade to comment-only output");
@@ -1516,17 +1618,19 @@ void register_code_generator_tests()
         tc.Run("backward internal JAL stays inline and does not return to dispatcher", [](TestCase &t) {
             Function func;
             func.name = "jal_internal_backward";
-            func.start = 0xC100;
+            func.start = 0xC0F8;
             func.end = 0xC120;
             func.isRecompiled = true;
             func.isStub = false;
 
+            Instruction first = makeNop(0xC0F8);
+            Instruction second = makeNop(0xC0FC);
             Instruction loopHead = makeNop(0xC100);
             Instruction backwardJal = makeJal(0xC108, 0xC100);
             Instruction delay = makeNop(0xC10C);
 
             CodeGenerator gen({}, {});
-            std::string generated = gen.generateFunction(func, {loopHead, backwardJal, delay}, false);
+            std::string generated = gen.generateFunction(func, {first, second, loopHead, backwardJal, delay}, false);
             printGeneratedCode("backward internal JAL stays inline and does not return to dispatcher", generated);
 
             t.IsTrue(generated.find("SET_GPR_U32(ctx, 31, 0xC110u);") != std::string::npos,
@@ -1535,6 +1639,23 @@ void register_code_generator_tests()
                      "backward internal JAL should still re-enter the internal target directly");
             t.IsTrue(generated.find("if (runtime->shouldPreemptGuestExecution())") == std::string::npos,
                      "backward internal JAL should not expose a mid-call dispatcher return");
+        });
+
+        tc.Run("a function that calls itself does not go to its own start", [](TestCase &t) {
+            Function func;
+            func.name = "jal_recursive";
+            func.start = 0xC200;
+            func.end = 0xC220;
+            func.isRecompiled = true;
+            func.isStub = false;
+
+            CodeGenerator gen({}, {});
+            const std::string generated = gen.generateFunction(
+                func, {makeNop(0xC200), makeNop(0xC204), makeJal(0xC208, 0xC200), makeNop(0xC20C), makeNop(0xC210)}, false);
+
+            t.IsTrue(generated.find("callItself(rdram, ctx, 0xC200u, 0xC210u") != std::string::npos,
+                     "the call should come back to the caller, not to the scheduler");
+            t.IsTrue(generated.find("goto label_c200;") == std::string::npos, "it should not be a goto");
         });
 
         tc.Run("JALR emits indirect call", [](TestCase &t) {
@@ -1556,11 +1677,9 @@ void register_code_generator_tests()
 
             t.IsTrue(generated.find("const uint32_t jumpTarget = GPR_U32(ctx, 4);") != std::string::npos, "JALR should read target from RS");
             t.IsTrue(generated.find("SET_GPR_U32(ctx, 31, 0xD008u);") != std::string::npos, "JALR should set link register");
-            t.IsTrue(generated.find("runtime->dispatchGuestBranch(rdram, ctx, jumpTarget") != std::string::npos, "JALR should dispatch through runtime branch helper");
-            t.IsTrue(generated.find("PS2Runtime::GuestBranchKind::IndirectCall") != std::string::npos,
-                     "JALR should identify itself as an indirect call");
-            t.IsTrue(generated.find("0xD000u, 0xD008u") != std::string::npos,
-                     "JALR should pass call-site and fallthrough PCs to the runtime helper");
+            t.IsTrue(generated.find("runtime->callGuest(rdram, ctx, jumpTarget") != std::string::npos, "JALR should dispatch through runtime branch helper");
+            t.IsTrue(generated.find("jumpTarget, 0xD008u") != std::string::npos,
+                     "JALR should pass the fallthrough PC to the runtime helper");
             t.IsFalse(generated.find("jumpTarget == 0u") != std::string::npos,
                       "JALR must not silently turn target 0 into a successful call return");
         }); 
@@ -1597,7 +1716,7 @@ void register_code_generator_tests()
             printGeneratedCode("backward BEQ returns to the dispatcher through a resumable loop head", generated);
 
             t.IsTrue(generated.find("label_1104:") != std::string::npos, "target should emit a label");
-            t.IsTrue(generated.find("switch (ctx->pc)") != std::string::npos,
+            t.IsTrue(generated.find("switch (resumePc)") != std::string::npos,
                      "resumable backward loop heads should emit a wrapper resume switch");
             t.IsTrue(generated.find("case 0x1104u: goto label_1104;") != std::string::npos,
                      "mid-function backward loop head should be re-enterable after returning to the dispatcher");
@@ -1742,7 +1861,7 @@ void register_code_generator_tests()
 
             t.IsFalse(generated.find("switch (jumpTarget)") != std::string::npos,
                       "unresolved JR via non-RA register should not emit a broad local switch over internal labels");
-            t.IsTrue(generated.find("switch (ctx->pc)") != std::string::npos,
+            t.IsTrue(generated.find("switch (resumePc)") != std::string::npos,
                      "JR fallback labels should be promoted to dispatcher resume sites");
             t.IsTrue(generated.find("case 0x140cu: goto label_140c;") != std::string::npos,
                      "owner resume switch should include internal fallback labels");
@@ -1835,7 +1954,7 @@ void register_code_generator_tests()
                      "configured table target 0x1620 should be emitted");
             t.IsTrue(generated.find("case 0x1630u: goto label_1630;") != std::string::npos,
                      "configured table target 0x1630 should be emitted");
-            t.IsTrue(generated.find("switch (ctx->pc)") == std::string::npos,
+            t.IsTrue(generated.find("switch (resumePc)") == std::string::npos,
                      "configured JR table labels should not emit a top-level dispatcher resume switch");
             t.IsTrue(generated.find("case 0x1600u: goto label_1600;") == std::string::npos,
                      "configured table should avoid broad JR fallback labels");
@@ -1863,12 +1982,10 @@ void register_code_generator_tests()
 
             t.IsFalse(generated.find("switch (jumpTarget)") != std::string::npos,
                       "unresolved JALR should not emit a broad local switch over every internal label");
-            t.IsTrue(generated.find("runtime->dispatchGuestBranch(rdram, ctx, jumpTarget") != std::string::npos,
+            t.IsTrue(generated.find("runtime->callGuest(rdram, ctx, jumpTarget") != std::string::npos,
                      "unresolved JALR should dispatch through the runtime branch helper");
-            t.IsTrue(generated.find("PS2Runtime::GuestBranchKind::IndirectCall") != std::string::npos,
-                     "JALR should retain indirect-call dispatch kind");
-            t.IsTrue(generated.find("0x1514u, 0x151Cu") != std::string::npos,
-                     "JALR should pass call-site and fallthrough PCs to runtime dispatch");
+            t.IsTrue(generated.find("jumpTarget, 0x151Cu") != std::string::npos,
+                     "JALR should pass the fallthrough PC to runtime dispatch");
         });
 
         tc.Run("JALR fallback should not expose epilogue tail-jump labels", [](TestCase &t) {

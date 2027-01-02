@@ -39,6 +39,16 @@ namespace ps2recomp
             }
         }
 
+        // Of a load or store: the base register and the offset, apart. The
+        // host can add the offset itself, and reach a whole frame of the
+        // guest's stack from one register.
+        MemoryOperand operandOf(const Instruction &inst)
+        {
+            const std::string base = fmt::format("GPR_U32(ctx, {})", inst.rs);
+            return {fmt::format("ADD32({}, {})", base, inst.simmediate),
+                    fmt::format("{}, {}", base, static_cast<int32_t>(inst.simmediate))};
+        }
+
         std::string genFastWrite(int width, uint32_t address, const std::string &val)
         {
             const std::string addr = addressLiteral(address);
@@ -82,7 +92,7 @@ namespace ps2recomp
     std::string InstructionTranslator::translateMemoryRead(const Instruction &inst,
                                                            const MemoryAccessHint &memoryHint,
                                                            int width,
-                                                           const std::string &addr) const
+                                                           const MemoryOperand &operand) const
     {
         if (memoryHint.hasAddress)
         {
@@ -97,15 +107,19 @@ namespace ps2recomp
 
         if (inst.isMmio)
         {
-            return fmt::format("runtime->Load{}(rdram, ctx, {})", width, addr);
+            return fmt::format("runtime->Load{}(rdram, ctx, {})", width, operand.address);
         }
-        return fmt::format("READ{}({})", width, addr);
+        if (!operand.parts.empty())
+        {
+            return fmt::format("READ{}_AT({})", width, operand.parts);
+        }
+        return fmt::format("READ{}({})", width, operand.address);
     }
 
     std::string InstructionTranslator::translateMemoryWrite(const Instruction &inst,
                                                             const MemoryAccessHint &memoryHint,
                                                             int width,
-                                                            const std::string &addr,
+                                                            const MemoryOperand &operand,
                                                             const std::string &value) const
     {
         if (memoryHint.hasAddress)
@@ -121,9 +135,13 @@ namespace ps2recomp
 
         if (inst.isMmio)
         {
-            return fmt::format("runtime->Store{}(rdram, ctx, {}, {})", width, addr, value);
+            return fmt::format("runtime->Store{}(rdram, ctx, {}, {})", width, operand.address, value);
         }
-        return fmt::format("WRITE{}({}, {})", width, addr, value);
+        if (!operand.parts.empty())
+        {
+            return fmt::format("WRITE{}_AT({}, {})", width, operand.parts, value);
+        }
+        return fmt::format("WRITE{}({}, {})", width, operand.address, value);
     }
 
     std::string InstructionTranslator::translate(const Instruction &inst, const MemoryAccessHint &memoryHint)
@@ -135,14 +153,14 @@ namespace ps2recomp
 
         const MemoryAccessHint effectiveMemoryHint = effectiveMemoryHintFor(inst, memoryHint);
 
-        auto genRead = [&](int width, const std::string &addr)
+        auto genRead = [&](int width, const MemoryOperand &operand)
         {
-            return translateMemoryRead(inst, effectiveMemoryHint, width, addr);
+            return translateMemoryRead(inst, effectiveMemoryHint, width, operand);
         };
 
-        auto genWrite = [&](int width, const std::string &addr, const std::string &val)
+        auto genWrite = [&](int width, const MemoryOperand &operand, const std::string &val)
         {
-            return translateMemoryWrite(inst, effectiveMemoryHint, width, addr, val);
+            return translateMemoryWrite(inst, effectiveMemoryHint, width, operand, val);
         };
 
         switch (inst.opcode)
@@ -184,42 +202,42 @@ namespace ps2recomp
         case OPCODE_LUI:
             return fmt::format("SET_GPR_S32(ctx, {}, (int32_t)((uint32_t){} << 16));", inst.rt, inst.immediate);
         case OPCODE_LB:
-            return fmt::format("SET_GPR_S32(ctx, {}, (int8_t){});", inst.rt, genRead(8, fmt::format("ADD32(GPR_U32(ctx, {}), {})", inst.rs, inst.simmediate)));
+            return fmt::format("SET_GPR_S32(ctx, {}, (int8_t){});", inst.rt, genRead(8, operandOf(inst)));
         case OPCODE_LH:
-            return fmt::format("SET_GPR_S32(ctx, {}, (int16_t){});", inst.rt, genRead(16, fmt::format("ADD32(GPR_U32(ctx, {}), {})", inst.rs, inst.simmediate)));
+            return fmt::format("SET_GPR_S32(ctx, {}, (int16_t){});", inst.rt, genRead(16, operandOf(inst)));
         case OPCODE_LW:
-            return fmt::format("SET_GPR_S32(ctx, {}, (int32_t){});", inst.rt, genRead(32, fmt::format("ADD32(GPR_U32(ctx, {}), {})", inst.rs, inst.simmediate)));
+            return fmt::format("SET_GPR_S32(ctx, {}, (int32_t){});", inst.rt, genRead(32, operandOf(inst)));
         case OPCODE_LBU:
-            return fmt::format("SET_GPR_U32(ctx, {}, (uint8_t){});", inst.rt, genRead(8, fmt::format("ADD32(GPR_U32(ctx, {}), {})", inst.rs, inst.simmediate)));
+            return fmt::format("SET_GPR_U32(ctx, {}, (uint8_t){});", inst.rt, genRead(8, operandOf(inst)));
         case OPCODE_LHU:
-            return fmt::format("SET_GPR_U32(ctx, {}, (uint16_t){});", inst.rt, genRead(16, fmt::format("ADD32(GPR_U32(ctx, {}), {})", inst.rs, inst.simmediate)));
+            return fmt::format("SET_GPR_U32(ctx, {}, (uint16_t){});", inst.rt, genRead(16, operandOf(inst)));
         case OPCODE_LWU:
-            return fmt::format("SET_GPR_U32(ctx, {}, {});", inst.rt, genRead(32, fmt::format("ADD32(GPR_U32(ctx, {}), {})", inst.rs, inst.simmediate)));
+            return fmt::format("SET_GPR_U32(ctx, {}, {});", inst.rt, genRead(32, operandOf(inst)));
         case OPCODE_SB:
-            return genWrite(8, fmt::format("ADD32(GPR_U32(ctx, {}), {})", inst.rs, inst.simmediate), fmt::format("(uint8_t)GPR_U32(ctx, {})", inst.rt)) + ";";
+            return genWrite(8, operandOf(inst), fmt::format("(uint8_t)GPR_U32(ctx, {})", inst.rt)) + ";";
         case OPCODE_SH:
-            return genWrite(16, fmt::format("ADD32(GPR_U32(ctx, {}), {})", inst.rs, inst.simmediate), fmt::format("(uint16_t)GPR_U32(ctx, {})", inst.rt)) + ";";
+            return genWrite(16, operandOf(inst), fmt::format("(uint16_t)GPR_U32(ctx, {})", inst.rt)) + ";";
         case OPCODE_SW:
-            return genWrite(32, fmt::format("ADD32(GPR_U32(ctx, {}), {})", inst.rs, inst.simmediate), fmt::format("GPR_U32(ctx, {})", inst.rt)) + ";";
+            return genWrite(32, operandOf(inst), fmt::format("GPR_U32(ctx, {})", inst.rt)) + ";";
         case OPCODE_LQ:
-            return fmt::format("SET_GPR_VEC(ctx, {}, {});", inst.rt, genRead(128, fmt::format("ADD32(GPR_U32(ctx, {}), {})", inst.rs, inst.simmediate)));
+            return fmt::format("SET_GPR_VEC(ctx, {}, {});", inst.rt, genRead(128, operandOf(inst)));
         case OPCODE_SQ:
-            return genWrite(128, fmt::format("ADD32(GPR_U32(ctx, {}), {})", inst.rs, inst.simmediate), fmt::format("GPR_VEC(ctx, {})", inst.rt)) + ";";
+            return genWrite(128, operandOf(inst), fmt::format("GPR_VEC(ctx, {})", inst.rt)) + ";";
         case OPCODE_LD:
-            return fmt::format("SET_GPR_U64(ctx, {}, {});", inst.rt, genRead(64, fmt::format("ADD32(GPR_U32(ctx, {}), {})", inst.rs, inst.simmediate)));
+            return fmt::format("SET_GPR_U64(ctx, {}, {});", inst.rt, genRead(64, operandOf(inst)));
         case OPCODE_SD:
-            return genWrite(64, fmt::format("ADD32(GPR_U32(ctx, {}), {})", inst.rs, inst.simmediate), fmt::format("GPR_U64(ctx, {})", inst.rt)) + ";";
+            return genWrite(64, operandOf(inst), fmt::format("GPR_U64(ctx, {})", inst.rt)) + ";";
         case OPCODE_LWC1:
-            return fmt::format("{{ uint32_t bits = {}; float f; std::memcpy(&f, &bits, sizeof(f)); ctx->f[{}] = f; }}", genRead(32, fmt::format("ADD32(GPR_U32(ctx, {}), {})", inst.rs, inst.simmediate)), inst.rt);
+            return fmt::format("{{ uint32_t bits = {}; float f; std::memcpy(&f, &bits, sizeof(f)); ctx->f[{}] = f; }}", genRead(32, operandOf(inst)), inst.rt);
         case OPCODE_SWC1:
             return fmt::format(
                 "{{ float f = ctx->f[{}]; uint32_t bits; std::memcpy(&bits, &f, sizeof(bits)); {}; }}",
                 inst.rt,
-                genWrite(32, fmt::format("ADD32(GPR_U32(ctx, {}), {})", inst.rs, inst.simmediate), "bits"));
+                genWrite(32, operandOf(inst), "bits"));
         case OPCODE_LDC2:
-            return fmt::format("ctx->vu0_vf[{}] = _mm_castsi128_ps({});", inst.rt, genRead(128, fmt::format("ADD32(GPR_U32(ctx, {}), {})", inst.rs, inst.simmediate)));
+            return fmt::format("ctx->vu0_vf[{}] = _mm_castsi128_ps({});", inst.rt, genRead(128, operandOf(inst)));
         case OPCODE_SDC2:
-            return genWrite(128, fmt::format("ADD32(GPR_U32(ctx, {}), {})", inst.rs, inst.simmediate), fmt::format("_mm_castps_si128(ctx->vu0_vf[{}])", inst.rt)) + ";";
+            return genWrite(128, operandOf(inst), fmt::format("_mm_castps_si128(ctx->vu0_vf[{}])", inst.rt)) + ";";
         case OPCODE_DADDI:
             return fmt::format(
                 "{{ int64_t src = (int64_t)GPR_S64(ctx, {}); "
@@ -255,7 +273,7 @@ namespace ps2recomp
                                "uint32_t shift = (7u - offset) << 3; "
                                "uint64_t keepMask = (shift == 0) ? 0ull : ((1ull << shift) - 1ull); "
                                "SET_GPR_U64(ctx, {}, (GPR_U64(ctx, {}) & keepMask) | (mem << shift)); }}",
-                               inst.rs, inst.simmediate, genRead(64, "aligned_addr"), inst.rt, inst.rt);
+                               inst.rs, inst.simmediate, genRead(64, {"aligned_addr", {}}), inst.rt, inst.rt);
 
         case OPCODE_LDR:
             return fmt::format("{{ uint32_t addr = ADD32(GPR_U32(ctx, {}), {}); "
@@ -265,7 +283,7 @@ namespace ps2recomp
                                "uint32_t shift = offset << 3; "
                                "uint64_t keepMask = (offset == 0) ? 0ull : (0xFFFFFFFFFFFFFFFFull << ((8u - offset) << 3)); "
                                "SET_GPR_U64(ctx, {}, (GPR_U64(ctx, {}) & keepMask) | (mem >> shift)); }}",
-                               inst.rs, inst.simmediate, genRead(64, "aligned_addr"), inst.rt, inst.rt);
+                               inst.rs, inst.simmediate, genRead(64, {"aligned_addr", {}}), inst.rt, inst.rt);
 
         case OPCODE_LWL:
             return fmt::format("{{ uint32_t addr = ADD32(GPR_U32(ctx, {}), {}); "
@@ -276,7 +294,7 @@ namespace ps2recomp
                                "uint32_t keepMask = (shift == 0) ? 0u : ((1u << shift) - 1u); "
                                "uint32_t merged = (GPR_U32(ctx, {}) & keepMask) | (mem << shift); "
                                "SET_GPR_S32(ctx, {}, (int32_t)merged); }}",
-                               inst.rs, inst.simmediate, genRead(32, "aligned_addr"), inst.rt, inst.rt);
+                               inst.rs, inst.simmediate, genRead(32, {"aligned_addr", {}}), inst.rt, inst.rt);
 
         case OPCODE_LWR:
             return fmt::format("{{ uint32_t addr = ADD32(GPR_U32(ctx, {}), {}); "
@@ -289,7 +307,7 @@ namespace ps2recomp
                                "uint64_t merged64 = (GPR_U64(ctx, {}) & 0xFFFFFFFF00000000ull) | (uint64_t)merged32; "
                                "if (offset == 0) merged64 = (uint64_t)(int64_t)(int32_t)merged32; "
                                "SET_GPR_U64(ctx, {}, merged64); }}",
-                               inst.rs, inst.simmediate, genRead(32, "aligned_addr"),
+                               inst.rs, inst.simmediate, genRead(32, {"aligned_addr", {}}),
                                inst.rt, inst.rt, inst.rt);
 
         case OPCODE_SWL:
@@ -302,7 +320,7 @@ namespace ps2recomp
                                "uint32_t val = GPR_U32(ctx, {}); "
                                "uint32_t new_data = (old_data & ~mask) | ((val >> shift) & mask); "
                                "{}; }}",
-                               inst.rs, inst.simmediate, genRead(32, "aligned_addr"), inst.rt, genWrite(32, "aligned_addr", "new_data"));
+                               inst.rs, inst.simmediate, genRead(32, {"aligned_addr", {}}), inst.rt, genWrite(32, {"aligned_addr", {}}, "new_data"));
 
         case OPCODE_SWR:
             return fmt::format("{{ uint32_t addr = ADD32(GPR_U32(ctx, {}), {}); "
@@ -314,7 +332,7 @@ namespace ps2recomp
                                "uint32_t val = GPR_U32(ctx, {}); "
                                "uint32_t new_data = (old_data & ~mask) | ((val << shift) & mask); "
                                "{}; }}",
-                               inst.rs, inst.simmediate, genRead(32, "aligned_addr"), inst.rt, genWrite(32, "aligned_addr", "new_data"));
+                               inst.rs, inst.simmediate, genRead(32, {"aligned_addr", {}}), inst.rt, genWrite(32, {"aligned_addr", {}}, "new_data"));
 
         case OPCODE_SDL:
             return fmt::format("{{ uint32_t addr = ADD32(GPR_U32(ctx, {}), {}); "
@@ -326,7 +344,7 @@ namespace ps2recomp
                                "uint64_t val = GPR_U64(ctx, {}); "
                                "uint64_t new_data = (old_data & ~mask) | ((val >> shift) & mask); "
                                "{}; }}",
-                               inst.rs, inst.simmediate, genRead(64, "aligned_addr"), inst.rt, genWrite(64, "aligned_addr", "new_data"));
+                               inst.rs, inst.simmediate, genRead(64, {"aligned_addr", {}}), inst.rt, genWrite(64, {"aligned_addr", {}}, "new_data"));
 
         case OPCODE_SDR:
             return fmt::format("{{ uint32_t addr = ADD32(GPR_U32(ctx, {}), {}); "
@@ -338,7 +356,7 @@ namespace ps2recomp
                                "uint64_t val = GPR_U64(ctx, {}); "
                                "uint64_t new_data = (old_data & ~mask) | ((val << shift) & mask); "
                                "{}; }}",
-                               inst.rs, inst.simmediate, genRead(64, "aligned_addr"), inst.rt, genWrite(64, "aligned_addr", "new_data"));
+                               inst.rs, inst.simmediate, genRead(64, {"aligned_addr", {}}), inst.rt, genWrite(64, {"aligned_addr", {}}, "new_data"));
         case OPCODE_CACHE:
             return "// CACHE instruction (ignored)";
         case OPCODE_PREF:

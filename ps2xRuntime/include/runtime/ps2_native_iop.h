@@ -1,5 +1,6 @@
 #pragma once
 
+#include <cstdint>
 #include <string>
 #include <vector>
 
@@ -23,4 +24,14 @@ namespace ps2_native_iop
     // Called by the runtime; the stream starts with the first native module.
     void startAudio(PS2Runtime &runtime);
     void stopAudio();
+    // The game's time at a vblank, in 48 kHz samples (vblanks so far times
+    // samples per field). The IOP and its sound follow the game's time instead
+    // of the device's, so a game running below full speed plays its music
+    // slightly slower instead of running out of data (dropouts, noise).
+    // PS2X_AUDIO_FREE_RUN=1 turns this off.
+    void reportGuestClock(uint64_t samples);
+    // How much sound the native IOP has played, in 48 kHz samples, for code
+    // that paces data the game streams into it (movie audio). False when no
+    // sound is running.
+    bool soundPlayed(uint64_t &samples);
 }

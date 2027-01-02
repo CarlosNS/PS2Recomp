@@ -1,4 +1,9 @@
 #include "runtime/ee_scheduler.h"
+#include "runtime/gs/gs_frame_stats.h"
+#include "runtime/ps2_geometry_thread.h"
+#include "runtime/video_mode.h"
+#include "runtime/ps2_native_iop.h"
+#include "runtime/ps2_save_state.h"
 #include "EeHostPacing.h"
 
 #include "ps2_log.h"
@@ -19,6 +24,56 @@
 #include <utility>
 #include <vector>
 
+namespace
+{
+    // How many fields the game may run behind the clock and still make up for
+    // later. A second one lets a frame that took too long lean on the next.
+    int64_t catchUpFields()
+    {
+        static const int64_t fields = [] {
+            const char *value = std::getenv("PS2X_CATCH_UP_FIELDS");
+            return std::clamp(value ? std::atol(value) : 1l, 1l, 10l);
+        }();
+        return fields;
+    }
+
+    // DQ8_EE_WAIT_STATS: every 10 s, how long the EE thread slept on the host
+    // clock and what it was waiting for.
+    struct EeWaitStats
+    {
+        bool enabled = std::getenv("DQ8_EE_WAIT_STATS") != nullptr;
+        double idleNs[4] = {}; // nothing scheduled, scheduled event, EE timer, due-event pacing
+        uint64_t idleCount[4] = {};
+        double byType[16] = {};
+        std::chrono::steady_clock::time_point since = std::chrono::steady_clock::now();
+
+        void add(int kind, int eventType, std::chrono::steady_clock::time_point t0)
+        {
+            if (!enabled)
+                return;
+            const auto now = std::chrono::steady_clock::now();
+            const double ns = std::chrono::duration<double, std::nano>(now - t0).count();
+            idleNs[kind] += ns;
+            ++idleCount[kind];
+            if (eventType >= 0 && eventType < 16)
+                byType[eventType] += ns;
+            if (now - since < std::chrono::seconds(10))
+                return;
+            const double secs = std::chrono::duration<double>(now - since).count();
+            std::fprintf(stderr, "[ee:wait] last %.1f s: idle-none %.0f ms (%llu), idle-event %.0f ms (%llu), idle-timer %.0f ms (%llu), due-pacing %.0f ms (%llu); by event type:",
+                         secs, idleNs[0] / 1e6, (unsigned long long)idleCount[0], idleNs[1] / 1e6, (unsigned long long)idleCount[1],
+                         idleNs[2] / 1e6, (unsigned long long)idleCount[2], idleNs[3] / 1e6, (unsigned long long)idleCount[3]);
+            for (int i = 0; i < 16; ++i)
+                if (byType[i] > 0.0)
+                    std::fprintf(stderr, " %d=%.0fms", i, byType[i] / 1e6);
+            std::fprintf(stderr, "\n");
+            *this = EeWaitStats{};
+            since = now;
+        }
+    };
+    EeWaitStats s_eeWaitStats;
+}
+
 // How many times the executor re-entered guest code. The EE clock advances
 // kGuestDispatchCycles per dispatch, so this is what paces the emulated frame.
 std::atomic<uint64_t> g_eeGuestDispatchCount{0};
@@ -35,6 +90,28 @@ std::atomic<uint64_t> g_eeRunLoopIterations{0};
 std::atomic<uint64_t> g_eeRunLoopResumeCount{0};
 std::atomic<uint64_t> g_eeProcessPendingEventsCount{0};
 std::atomic<uint64_t> g_eeEnterGuestCount{0};
+
+namespace
+{
+    // DQ8_EE_IDLE_SKIP=0 turns off skipping idle rotation loops.
+    const bool g_eeIdleSkip = [] {
+        const char *value = std::getenv("DQ8_EE_IDLE_SKIP");
+        return !(value && value[0] == '0');
+    }();
+    // A rotation counts as idle when the thread did no more than this much
+    // since it last got the CPU: return from the syscall stub, a load or
+    // two and the branch back. Two in a row mark the thread as parked.
+    constexpr uint64_t kIdleRotationWorkCycles = 96u;
+    constexpr uint32_t kIdleRotationsToPark = 2u;
+    constexpr uint32_t kIopReplyWaitType = 0x494F5052u; // 'IOPR'
+
+    // DQ8_EE_WAIT_STATS also reports where emulated EE time went.
+    struct EeCycleStats
+    {
+        uint64_t switchCycles = 0, switches = 0, idleCycles = 0, skippedCycles = 0, skips = 0, iopDelays = 0;
+    };
+    EeCycleStats g_eeCycleStats;
+}
 
 namespace
 {
@@ -73,7 +150,6 @@ namespace
     constexpr uint32_t WEF_OR = 0x01u;
     constexpr uint32_t WEF_CLEAR = 0x10u;
     constexpr uint32_t WEF_CLEAR_ALL = 0x20u;
-    constexpr auto kVBlankPeriod = std::chrono::microseconds(16667);
     constexpr auto kVBlankDuration = std::chrono::microseconds(500);
     constexpr uint64_t kAlarmTickMicroseconds = 64u;
     constexpr uint32_t kDebugPublishDispatchInterval = 4096u;
@@ -92,7 +168,16 @@ namespace
         return std::chrono::seconds(wholeSeconds) + std::chrono::nanoseconds(remainingNanoseconds);
     }
 
-    constexpr uint64_t kVBlankPeriodCycles = microsecondsToEeCycles(16667u);
+    // 60 Hz, or 50 Hz in PAL mode (see runtime/video_mode.h).
+    // Read on first use, so a game's main() can still choose the mode.
+    std::chrono::microseconds vblankPeriod()
+    {
+        return std::chrono::microseconds(ps2x::videoFieldRate().periodMicroseconds);
+    }
+    uint64_t vblankPeriodCycles()
+    {
+        return microsecondsToEeCycles(ps2x::videoFieldRate().periodMicroseconds);
+    }
     constexpr uint64_t kVBlankDurationCycles = microsecondsToEeCycles(500u);
     constexpr uint64_t kAlarmTickCycles = microsecondsToEeCycles(kAlarmTickMicroseconds);
 
@@ -119,7 +204,7 @@ namespace
             return;
         const auto hostUs = std::chrono::duration_cast<std::chrono::microseconds>(now.time_since_epoch()).count();
         const auto nextHostUs = std::chrono::duration_cast<std::chrono::microseconds>(
-            (boundary.host + kVBlankPeriod).time_since_epoch()).count();
+            (boundary.host + vblankPeriod()).time_since_epoch()).count();
         std::fprintf(stderr, "[VBlank pacing] tick=%llu cycle=%llu host_us=%lld starts=%llu rebases=%llu max_late_us=%llu next_host_us=%lld\n",
                      static_cast<unsigned long long>(tick), static_cast<unsigned long long>(cycle),
                      static_cast<long long>(hostUs), static_cast<unsigned long long>(trace.starts),
@@ -151,6 +236,16 @@ namespace
 EeScheduler::EeScheduler(PS2Runtime &runtime)
     : m_runtime(runtime)
 {
+    EeCheckpointClock &clock = m_runtime.m_eeClock;
+    clock.cycle = 0;
+    clock.sliceEndCycle = kDefaultTimeSliceCycles;
+    clock.cycleScale = g_eeCycleScale;
+    clock.pendingTimerInterrupts = 0;
+    clock.checkpointPending.store(false, std::memory_order_relaxed);
+    clock.stopRequested.store(false, std::memory_order_relaxed);
+    clock.nextDeadlineCycle.store(0, std::memory_order_relaxed);
+    clock.disturb();
+    m_runtime.memory().followEeClock(&clock.cycle, &clock.quietUntil);
 }
 
 EeScheduler::~EeScheduler()
@@ -200,7 +295,10 @@ void EeScheduler::reset(uint8_t *rdram, const R5900Context &mainContext)
     m_timeSliceExpired = false;
     m_insideInterrupt = false;
     m_pendingEeTimerInterrupts = 0u;
+    m_runtime.memory().settleEeTimers();
     m_eeCycle = 0u;
+    m_runtime.memory().followEeClock(&m_eeCycle, &m_runtime.m_eeClock.quietUntil);
+    m_runtime.m_eeClock.disturb();
     m_sliceEndCycle = kDefaultTimeSliceCycles;
     m_stopRequested.store(false, std::memory_order_release);
     m_checkpointPending.store(false, std::memory_order_release);
@@ -239,8 +337,8 @@ void EeScheduler::reset(uint8_t *rdram, const R5900Context &mainContext)
     m_threadIndex[kMainThreadId] = &m_threads.emplace(main.id, std::move(main)).first->second;
     m_readyQueues[0].push_back(kMainThreadId);
     refreshReadyMask(0);
-    scheduleEvent(m_eeCycle + kVBlankPeriodCycles,
-                  pacingNow() + kVBlankPeriod,
+    scheduleEvent(m_eeCycle + vblankPeriodCycles(),
+                  pacingNow() + vblankPeriod(),
                   EeEvent{EeEventType::VBlankStart, 0, 0});
     publishSnapshotNow();
 }
@@ -248,6 +346,7 @@ void EeScheduler::reset(uint8_t *rdram, const R5900Context &mainContext)
 void EeScheduler::run()
 {
     assertExecutor();
+    ps2x::save::loadPending(m_runtime, *this);
     m_running.store(true, std::memory_order_release);
 
     while (!m_stopRequested.load(std::memory_order_acquire))
@@ -258,6 +357,10 @@ void EeScheduler::run()
         if (m_stopRequested.load(std::memory_order_acquire))
         {
             break;
+        }
+        if (ps2x::save::due(m_vsyncTick)) [[unlikely]]
+        {
+            ps2x::save::saveIfPossible(m_runtime, *this);
         }
 
         if (m_currentThreadId == 0)
@@ -276,6 +379,8 @@ void EeScheduler::run()
                 if (next->id != m_lastRunThreadId)
                 {
                     accountCycles(kThreadSwitchCycles);
+                    g_eeCycleStats.switchCycles += kThreadSwitchCycles;
+                    ++g_eeCycleStats.switches;
                     m_lastRunThreadId = next->id;
                 }
                 makeRunning(*next);
@@ -359,6 +464,7 @@ void EeScheduler::run()
             {
                 GuestInvocation completed = std::move(running->invocations.back());
                 running->invocations.pop_back();
+                releaseInvocationStack(running->id, running->invocations.size());
                 if (completed.onComplete)
                 {
                     try
@@ -470,7 +576,7 @@ void EeScheduler::run()
 void EeScheduler::requestStop()
 {
     m_stopRequested.store(true, std::memory_order_release);
-    m_checkpointPending.store(true, std::memory_order_release);
+    leaveCheckpoint();
     m_eventCv.notify_all();
 }
 
@@ -622,6 +728,12 @@ double EeScheduler::hostSpeed() const
     return m_pacingSpeed;
 }
 
+void EeScheduler::leaveCheckpoint() noexcept
+{
+    m_checkpointPending.store(true, std::memory_order_seq_cst);
+    m_runtime.m_eeClock.disturb();
+}
+
 void EeScheduler::postEvent(EeEvent event)
 {
     if (event.type == EeEventType::Stop)
@@ -634,7 +746,7 @@ void EeScheduler::postEvent(EeEvent event)
         std::lock_guard lock(m_eventMutex);
         m_events.push_back(event);
         m_pendingEventCount.fetch_add(1u, std::memory_order_release);
-        m_checkpointPending.store(true, std::memory_order_release);
+        leaveCheckpoint();
     }
     m_eventCv.notify_one();
 }
@@ -652,7 +764,7 @@ bool EeScheduler::checkpointDue(uint32_t cycles) noexcept
     const uint64_t nextEventCycle = m_nextDeadlineCycle.load(std::memory_order_acquire);
     if (nextEventCycle != 0u && m_eeCycle >= nextEventCycle)
     {
-        m_checkpointPending.store(true, std::memory_order_release);
+        leaveCheckpoint();
         return true;
     }
 
@@ -661,6 +773,11 @@ bool EeScheduler::checkpointDue(uint32_t cycles) noexcept
         return false;
     }
 
+    return checkpointSliceEnd();
+}
+
+bool EeScheduler::checkpointSliceEnd() noexcept
+{
     const GuestThread *running = currentThread();
     if (running != nullptr && hasReadyAtOrAbovePriority(running->currentPriority))
     {
@@ -673,6 +790,34 @@ bool EeScheduler::checkpointDue(uint32_t cycles) noexcept
     return false;
 }
 
+void EeScheduler::noteSyscall() noexcept
+{
+    if (GuestThread *self = currentThread())
+    {
+        ++self->syscallsSinceRun;
+    }
+}
+
+void EeScheduler::delayCurrentForIop(uint64_t cycles)
+{
+    assertExecutor();
+    GuestThread *self = currentThread();
+    if (cycles == 0u || !self || m_activeFiber == nullptr || m_insideInterrupt || !self->invocations.empty() ||
+        getRegU32(&self->context, 2) != 0u)
+    {
+        return;
+    }
+    const uint64_t token = ++m_iopDelaySequence;
+    ++g_eeCycleStats.iopDelays;
+    // Due on the EE clock alone. The earliest host time point that is not
+    // the "no deadline" value processDueDeadlines uses.
+    scheduleEvent(m_eeCycle + cycles,
+                  std::chrono::steady_clock::time_point{std::chrono::steady_clock::duration{1}},
+                  EeEvent{EeEventType::ExternalWake, kIopReplyWaitType, token});
+    // Wakes with KE_OK in $v0, which is what the call returned.
+    blockCurrentResumable(EeWaitState{EeWaitReason::External, EeExternalWait{kIopReplyWaitType, token}});
+}
+
 void EeScheduler::accountCycles(uint32_t cycles) noexcept
 {
     // DQ8_EE_CYCLE_SCALE multiplies the charge per guest safe point. The model
@@ -682,11 +827,11 @@ void EeScheduler::accountCycles(uint32_t cycles) noexcept
     // Only raises the floor: a frame still cannot retire before its host
     // deadline, so this can never run the game faster than real time.
     const uint64_t elapsed = std::max<uint64_t>(1u, cycles) * g_eeCycleScale;
-    m_eeCycle += elapsed;
-    m_pendingEeTimerInterrupts |= m_runtime.memory().advanceEeTimers(elapsed);
+    m_eeCycle += elapsed; // the timers follow it
+    m_pendingEeTimerInterrupts |= m_runtime.memory().advanceEeTimers(0u);
     if (m_pendingEeTimerInterrupts != 0u)
     {
-        m_checkpointPending.store(true, std::memory_order_release);
+        leaveCheckpoint();
     }
 }
 
@@ -1070,6 +1215,10 @@ int EeScheduler::rotateReadyQueue(int priority, bool interruptSafe)
     }
 
     GuestThread *self = currentThread();
+    if (self && g_eeIdleSkip)
+    {
+        skipIdleRotations(*self);
+    }
     if (self && self->currentPriority == priority)
     {
         // Rotating a singleton would immediately select this same thread.
@@ -1077,6 +1226,8 @@ int EeScheduler::rotateReadyQueue(int priority, bool interruptSafe)
         const int firstReady = firstReadyPriority();
         if ((firstReady < 0 || firstReady > priority) && !m_rescheduleRequested)
         {
+            self->runStartCycle = m_eeCycle;
+            self->syscallsSinceRun = 0;
             return KE_OK;
         }
         enqueueReady(*self);
@@ -1096,6 +1247,59 @@ int EeScheduler::rotateReadyQueue(int priority, bool interruptSafe)
     (void)interruptSafe;
     publishSnapshot();
     return KE_OK;
+}
+
+// Games park spare threads in loops that only call RotateThreadReadyQueue,
+// some also re-reading a flag: DQ8 keeps three at its lowest priority while
+// the frame waits for vblank. Hardware spends that time rotating; here each
+// rotation is a syscall and a host stack switch for a few hundred emulated
+// cycles, which fills the frame's idle time with host work. When every
+// thread that could run is parked like that and nothing is pending, nothing
+// can change before the next scheduled event, so the clock jumps there, as
+// it does when no thread is ready at all.
+void EeScheduler::skipIdleRotations(GuestThread &self)
+{
+    const bool idleRun = self.syscallsSinceRun <= 1u &&
+                         m_eeCycle - self.runStartCycle <= kIdleRotationWorkCycles;
+    self.idleRotations = idleRun ? self.idleRotations + 1u : 0u;
+    if (self.idleRotations < kIdleRotationsToPark ||
+        !m_pendingInvocations.empty() ||
+        m_checkpointPending.load(std::memory_order_acquire) ||
+        m_pendingEventCount.load(std::memory_order_acquire) != 0u ||
+        m_pendingEeTimerInterrupts != 0u)
+    {
+        return;
+    }
+    for (const auto &queue : m_readyQueues)
+    {
+        for (const int id : queue)
+        {
+            const GuestThread *other = thread(id);
+            if (!other || other->idleRotations < kIdleRotationsToPark || !other->invocations.empty())
+            {
+                return;
+            }
+        }
+    }
+    const uint64_t nextEvent = m_nextDeadlineCycle.load(std::memory_order_acquire);
+    if (nextEvent == 0u || nextEvent <= m_eeCycle)
+    {
+        return;
+    }
+    uint64_t remaining = std::min(nextEvent - m_eeCycle, m_runtime.memory().cyclesUntilNextEeTimerInterrupt());
+    remaining /= g_eeCycleScale;
+    if (remaining == 0u)
+    {
+        return;
+    }
+    g_eeCycleStats.skippedCycles += remaining * g_eeCycleScale;
+    ++g_eeCycleStats.skips;
+    while (remaining > 0u)
+    {
+        const uint32_t step = static_cast<uint32_t>(std::min<uint64_t>(remaining, std::numeric_limits<uint32_t>::max()));
+        accountCycles(step);
+        remaining -= step;
+    }
 }
 
 int EeScheduler::releaseWait(int id, bool interruptSafe)
@@ -1439,7 +1643,7 @@ void EeScheduler::queueInvocation(GuestInvocation invocation)
     assertExecutor();
     invocation.sequence = ++m_invocationSequence;
     m_pendingInvocations.push_back(std::move(invocation));
-    m_checkpointPending.store(true, std::memory_order_release);
+    leaveCheckpoint();
 }
 
 [[noreturn]] void EeScheduler::invokeCurrent(GuestInvocation invocation)
@@ -1525,6 +1729,22 @@ uint32_t EeScheduler::invocationStackTop()
     }
     m_invocationStackTops.emplace(key, top);
     return top;
+}
+
+// The stack an invocation got at this depth is free again once it retires.
+// Keeping it keyed to the thread instead strands one per thread and depth
+// that ever took an interrupt, and the pool runs dry once the timing spreads
+// interrupts over more threads.
+void EeScheduler::releaseInvocationStack(int threadId, size_t depth)
+{
+    const uint64_t key = (static_cast<uint64_t>(static_cast<uint32_t>(threadId)) << 32u) |
+                         static_cast<uint32_t>(depth);
+    const auto it = m_invocationStackTops.find(key);
+    if (it != m_invocationStackTops.end())
+    {
+        m_freeInvocationStacks.push_back(it->second);
+        m_invocationStackTops.erase(it);
+    }
 }
 
 // Stacks are keyed per (thread, depth) and the pool only bumps down, so without
@@ -2133,6 +2353,7 @@ void EeScheduler::enterGuest(GuestThread &thread)
     m_activeFiber = thread.fiber.get();
     m_dispatchedThreadId = thread.id;
     thread.inGuestCall = true;
+    m_runtime.m_eeClock.leaving = false;
     m_activeFiber->resume();
     m_activeFiber = previous;
     // Cleared by the fiber when a dispatch finishes; still set means it
@@ -2155,6 +2376,8 @@ void EeScheduler::makeRunning(GuestThread &item)
     assert(item.status == EeThreadStatus::Ready);
     item.status = EeThreadStatus::Running;
     m_currentThreadId = item.id;
+    item.runStartCycle = m_eeCycle;
+    item.syscallsSinceRun = 0;
     renewTimeSlice();
 }
 
@@ -2237,6 +2460,7 @@ void EeScheduler::blockCurrentResumable(EeWaitState wait)
 
 void EeScheduler::makeReady(GuestThread &item, int result, bool interruptSafe)
 {
+    item.idleRotations = 0;
     auto completion = std::move(item.wait.completion);
     item.wait = {};
     setReturnS32(&item.activeContext(), result);
@@ -2260,7 +2484,7 @@ void EeScheduler::requestPreemptionIfHigher(const GuestThread &readyThread, bool
     m_rescheduleRequested = true;
     if (interruptSafe || m_insideInterrupt)
     {
-        m_checkpointPending.store(true, std::memory_order_release);
+        leaveCheckpoint();
     }
 }
 
@@ -2338,7 +2562,8 @@ void EeScheduler::processPendingEvents()
     const bool pendingWork = m_pendingEventCount.load(std::memory_order_acquire) != 0u ||
                              cycleEventDue ||
                              m_stopRequested.load(std::memory_order_acquire);
-    m_checkpointPending.store(pendingWork, std::memory_order_release);
+    m_checkpointPending.store(pendingWork, std::memory_order_seq_cst);
+    m_runtime.m_eeClock.disturb();
     applyPendingPreemption();
 }
 
@@ -2360,7 +2585,12 @@ void EeScheduler::processDueDeadlines()
         std::chrono::steady_clock::time_point pacingDeadline{};
         {
             std::unique_lock lock(m_eventMutex);
-            const auto now = pacingNow();
+            // Events due on the EE clock alone (IOP reply delays, ~100 a
+            // frame) carry the earliest host time point; when only those are
+            // due, every candidate is due at any wall time and the clock
+            // reads (a lock and clock_gettime each) can be skipped.
+            constexpr std::chrono::steady_clock::time_point kEeClockOnly{std::chrono::steady_clock::duration{1}};
+            bool needWallClock = false;
             for (const ScheduledEvent &item : m_deadlines)
             {
                 if (item.deadlineCycle <= m_eeCycle &&
@@ -2369,7 +2599,10 @@ void EeScheduler::processDueDeadlines()
                 {
                     pacingDeadline = item.hostDeadline;
                 }
+                if (item.deadlineCycle <= m_eeCycle && item.hostDeadline > kEeClockOnly)
+                    needWallClock = true;
             }
+            const auto now = needWallClock ? pacingNow() : std::chrono::steady_clock::time_point::max();
 
             if (pacingDeadline == std::chrono::steady_clock::time_point{})
             {
@@ -2379,9 +2612,11 @@ void EeScheduler::processDueDeadlines()
 
             if (now < pacingDeadline)
             {
+                const auto waitStart = std::chrono::steady_clock::now();
                 pacingWaitUntil(lock, pacingDeadline, [this]()
                                 { return !m_events.empty() ||
                                          m_stopRequested.load(std::memory_order_acquire); });
+                s_eeWaitStats.add(3, -1, waitStart);
                 if (!m_events.empty() || m_stopRequested.load(std::memory_order_acquire))
                 {
                     updateNextDeadline();
@@ -2389,7 +2624,7 @@ void EeScheduler::processDueDeadlines()
                 }
             }
 
-            const auto pacedNow = pacingNow();
+            const auto pacedNow = needWallClock ? pacingNow() : std::chrono::steady_clock::time_point::max();
             auto firstFuture = std::partition(m_deadlines.begin(), m_deadlines.end(),
                                               [this, pacedNow](const ScheduledEvent &item)
                                               { return item.deadlineCycle <= m_eeCycle &&
@@ -2429,13 +2664,13 @@ void EeScheduler::processDueDeadlines()
                 // Preserve the guest event stream while bounding old host debt.
                 // Both children belong to this same host VBlank boundary.
                 const auto now = pacingNow();
-                const auto boundary = ee_host_pacing::vblankBoundary(scheduled.hostDeadline, now, kVBlankPeriod);
+                const auto boundary = ee_host_pacing::vblankBoundary(scheduled.hostDeadline, now, vblankPeriod() * catchUpFields());
                 traceVBlankPacing(m_vsyncTick + 1u, scheduled.deadlineCycle, now, boundary);
                 scheduleEvent(scheduled.deadlineCycle + kVBlankDurationCycles,
                               boundary.host + kVBlankDuration,
                               EeEvent{EeEventType::VBlankEnd, 0, m_vsyncTick + 1u});
-                scheduleEvent(scheduled.deadlineCycle + kVBlankPeriodCycles,
-                              boundary.host + kVBlankPeriod,
+                scheduleEvent(scheduled.deadlineCycle + vblankPeriodCycles(),
+                              boundary.host + vblankPeriod(),
                               EeEvent{EeEventType::VBlankStart, 0, 0});
             }
             processEvent(scheduled.event);
@@ -2451,8 +2686,23 @@ void EeScheduler::processEvent(const EeEvent &event)
         requestStop();
         break;
     case EeEventType::VBlankStart:
+        if (s_eeWaitStats.enabled && m_vsyncTick != 0u && (m_vsyncTick % 600u) == 0u)
+        {
+            const EeCycleStats &c = g_eeCycleStats;
+            std::fprintf(stderr, "[ee:cycles] last 600 vsyncs, per vsync: thread switches %.0f (%.0f cycles), idle %.0f cycles, "
+                                 "idle rotations skipped %.0f cycles (%.1f), IOP reply delays %.0f\n",
+                         c.switches / 600.0, c.switchCycles / 600.0, c.idleCycles / 600.0, c.skippedCycles / 600.0,
+                         c.skips / 600.0, c.iopDelays / 600.0);
+            g_eeCycleStats = {};
+        }
         ++m_vsyncTick;
         m_runtime.memory().gs().vsyncTick.store(m_vsyncTick, std::memory_order_release);
+        {
+            // The EE cycle counter runs ahead of the fields shown when the game
+            // falls behind, so the sound follows the vblank count.
+            const auto &rate = ps2x::videoFieldRate();
+            ps2_native_iop::reportGuestClock(m_vsyncTick * 48000u * rate.denominator / rate.numerator);
+        }
         if ((m_vsyncTick & 1u) != 0u)
         {
             m_runtime.memory().gs().csr.fetch_or(0x2000ull, std::memory_order_acq_rel);
@@ -2461,6 +2711,12 @@ void EeScheduler::processEvent(const EeEvent &event)
         {
             m_runtime.memory().gs().csr.fetch_and(~0x2000ull, std::memory_order_acq_rel);
         }
+        gsVBlank(m_runtime.gsPresentation(), [this](const std::function<void()> &call) {
+            if (PS2GeometryThread *geometry = m_runtime.memory().geometryThread())
+                geometry->post(call);
+            else
+                call();
+        });
         writeGuestU32(m_vsyncFlagAddress, 1u);
         if (m_vsyncTickAddress != 0u)
         {
@@ -2494,6 +2750,10 @@ void EeScheduler::processEvent(const EeEvent &event)
         dispatchIrq(false, 3u);
         break;
     case EeEventType::Dmac:
+        if (event.id == 1u)
+            m_runtime.memory().finishList();
+        for (const uint32_t cause : m_runtime.memory().consumeCompletedDmacCauses())
+            dispatchIrq(true, cause);
         break;
     case EeEventType::Alarm:
     {
@@ -2591,13 +2851,16 @@ void EeScheduler::waitForEvent()
     const bool hasTimerDeadline = timerCycles != std::numeric_limits<uint64_t>::max();
     if (m_deadlines.empty() && !hasTimerDeadline)
     {
+        const auto t0 = std::chrono::steady_clock::now();
         m_eventCv.wait(lock, [this]()
                        { return !m_events.empty() || m_stopRequested.load(std::memory_order_acquire); });
+        s_eeWaitStats.add(0, -1, t0);
         return;
     }
 
     uint64_t deadlineCycle = 0u;
     auto hostDeadline = std::chrono::steady_clock::time_point::max();
+    int waitKind = 1, waitType = -1;
     if (!m_deadlines.empty())
     {
         const auto next = std::min_element(m_deadlines.begin(), m_deadlines.end(),
@@ -2611,6 +2874,8 @@ void EeScheduler::waitForEvent()
                                            });
         deadlineCycle = next->deadlineCycle;
         hostDeadline = next->hostDeadline;
+        waitKind = 1;
+        waitType = static_cast<int>(next->event.type);
     }
     if (hasTimerDeadline)
     {
@@ -2619,15 +2884,20 @@ void EeScheduler::waitForEvent()
         {
             deadlineCycle = m_eeCycle + timerCycles;
             hostDeadline = timerHostDeadline;
+            waitKind = 2;
+            waitType = -1;
         }
     }
 
+    const auto waitStart = std::chrono::steady_clock::now();
     const bool signaled = pacingWaitUntil(lock, hostDeadline, [this]()
                                           { return !m_events.empty() ||
                                                    m_stopRequested.load(std::memory_order_acquire); });
+    s_eeWaitStats.add(waitKind, waitType, waitStart);
     if (!signaled)
     {
         const uint64_t elapsed = deadlineCycle > m_eeCycle ? deadlineCycle - m_eeCycle : 0u;
+        g_eeCycleStats.idleCycles += elapsed;
         lock.unlock();
         uint64_t remaining = elapsed;
         while (remaining > 0u)
@@ -2636,7 +2906,7 @@ void EeScheduler::waitForEvent()
             accountCycles(step);
             remaining -= step;
         }
-        m_checkpointPending.store(true, std::memory_order_release);
+        leaveCheckpoint();
     }
 }
 
@@ -2652,11 +2922,19 @@ void EeScheduler::scheduleEvent(uint64_t deadlineCycle,
     m_eventCv.notify_one();
 }
 
+void EeScheduler::scheduleDmac(uint64_t cycles, uint32_t cause)
+{
+    // In guest time alone: 1 ns, as one that never waits for the wall clock.
+    scheduleEvent(m_eeCycle + cycles, std::chrono::steady_clock::time_point{std::chrono::steady_clock::duration{1}},
+                  EeEvent{EeEventType::Dmac, cause, 0});
+}
+
 void EeScheduler::updateNextDeadline()
 {
     if (m_deadlines.empty())
     {
-        m_nextDeadlineCycle.store(0u, std::memory_order_release);
+        m_nextDeadlineCycle.store(0u, std::memory_order_seq_cst);
+        m_runtime.m_eeClock.disturb();
         return;
     }
     const auto it = std::min_element(m_deadlines.begin(), m_deadlines.end(),
@@ -2668,7 +2946,8 @@ void EeScheduler::updateNextDeadline()
                                          }
                                          return left.sequence < right.sequence;
                                      });
-    m_nextDeadlineCycle.store(it->deadlineCycle, std::memory_order_release);
+    m_nextDeadlineCycle.store(it->deadlineCycle, std::memory_order_seq_cst);
+    m_runtime.m_eeClock.disturb();
 }
 
 bool EeScheduler::hasReadyAtOrAbovePriority(int priority) const

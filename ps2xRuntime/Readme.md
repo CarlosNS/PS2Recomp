@@ -93,6 +93,12 @@ been loaded in place of a recorded one at the same address, entered at the
 same points. Programs the game builds at run time, or loads at an address
 nothing was recorded at, still need a recording.
 
+Pairings need no recording. `tools/compile_vu_static.py`, whose routines have
+their timing resolved at build time, keeps each subroutine a program calls with
+`JALR` apart from it, so any program runs with whichever of the recorded
+subroutines is loaded. `PS2_VU_STATIC=verify` checks those routines against the
+timed ones while a game runs.
+
 The FMAC arithmetic has fast paths with exact fallbacks, NEON on AArch64 and
 SSE2 on x86. Other hosts get a plain C++ path. All three can be tested on an ARM
 machine: `PS2X_VU_PROGRAM_SSE` builds the SSE2 one through sse2neon, and

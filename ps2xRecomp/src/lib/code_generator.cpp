@@ -161,6 +161,11 @@ namespace ps2recomp
         m_reporter = reporter;
     }
 
+    void CodeGenerator::setReplaceableFunctions(const std::vector<uint32_t> &addresses)
+    {
+        m_replaceableFunctions.emplace(addresses.begin(), addresses.end());
+    }
+
     std::string CodeGenerator::getFunctionName(uint32_t address) const
     {
         auto it = m_renamedFunctions.find(address);

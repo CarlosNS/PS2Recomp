@@ -1,5 +1,7 @@
 #pragma once
 
+#include "ps2x/archive.h"
+
 #include <array>
 #include <cstdint>
 #include <vector>
@@ -43,6 +45,25 @@ namespace ps2x::iop::lle
 
         uint16_t *ram() { return m_ram.data(); }
 
+        void serialize(save::Archive &ar)
+        {
+            ar.bytes(m_ram.data(), m_ram.size() * sizeof(m_ram[0]));
+            ar(m_regs, m_cores, m_irqInfo, m_outputPos);
+            m_awake = {kAllVoices, kAllVoices};
+        }
+
+        // Diagnostics (PS2X_SPU_TRACE): per core, sums over the samples since
+        // the last reset of the voice mix and of the AutoDMA input, squared,
+        // and of the input's sample-to-sample jumps, to tell music from noise.
+        struct Probe
+        {
+            uint32_t samples = 0;
+            int64_t voiceSq[2]{}, inputSq[2]{}, inputJump[2]{};
+            int32_t lastInput[2]{};
+            uint32_t noiseVoices[2]{};
+        };
+        Probe *probe = nullptr;
+
     private:
         struct Envelope
         {
@@ -58,6 +79,7 @@ namespace ps2x::iop::lle
             int32_t counter = 0;
             void set(uint16_t value);
             void update();
+            bool sweeps() const { return (reg & 0x8000u) != 0u; }
         };
 
         struct Voice
@@ -106,7 +128,8 @@ namespace ps2x::iop::lle
         void keyOff(int core, uint32_t mask);
         void checkIrq(uint32_t address);
         void decodeBlock(int core, Voice &voice);
-        int32_t voiceSample(int core, int index);
+        void advanceVoice(int core, int index);
+        int32_t voiceSample(const Voice &voice) const;
         void stepEnvelope(Voice &voice);
         void stepNoise(Core &core);
         void readInput(int core);
@@ -116,6 +139,11 @@ namespace ps2x::iop::lle
         std::vector<uint16_t> m_ram;
         std::array<uint16_t, 0x400> m_regs{};
         std::array<Core, 2> m_cores{};
+        // Per core, the voices that make sound or whose volume may still be
+        // sweeping; the others have nothing to work out between samples. Not
+        // part of a saved state: with every bit set it finds out by itself.
+        static constexpr uint32_t kAllVoices = 0xFFFFFFu;
+        std::array<uint32_t, 2> m_awake{kAllVoices, kAllVoices};
         uint16_t m_irqInfo = 0;
         uint32_t m_outputPos = 0;
     };

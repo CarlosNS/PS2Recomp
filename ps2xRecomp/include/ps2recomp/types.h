@@ -6,6 +6,7 @@
 #include <cstdint>
 #include <unordered_map>
 #include <map>
+#include <optional>
 
 namespace ps2recomp
 {
@@ -189,6 +190,11 @@ namespace ps2recomp
         std::vector<std::string> stubImplementations;
         std::unordered_map<uint32_t, uint32_t> mmioByInstructionAddress;
         std::vector<JumpTable> jumpTables;
+        // Guest functions the host may put another in place of
+        // (PS2Runtime::replaceFunction). With the list, even an empty one,
+        // calls to every other function go straight to it, without a look at
+        // the table.
+        std::optional<std::vector<uint32_t>> replaceableFunctions;
     };
 
 } // namespace ps2recomp

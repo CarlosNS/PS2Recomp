@@ -70,6 +70,11 @@ namespace ps2_syscalls
         runtime->eeScheduler().dispatchIrq(true, cause);
     }
 
+    void endDmacTransferIn(PS2Runtime *runtime, uint64_t cycles, uint32_t cause)
+    {
+        runtime->eeScheduler().scheduleDmac(cycles, cause);
+    }
+
     uint64_t GetCurrentVSyncTick(PS2Runtime *runtime)
     {
         return runtime->eeScheduler().currentVSyncTick();

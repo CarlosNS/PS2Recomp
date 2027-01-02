@@ -1,5 +1,7 @@
+#include "runtime/ps2_guest_sources.h"
 #include "Common.h"
 #include "MemoryCard.h"
+#include "runtime/ps2_save_state.h"
 
 namespace ps2_stubs
 {
@@ -90,6 +92,19 @@ namespace ps2_stubs
         std::unordered_map<int32_t, McOpenFile> g_mcFiles;
         std::array<McPortState, 2> g_mcPorts{};
         int32_t g_cvMcFileCursor = 0;
+
+        const ps2x::save::Section g_memoryCardSection(
+            "memory card", 1u,
+            [](ps2x::save::Archive &ar) {
+                std::lock_guard lock(g_mcStateMutex);
+                ar(g_mcNextFd, g_mcLastCmd, g_mcCommandPending, g_mcLastResult, g_cvMcFileCursor);
+                for (McPortState &port : g_mcPorts)
+                    ar(port.currentDir, port.formatted);
+            },
+            [](uint64_t) -> const char * {
+                std::lock_guard lock(g_mcStateMutex);
+                return g_mcFiles.empty() ? nullptr : "the game is using the memory card";
+            });
 
         constexpr int32_t kCvMcSaveFileBytes = 0x838;
         constexpr int32_t kCvMcConfigFileBytes = 0x34;
@@ -1108,6 +1123,7 @@ namespace ps2_stubs
             }
             else
             {
+                ps2GuestMemoryAboutToChange(dst, static_cast<size_t>(size));
                 const size_t bytesRead = std::fread(dst, 1u, static_cast<size_t>(size), it->second.file);
                 result = std::ferror(it->second.file) ? kMcResultDeniedPermit : static_cast<int32_t>(bytesRead);
                 if (std::ferror(it->second.file))

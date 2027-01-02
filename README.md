@@ -1,5 +1,17 @@
 ## PS2Recomp: PlayStation 2 Static Recompiler (Experimental)
 
+> **This fork** carries the changes that the handheld port of Dragon Quest VIII
+> needs (ARM64, speed, VU1 programs compiled ahead of time, saved states, sound).
+> The port, how to build it and how to go on with it are in
+> [CarlosNS/DQ8-Recompiled](https://github.com/CarlosNS/DQ8-Recompiled).
+> It comes from [Sinan-Karakaya/PS2Recomp](https://github.com/Sinan-Karakaya/PS2Recomp),
+> a fork of [ran-j/PS2Recomp](https://github.com/ran-j/PS2Recomp), the original
+> project, which the rest of this page describes.
+>
+> **Este repositorio** lleva los cambios que necesita el port de Dragon Quest VIII
+> para consolas portátiles. El port, cómo se compila y cómo continuarlo están en
+> [CarlosNS/DQ8-Recompiled](https://github.com/CarlosNS/DQ8-Recompiled/blob/main/README.es.md).
+
 [![Discord](https://img.shields.io/badge/Discord-Join%20Server-5865F2?logo=discord&logoColor=white)](https://discord.gg/JQ8mawxUEf)
 
 Also check our [WIKI](https://github.com/ran-j/PS2Recomp/wiki)

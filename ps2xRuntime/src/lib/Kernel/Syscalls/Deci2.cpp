@@ -1,6 +1,7 @@
 #include "System.h"
 #include "Common.h"
 #include "ps2_runtime.h"
+#include "runtime/ps2_save_state.h"
 
 #include <cstdlib>
 
@@ -19,6 +20,11 @@ namespace
     std::unordered_map<int32_t, Deci2Session> g_deci2Sessions;
     int32_t g_nextDeci2Socket = 1;
     std::atomic<uint32_t> g_deci2LogCount{0};
+
+    const ps2x::save::Section g_deci2Section("deci2", 1u, [](ps2x::save::Archive &ar) {
+        std::lock_guard lock(g_deci2Mutex);
+        ar(g_deci2Sessions, g_nextDeci2Socket);
+    });
 
     static bool readDeci2U32(uint8_t *rdram, uint32_t guestAddr, uint32_t &value)
     {

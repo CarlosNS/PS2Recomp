@@ -131,11 +131,15 @@ namespace ps2recomp
             return;
         }
 
-        m_ss << fmt::format("{}ctx->pc = 0x{:X}u;\n", indent, delayPc());
-        m_ss << fmt::format("{}ctx->in_delay_slot = true;\n", indent);
-        m_ss << fmt::format("{}ctx->branch_pc = 0x{:X}u;\n", indent, branchPc());
-
         const std::string code = delaySlotCode();
+        const bool needsPc = needsCurrentPc(code);
+        if (needsPc)
+        {
+            m_ss << fmt::format("{}ctx->pc = 0x{:X}u;\n", indent, delayPc());
+            m_ss << fmt::format("{}ctx->in_delay_slot = true;\n", indent);
+            m_ss << fmt::format("{}ctx->branch_pc = 0x{:X}u;\n", indent, branchPc());
+        }
+
         std::istringstream lines(code);
         std::string line;
         while (std::getline(lines, line))
@@ -146,7 +150,10 @@ namespace ps2recomp
             }
         }
 
-        m_ss << fmt::format("{}ctx->in_delay_slot = false;\n", indent);
+        if (needsPc)
+        {
+            m_ss << fmt::format("{}ctx->in_delay_slot = false;\n", indent);
+        }
     }
 
     void ControlFlowEmitter::emitResumeFromDelaySlotEntry()
@@ -207,6 +214,17 @@ namespace ps2recomp
         m_ss << fmt::format("{}}}\n", indent);
     }
 
+    // callGuest publishes the target's PC itself. With the function's name the
+    // call goes straight to it.
+    void ControlFlowEmitter::emitGuestCall(std::string_view targetExpression, std::string_view indent, std::string_view function,
+                                           bool toItself)
+    {
+        m_ss << fmt::format("{}if (!runtime->{}(rdram, ctx, {}, 0x{:X}u{}{})) {{\n",
+                            indent, toItself ? "callItself" : "callGuest", targetExpression, fallthroughPc(), function.empty() ? "" : ", ", function);
+        m_ss << fmt::format("{}    return;\n", indent);
+        m_ss << fmt::format("{}}}\n", indent);
+    }
+
     bool ControlFlowEmitter::emitDirectFunctionJumpIfAvailable(uint32_t target, StaticBranchKind kind, std::string_view indent)
     {
         if (kind != StaticBranchKind::Jump)
@@ -226,25 +244,28 @@ namespace ps2recomp
 
     void ControlFlowEmitter::emitExternalJumpDispatch(uint32_t target, StaticBranchKind kind, std::string_view indent)
     {
-        const bool isCall = kind == StaticBranchKind::Call;
+        if (kind == StaticBranchKind::Call)
+        {
+            std::string function;
+            if (m_gen.m_replaceableFunctions && !m_gen.m_replaceableFunctions->contains(target))
+            {
+                function = m_gen.getFunctionName(target);
+            }
+            emitGuestCall(fmt::format("0x{:X}u", target), indent, function, target == m_function.start);
+            return;
+        }
         emitRuntimeBranchDispatch(fmt::format("0x{:X}u", target),
                                   branchPc(),
-                                  isCall ? fallthroughPc() : 0u,
-                                  isCall ? "DirectCall" : "DirectJump",
-                                  isCall ? "JAL" : "J",
+                                  0u,
+                                  "DirectJump",
+                                  "J",
                                   indent,
                                   true);
     }
 
     void ControlFlowEmitter::emitExternalRegisterCallDispatch(std::string_view jumpTargetExpression, std::string_view indent)
     {
-        emitRuntimeBranchDispatch(jumpTargetExpression,
-                                  branchPc(),
-                                  fallthroughPc(),
-                                  "IndirectCall",
-                                  "JALR",
-                                  indent,
-                                  true);
+        emitGuestCall(jumpTargetExpression, indent);
     }
 
     void ControlFlowEmitter::emitExternalRegisterJumpDispatch(std::string_view jumpTargetExpression,
@@ -330,18 +351,25 @@ namespace ps2recomp
         emitDelaySlot("    ");
 
         const uint32_t target = buildAbsoluteJumpTarget(m_branchInst.address, m_branchInst.target);
-        if (isInternalTarget(target))
+        // A function that calls itself does it like any other: gone to with a
+        // goto, its return would leave every caller up to the scheduler.
+        const bool recursive = kind == StaticBranchKind::Call && target == m_function.start;
+        if (isInternalTarget(target) && !recursive)
         {
             emitInternalTarget(target, branchPc(), "    ");
             return;
         }
 
-        m_ss << fmt::format("    ctx->pc = 0x{:X}u;\n", target);
-
-        if (kind == StaticBranchKind::Call && emitRelocationCallIfAvailable(kind, "    "))
+        if (kind == StaticBranchKind::Call)
         {
+            if (!emitRelocationCallIfAvailable(kind, "    "))
+            {
+                emitExternalJumpDispatch(target, kind, "    ");
+            }
             return;
         }
+
+        m_ss << fmt::format("    ctx->pc = 0x{:X}u;\n", target);
 
         if (emitDirectFunctionJumpIfAvailable(target, kind, "    "))
         {
@@ -366,7 +394,10 @@ namespace ps2recomp
         }
 
         emitDelaySlot("        ");
-        m_ss << "        ctx->pc = jumpTarget;\n";
+        if (kind == RegisterBranchKind::Jump || !sortedInternalTargets.empty())
+        {
+            m_ss << "        ctx->pc = jumpTarget;\n";
+        }
 
         if (!sortedInternalTargets.empty())
         {
@@ -558,7 +589,12 @@ namespace ps2recomp
     {
         (void)m_function;
         emitResumeFromDelaySlotEntry();
-        m_ss << fmt::format("    ctx->pc = 0x{:X}u;\n", branchPc());
+        // A conditional branch sets the PC again on both of its ways.
+        const bool conditional = m_branchInst.isBranch && !m_branchInst.isJump && !m_branchInst.isCall;
+        if (!conditional)
+        {
+            m_ss << fmt::format("    ctx->pc = 0x{:X}u;\n", branchPc());
+        }
 
         if (m_branchInst.opcode == OPCODE_J || m_branchInst.opcode == OPCODE_JAL)
         {

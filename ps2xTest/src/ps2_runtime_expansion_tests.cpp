@@ -48,6 +48,44 @@ namespace
         return static_cast<int32_t>(::getRegU32(&ctx, reg));
     }
 
+    // What the recompiler emits for a two-byte struct copy loop, with or
+    // without the call at its head; false when it left for the scheduler.
+    bool runCopyLoop(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime, bool skip)
+    {
+        for (;;)
+        {
+            if (skip)
+                Ps2SkipCopyLoop<6, 5, 4, 2, 1>(rdram, ctx, runtime);
+            SET_GPR_S32(ctx, 3, (int8_t)READ8(ADD32(GPR_U32(ctx, 6), 0)));
+            SET_GPR_S32(ctx, 4, (int32_t)ADD32(GPR_U32(ctx, 4), 4294967295));
+            SET_GPR_S32(ctx, 2, (int8_t)READ8(ADD32(GPR_U32(ctx, 6), 1)));
+            WRITE8(ADD32(GPR_U32(ctx, 5), 0), (uint8_t)GPR_U32(ctx, 3));
+            WRITE8(ADD32(GPR_U32(ctx, 5), 1), (uint8_t)GPR_U32(ctx, 2));
+            SET_GPR_S32(ctx, 6, (int32_t)ADD32(GPR_U32(ctx, 6), 2));
+            const bool again = GPR_S64(ctx, 4) > 0;
+            SET_GPR_S32(ctx, 5, (int32_t)ADD32(GPR_U32(ctx, 5), 2));
+            if (!again)
+                return true;
+            if (runtime->eeCheckpointDue())
+                return false;
+        }
+    }
+
+    // What the recompiler emits for a function that calls itself, until a safe
+    // point stops it at its own start.
+    uint32_t g_recursions = 0u, g_wrongReturns = 0u;
+    void testRecursiveHandler(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
+    {
+        const uint32_t ra = GPR_U32(ctx, 31);
+        if (++g_recursions == 5u)
+            runtime->requestStop(); // due at the next one
+        SET_GPR_U32(ctx, 31, 0x3610u);
+        if (!runtime->callItself(rdram, ctx, 0x3600u, 0x3610u, &testRecursiveHandler))
+            return;
+        ++g_wrongReturns;
+        ctx->pc = ra;
+    }
+
     uint32_t makeVifCmd(uint8_t opcode, uint8_t num, uint16_t imm)
     {
         return (static_cast<uint32_t>(opcode) << 24) |
@@ -311,6 +349,66 @@ namespace
 
 }
 
+namespace
+{
+    // A guest that demuxes a run of audio packets into a ring with room for
+    // only some of them at a time, as Dragon Quest VIII does.
+    constexpr uint32_t kFullRingMpegAddr = 0x00123000u;
+    constexpr uint32_t kFullRingCallback = 0x00124000u;
+    constexpr uint32_t kFullRingDemux = 0x00124100u;
+    constexpr uint32_t kFullRingData = 0x00128000u;
+    uint32_t gFullRingRoom = 0u;
+    uint32_t gFullRingLeft = 0u;
+    uint32_t gFullRingCalls = 0u;
+    std::vector<uint8_t> gFullRingTaken;
+    std::vector<uint32_t> gFullRingConsumed;
+
+    void testFullRingCallback(uint8_t *rdram, R5900Context *ctx, PS2Runtime *)
+    {
+        uint32_t dataAddr = 0u, len = 0u;
+        std::memcpy(&dataAddr, rdram + ::getRegU32(ctx, 5) + 0x08u, sizeof(dataAddr));
+        std::memcpy(&len, rdram + ::getRegU32(ctx, 5) + 0x0Cu, sizeof(len));
+        const bool taken = gFullRingRoom >= len;
+        if (taken)
+        {
+            gFullRingRoom -= len;
+            gFullRingTaken.insert(gFullRingTaken.end(), rdram + dataAddr, rdram + dataAddr + len);
+        }
+        SET_GPR_U32(ctx, 2, taken ? 1u : 0u);
+        ctx->pc = 0u;
+    }
+
+    void testFullRingDemux(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
+    {
+        static uint32_t position = 0u;
+        if (gFullRingCalls == 0u)
+        {
+            position = 0u;
+        }
+        else
+        {
+            const uint32_t consumed = ::getRegU32(ctx, 2);
+            gFullRingConsumed.push_back(consumed);
+            position += consumed;
+            gFullRingLeft -= consumed;
+            gFullRingRoom = 24u; // some of what it holds has been played
+        }
+        if (gFullRingLeft == 0u || gFullRingCalls++ == 20u)
+        {
+            ctx->pc = 0u;
+            runtime->requestStop();
+            return;
+        }
+        SET_GPR_U32(ctx, 4, kFullRingMpegAddr);
+        SET_GPR_U32(ctx, 5, kFullRingData + position);
+        SET_GPR_U32(ctx, 6, gFullRingLeft);
+        SET_GPR_U32(ctx, 7, kFullRingData);
+        SET_GPR_U32(ctx, 8, 0x1000u);
+        ctx->pc = kFullRingDemux;
+        ps2_stubs::sceMpegDemuxPssRing(rdram, ctx, runtime);
+    }
+}
+
 void register_ps2_runtime_expansion_tests()
 {
     MiniTest::Case("PS2RuntimeExpansion", [](TestCase &tc)
@@ -343,6 +441,25 @@ void register_ps2_runtime_expansion_tests()
                 t.IsTrue(inst.modificationInfo.modifiesControl,
                          std::string("HI/LO control side-effect missing for ") + cases[i].name);
             }
+        });
+
+        tc.Run("the FPU divides by zero and takes roots without infinities or NaNs", [](TestCase &t)
+        {
+            // Dragon Quest VIII finds the height of a wall's plane this way: its
+            // camera was lost for good when 1/0 * 0 gave a NaN instead of 0.
+            R5900Context ctx{};
+            const float largest = std::numeric_limits<float>::max();
+            t.Equals(FPU_DIV_S(&ctx, 6.0f, 3.0f), 2.0f, "a plain division is the host's");
+            t.Equals(ctx.fcr31 & 0x100000u, 0u, "a plain division leaves the DZ flag alone");
+            t.Equals(FPU_DIV_S(&ctx, 1.0f, 0.0f), largest, "1/0 gives the largest number");
+            t.IsTrue((ctx.fcr31 & 0x100000u) != 0u, "a division by zero sets the DZ flag");
+            t.Equals(FPU_DIV_S(&ctx, -1.0f, 0.0f), -largest, "-1/0 gives its negative");
+            t.Equals(FPU_DIV_S(&ctx, 1.0f, -0.0f), -largest, "the sign of the zero counts");
+            t.Equals(FPU_DIV_S(&ctx, 0.0f, 0.0f), largest, "0/0 gives the largest number too");
+            t.Equals(FPU_DIV_S(&ctx, 1e30f, 1e-30f), largest, "a quotient too large stays finite");
+            t.Equals(FPU_MUL_S(FPU_DIV_S(&ctx, 1.0f, 0.0f), 0.0f), 0.0f, "and times zero it is zero");
+            t.Equals(FPU_SQRT_S(9.0f), 3.0f, "a plain root is the host's");
+            t.Equals(FPU_SQRT_S(-9.0f), 3.0f, "the root of a negative number is that of its absolute value");
         });
 
         tc.Run("lookupFunction rejects internal resume PCs without exact registration", [](TestCase &t)
@@ -404,6 +521,23 @@ void register_ps2_runtime_expansion_tests()
                      "unchanged callee PC should be converted to call fallthrough");
             t.Equals(::getRegU32(&ctx, 2), 0x00FACE42u,
                      "callee should still execute normally");
+        });
+
+        tc.Run("a function that calls itself and stops at its own start did not return", [](TestCase &t)
+        {
+            PS2Runtime runtime;
+            runtime.registerFunction(0x3600u, &testRecursiveHandler);
+            g_recursions = g_wrongReturns = 0u;
+
+            R5900Context ctx{};
+            ctx.pc = 0x2000u;
+            SET_GPR_U32(&ctx, 31, 0x2008u);
+            const bool returned = runtime.callGuest(nullptr, &ctx, 0x3600u, 0x2008u);
+
+            t.Equals(g_recursions, 5u, "the safe point stops the sixth call");
+            t.IsFalse(returned, "the caller should go back to the scheduler too");
+            t.Equals(ctx.pc, 0x3600u, "the scheduler goes on from where it stopped");
+            t.Equals(g_wrongReturns, 0u, "no call in between should take it for a return");
         });
 
         tc.Run("dispatchGuestBranch jump returns to central dispatcher without nesting", [](TestCase &t)
@@ -739,6 +873,52 @@ void register_ps2_runtime_expansion_tests()
             t.Equals(gMpegStreamCallbackCount.load(std::memory_order_acquire), 1u,
                      "new MPEG create should allow callbacks for the next stream");
 
+            runtime.requestStop();
+        });
+
+        tc.Run("a demux call stops at the audio packet the game has no room for", [](TestCase &t)
+        {
+            PS2Runtime runtime;
+            std::vector<uint8_t> rdram(PS2_RAM_SIZE, 0u);
+            ps2_stubs::resetMpegStubState();
+            runtime.registerFunction(kFullRingCallback, &testFullRingCallback);
+            runtime.registerFunction(kFullRingDemux, &testFullRingDemux);
+
+            R5900Context addCtx{};
+            setRegU32(addCtx, 4, kFullRingMpegAddr);
+            setRegU32(addCtx, 5, 2u);
+            setRegU32(addCtx, 6, 0u);
+            setRegU32(addCtx, 7, kFullRingCallback);
+            ps2_stubs::sceMpegAddStrCallback(rdram.data(), &addCtx, &runtime);
+
+            // Ten packets of ten bytes of sound, each with a nine byte header.
+            std::vector<uint8_t> sound;
+            uint32_t end = kFullRingData;
+            for (uint8_t packet = 0u; packet < 10u; ++packet)
+            {
+                const uint8_t header[9] = {0x00u, 0x00u, 0x01u, 0xBDu, 0x00u, 13u, 0x80u, 0x00u, 0x00u};
+                std::memcpy(rdram.data() + end, header, sizeof(header));
+                for (uint8_t index = 0u; index < 10u; ++index)
+                {
+                    sound.push_back(static_cast<uint8_t>(0x10u + packet * 10u + index));
+                    rdram[end + 9u + index] = sound.back();
+                }
+                end += 19u;
+            }
+            gFullRingRoom = 32u;
+            gFullRingLeft = end - kFullRingData;
+            gFullRingCalls = 0u;
+            gFullRingTaken.clear();
+            gFullRingConsumed.clear();
+
+            R5900Context guest{};
+            guest.pc = kFullRingDemux;
+            runtime.eeScheduler().reset(rdram.data(), guest);
+            runtime.eeScheduler().run();
+
+            t.IsTrue(gFullRingTaken == sound, "all the sound arrives once and in order");
+            t.IsTrue(gFullRingConsumed == std::vector<uint32_t>{57u, 38u, 38u, 38u, 19u},
+                     "each call uses up only the packets the game took");
             runtime.requestStop();
         });
 
@@ -1508,6 +1688,55 @@ void register_ps2_runtime_expansion_tests()
             uint32_t directCmd = 0u;
             std::memcpy(&directCmd, rdram.data() + kBaseAddr + 12u, sizeof(directCmd));
             t.Equals(directCmd, 0x50000001u, "sceVif1PkCloseDirectCode should store a 1-QW DIRECT length");
+        });
+
+        tc.Run("copy loops skipped to their last iteration end like the whole loop", [](TestCase &t) {
+            struct Case
+            {
+                uint32_t source, dest;
+                int32_t count;
+                const char *name;
+            };
+            const Case cases[] = {
+                {0x1001u, 0x4003u, 297, "plain"},
+                {0x1000u, 0x20004000u, 297, "uncached destination"},
+                {0x80001000u, 0x4000u, 40, "kseg0 source"},
+                {0x1000u, 0x1002u, 297, "overlapping forwards"},
+                {0x1100u, 0x1000u, 297, "overlapping backwards"},
+                {0x1000u, 0x4000u, 1, "one iteration"},
+                {0x1000u, 0x4000u, 0, "counter already zero"},
+                {0x1000u, 0x4000u, -5, "counter below zero"},
+                {0x1000u, 0x4000u, 3, "three iterations"},
+                {0x1000u, 0x8000u, 9000, "longer than a time slice"},
+                {0x1000u, 0x01FFFFF0u, 8, "up to the end of memory"},
+            };
+            for (const Case &c : cases)
+            {
+                std::vector<uint8_t> memory[2];
+                R5900Context contexts[2]{};
+                uint64_t cycles[2]{};
+                int exits[2]{};
+                for (int skip = 0; skip < 2; ++skip)
+                {
+                    PS2Runtime runtime;
+                    std::vector<uint8_t> &rdram = memory[skip];
+                    rdram.resize(PS2_RAM_SIZE);
+                    for (uint32_t i = 0; i < 0x10000u; ++i)
+                        rdram[i] = static_cast<uint8_t>(i * 31u + (i >> 8));
+                    R5900Context &ctx = contexts[skip];
+                    ctx.r[6] = _mm_set_epi64x(0x1234, static_cast<int32_t>(c.source));
+                    ctx.r[5] = _mm_set_epi64x(0x5678, static_cast<int32_t>(c.dest));
+                    ctx.r[4] = _mm_set_epi64x(0x9ABC, c.count);
+                    while (!runCopyLoop(rdram.data(), &ctx, &runtime, skip != 0) && exits[skip] < 10000)
+                        ++exits[skip];
+                    cycles[skip] = runtime.eeScheduler().eeCycle();
+                }
+                const std::string name = c.name;
+                t.IsTrue(memory[0] == memory[1], (name + ": memory").c_str());
+                t.IsTrue(std::memcmp(contexts[0].r, contexts[1].r, sizeof(contexts[0].r)) == 0, (name + ": registers").c_str());
+                t.Equals(cycles[1], cycles[0], (name + ": EE cycles").c_str());
+                t.Equals(exits[1], exits[0], (name + ": exits to the scheduler").c_str());
+            }
         });
     });
 }

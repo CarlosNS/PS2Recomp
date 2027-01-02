@@ -311,6 +311,9 @@ struct PresentationFrame
     uint32_t sourceFbp = 0;
     bool usedPreferred = false;
     GSPresentationMode mode = GSPresentationMode::HostPixels;
+    // From PresentIfChanged: the caller's last frame is still current; no
+    // pixels, and the other fields are not meaningful.
+    bool unchanged = false;
 
     bool HasHostPixels() const
     {

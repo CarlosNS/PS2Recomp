@@ -1,6 +1,7 @@
 #include "spu2.h"
 
 #include <algorithm>
+#include <bit>
 #include <cstdlib>
 #include <cstring>
 
@@ -91,6 +92,7 @@ namespace ps2x::iop::lle
         std::fill(m_ram.begin(), m_ram.end(), 0u);
         m_regs.fill(0u);
         m_cores = {};
+        m_awake = {kAllVoices, kAllVoices};
         m_irqInfo = 0;
         m_outputPos = 0;
     }
@@ -127,6 +129,7 @@ namespace ps2x::iop::lle
             v.blockFlags = 0;
             v.envelope = {0, 0, 1};
         }
+        m_awake[core] |= mask & kAllVoices;
     }
 
     void Spu2::keyOff(int core, uint32_t mask)
@@ -168,7 +171,7 @@ namespace ps2x::iop::lle
         (void)core;
     }
 
-    int32_t Spu2::voiceSample(int core, int index)
+    void Spu2::advanceVoice(int core, int index)
     {
         Core &c = m_cores[core];
         Voice &v = c.voices[index];
@@ -207,7 +210,10 @@ namespace ps2x::iop::lle
                     v.nextAddress = (v.nextAddress + 8u) & kAddressMask;
             }
         }
+    }
 
+    int32_t Spu2::voiceSample(const Voice &v) const
+    {
         // Four-point Catmull-Rom between the last two samples.
         const int32_t t = static_cast<int32_t>(v.counter);
         const int32_t p0 = v.window[0], p1 = v.window[1], p2 = v.window[2], p3 = v.window[3];
@@ -356,7 +362,15 @@ namespace ps2x::iop::lle
         }
         const uint32_t size = c.effectEnd - c.effectStart + 1u;
         const auto address = [&](uint32_t offset) {
-            return c.effectStart + (c.reverbPos + offset) % size;
+            // Hardly ever further round than once, and dividing is slow.
+            uint32_t place = c.reverbPos + offset;
+            if (place >= size)
+            {
+                place -= size;
+                if (place >= size)
+                    place %= size;
+            }
+            return c.effectStart + place;
         };
         const auto readAt = [&](uint32_t offset) {
             return static_cast<int32_t>(static_cast<int16_t>(m_ram[address(offset) & kAddressMask]));
@@ -407,19 +421,29 @@ namespace ps2x::iop::lle
             Core &c = m_cores[core];
             stepNoise(c);
             int32_t dry[2] = {0, 0}, wet[2] = {0, 0};
-            for (int index = 0; index < 24; ++index)
+            for (uint32_t todo = m_awake[core]; todo != 0u; todo &= todo - 1u)
             {
+                const int index = std::countr_zero(todo);
                 Voice &v = c.voices[index];
                 v.left.update();
                 v.right.update();
                 if (v.envelope.phase == 0u)
                 {
                     v.output = 0;
+                    if (!v.left.sweeps() && !v.right.sweeps())
+                        m_awake[core] &= ~(1u << index);
                     continue;
                 }
-                int32_t sample = (c.noise & (1u << index)) != 0u ? c.noiseLevel : voiceSample(core, index);
+                const bool noise = (c.noise & (1u << index)) != 0u;
+                if (!noise)
+                    advanceVoice(core, index);
                 stepEnvelope(v);
-                sample = scale(sample, v.envelope.level);
+                if (v.envelope.level == 0)
+                {
+                    v.output = 0;
+                    continue;
+                }
+                const int32_t sample = scale(noise ? c.noiseLevel : voiceSample(v), v.envelope.level);
                 v.output = sample;
                 const int32_t l = scale(sample, v.left.level);
                 const int32_t r = scale(sample, v.right.level);
@@ -435,6 +459,19 @@ namespace ps2x::iop::lle
             wet[1] = clamp16(wet[1]);
 
             readInput(core);
+            if (probe)
+            {
+                probe->voiceSq[core] += static_cast<int64_t>(dry[0]) * dry[0] + static_cast<int64_t>(dry[1]) * dry[1];
+                probe->inputSq[core] += static_cast<int64_t>(c.inputL) * c.inputL + static_cast<int64_t>(c.inputR) * c.inputR;
+                probe->inputJump[core] += std::abs(c.inputL - probe->lastInput[core]);
+                probe->lastInput[core] = c.inputL;
+                uint32_t playing = 0;
+                for (int index = 0; index < 24; ++index)
+                    playing |= c.voices[index].envelope.phase != 0u ? 1u << index : 0u;
+                probe->noiseVoices[core] |= c.noise & playing;
+                if (core == 1)
+                    ++probe->samples;
+            }
             const uint32_t volumes = 0x760u + static_cast<uint32_t>(core) * 0x28u;
             const auto vol = [&](uint32_t offset) { return static_cast<int32_t>(static_cast<int16_t>(raw(volumes + offset))); };
             const int32_t input[2] = {scale(c.inputL, vol(kBvolL)), scale(c.inputR, vol(kBvolR))};
@@ -579,6 +616,7 @@ namespace ps2x::iop::lle
         if (offset < 0x180u)
         {
             Voice &v = c.voices[offset >> 4];
+            m_awake[core] |= 1u << (offset >> 4);
             switch (offset & 0xFu)
             {
             case 0x0: v.left.set(value); break;

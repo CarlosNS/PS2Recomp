@@ -1,3 +1,4 @@
+#include "runtime/ps2_guest_sources.h"
 #include "ps2_syscalls.h"
 #include "ps2_log.h"
 #include "ps2_runtime.h"

@@ -1,5 +1,7 @@
 #include "ps2recomp/Emitters/function_emitter.h"
 #include "ps2recomp/code_generator.h"
+#include "ps2recomp/control_flow_utils.h"
+#include "ps2recomp/copy_loop_analyzer.h"
 #include "ps2recomp/gif_dma_kick_analyzer.h"
 #include "ps2recomp/instructions.h"
 #include "ps2recomp/r5900_decoder.h"
@@ -7,6 +9,7 @@
 #include "ps2recomp/types.h"
 
 #include <algorithm>
+#include <optional>
 #include <sstream>
 #include <stdexcept>
 #include <unordered_set>
@@ -83,20 +86,29 @@ namespace ps2recomp
             sanitizedName = nameBuilder.str();
         }
 
-        ss << "void " << sanitizedName << "(uint8_t* rdram, R5900Context* ctx, PS2Runtime *runtime) {\n";
+        // __restrict: nothing the function writes through rdram is a register.
+        ss << "void " << sanitizedName << "(uint8_t* rdram, R5900Context* __restrict ctx, PS2Runtime *runtime) {\n";
         ss << "#ifdef PS2_FUNCTION_LOG_TRACKER\n";
         ss << "    PS_LOG_ENTRY(\"" << sanitizedName << "\");\n";
         ss << "#endif\n";
         ss << "\n";
         if (!resumeTargets.empty())
         {
-            ss << "    switch (ctx->pc) {\n";
+            // Plain calls enter at the function start: skip the resume search.
+            ss << "    if (__builtin_expect(ctx->pc != 0x" << std::hex << function.start << "u, 0)) {\n"
+               << std::dec;
+            // Opaque copy: keeps the compiler from folding the start check
+            // back into the switch's compare tree.
+            ss << "    uint32_t resumePc = ctx->pc;\n";
+            ss << "    PS2_OPAQUE_U32(resumePc);\n";
+            ss << "    switch (resumePc) {\n";
             for (uint32_t target : resumeTargets)
             {
                 ss << "        case 0x" << std::hex << target << "u: goto label_" << target << ";\n"
                    << std::dec;
             }
             ss << "        default: break;\n";
+            ss << "    }\n";
             ss << "    }\n\n";
         }
         ss << "    ctx->pc = 0x" << std::hex << function.start << "u;\n"
@@ -114,6 +126,10 @@ namespace ps2recomp
             {
                 constantRegisters.clear();
                 ss << "label_" << std::hex << inst.address << std::dec << ":\n";
+                if (const std::optional<CopyLoop> loop = matchCopyLoop(instructions, i))
+                {
+                    ss << "    " << copyLoopCall(*loop) << "\n";
+                }
             }
 
             if (cg.m_emitInstructionComments)
@@ -200,10 +216,14 @@ namespace ps2recomp
                         continue;
                     }
 
-                    ss << "    ctx->pc = 0x" << std::hex << inst.address << "u;\n"
-                       << std::dec;
                     const MemoryAccessHint memoryHint = resolveMemoryAccessHint(inst, constantRegisters);
-                    ss << "    " << cg.translateInstruction(inst, memoryHint);
+                    const std::string code = cg.translateInstruction(inst, memoryHint);
+                    if (needsCurrentPc(code))
+                    {
+                        ss << "    ctx->pc = 0x" << std::hex << inst.address << "u;\n"
+                           << std::dec;
+                    }
+                    ss << "    " << code;
                     if (inst.isMmio)
                     {
                         ss << " // MMIO: 0x" << std::hex << inst.mmioAddress << std::dec;

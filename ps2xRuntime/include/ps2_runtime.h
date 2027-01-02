@@ -3,6 +3,7 @@
 
 #include <cstring>
 #include <cstdint>
+#include <initializer_list>
 #include <vector>
 #include <string>
 #include <functional>
@@ -32,15 +33,59 @@
 #include "runtime/ps2_pad.h"
 #include "ps2x/iop/iop_types.h"
 
+// A call that takes a pointer without keeping it past its return. Generated
+// functions rely on it for ctx: see PS2_ACCESS_FN in ps2_runtime_macros.h.
+#if defined(__clang__)
+#define PS2_NOESCAPE __attribute__((noescape))
+#else
+#define PS2_NOESCAPE
+#endif
+#if defined(__GNUC__) || defined(__clang__)
+#define PS2_ALWAYS_INLINE __attribute__((always_inline)) static inline
+#else
+#define PS2_ALWAYS_INLINE static __forceinline
+#endif
+
 namespace ps2x::iop
 {
     class IopSubsystem;
+}
+
+namespace ps2x::save
+{
+    struct Access; // runtime/ps2_save_state.h
 }
 
 class PS2IopHostAdapter;
 class PS2IopTransport;
 class EeScheduler;
 struct EeEvent;
+
+// The EE scheduler's safe-point state, kept where generated code can reach it
+// inline. EeScheduler binds its m_eeCycle, m_sliceEndCycle, m_checkpointPending,
+// m_stopRequested, m_nextDeadlineCycle and m_pendingEeTimerInterrupts to these
+// fields; PS2Runtime::eeCheckpointDue reads them without leaving the caller.
+struct EeCheckpointClock
+{
+    uint64_t cycle = 0;
+    // Until here a safe point has nothing to see to: no event, timer or end of
+    // slice comes before, and nothing was pending when it was worked out. 0: not
+    // known, all has to be looked at. Any thread that leaves something to see to
+    // calls disturb() afterwards.
+    std::atomic<uint64_t> quietUntil{0};
+    uint64_t cycleScale = 1;
+    uint64_t sliceEndCycle = 0;
+    uint32_t pendingTimerInterrupts = 0;
+    // A safe point was due: every guest function up to the scheduler returns,
+    // whatever the PC says. A function that calls itself can stop at its own
+    // start, or right after the call, just where its caller looks for it.
+    bool leaving = false;
+    std::atomic<bool> checkpointPending{false};
+    std::atomic<bool> stopRequested{false};
+    std::atomic<uint64_t> nextDeadlineCycle{0};
+
+    void disturb() noexcept { quietUntil.store(0u, std::memory_order_seq_cst); }
+};
 
 enum PS2Exception
 {
@@ -330,6 +375,13 @@ public:
     void setExternalPresenter(FramePumpCallback pump, void *userData);
     [[nodiscard]] bool hasExternalPresenter() const { return m_framePump != nullptr; }
 
+    // The aspect the built-in window shows each frame at, asked once per frame
+    // so a host can follow a game setting (e.g. a 4:3 / 16:9 option). A value
+    // <= 0.1 falls back to PS2X_DISPLAY_ASPECT, or square pixels without it.
+    // Called on the presenting thread. Set before run().
+    using DisplayAspectQuery = float (*)();
+    void setDisplayAspectQuery(DisplayAspectQuery query) { m_displayAspectQuery = query; }
+
     using RecompiledFunction = void (*)(uint8_t *, R5900Context *, PS2Runtime *);
 
     enum class GuestBranchKind
@@ -376,17 +428,45 @@ public:
     static void setFunctionRegionResolver(FunctionRegionResolver resolver, void *userData);
 
     bool replaceFunction(uint32_t address, RecompiledFunction func);
+    // The recompiler's replaceable_functions: calls to all others in the
+    // generated table go straight to them, so replaceFunction refuses those.
+    static void setReplaceableFunctions(std::initializer_list<uint32_t> addresses);
     // TODO remove this later need to update all tests
     bool registerFunction(uint32_t address, RecompiledFunction func);
     RecompiledFunction lookupFunction(uint32_t address);
     bool hasFunction(uint32_t address) const;
-    bool dispatchGuestBranch(uint8_t *rdram,
-                             R5900Context *ctx,
-                             uint32_t targetPc,
-                             uint32_t sourcePc,
-                             uint32_t fallthroughPc,
-                             GuestBranchKind kind,
-                             const char *debugName);
+    // Every inter-function transfer of generated code. Inline so that a
+    // direct call to a function in the dense table costs a table load and
+    // the EE safe point; everything else goes to dispatchGuestBranchSlow.
+    inline bool dispatchGuestBranch(uint8_t *rdram,
+                                    PS2_NOESCAPE R5900Context *ctx,
+                                    uint32_t targetPc,
+                                    uint32_t sourcePc,
+                                    uint32_t fallthroughPc,
+                                    GuestBranchKind kind,
+                                    const char *debugName);
+    // JAL and JALR of generated code, on their own because a frame has
+    // hundreds of thousands: no argument that only an error needs. True when
+    // the callee returned to fallthroughPc; otherwise the caller returns.
+    bool callGuest(uint8_t *rdram, PS2_NOESCAPE R5900Context *ctx, uint32_t targetPc, uint32_t fallthroughPc);
+    // To a function that nothing can take the place of.
+    inline bool callGuest(uint8_t *rdram, PS2_NOESCAPE R5900Context *ctx, uint32_t targetPc, uint32_t fallthroughPc,
+                          RecompiledFunction target);
+    // To the function that is calling.
+    template <typename... Target>
+    bool callItself(uint8_t *rdram, PS2_NOESCAPE R5900Context *ctx, uint32_t targetPc, uint32_t fallthroughPc,
+                    Target... target)
+    {
+        return callGuest(rdram, ctx, targetPc, fallthroughPc, target...) && !m_eeClock.leaving;
+    }
+    bool returnedElsewhere(PS2_NOESCAPE R5900Context *ctx, uint32_t targetPc, uint32_t fallthroughPc) const noexcept;
+    bool dispatchGuestBranchSlow(uint8_t *rdram,
+                                 PS2_NOESCAPE R5900Context *ctx,
+                                 uint32_t targetPc,
+                                 uint32_t sourcePc,
+                                 uint32_t fallthroughPc,
+                                 GuestBranchKind kind,
+                                 const char *debugName);
     void reportMissingFunction(uint8_t *rdram,
                                R5900Context *ctx,
                                uint32_t targetPc,
@@ -401,17 +481,17 @@ public:
     static void setIoPaths(const IoPaths &paths);
     static void configureIoPathsFromElf(const std::string &elfPath);
 
-    void SignalException(R5900Context *ctx, PS2Exception exception);
+    void SignalException(PS2_NOESCAPE R5900Context *ctx, PS2Exception exception);
 
-    void executeVU0Microprogram(uint8_t *rdram, R5900Context *ctx, uint32_t address);
-    void vu0StartMicroProgram(uint8_t *rdram, R5900Context *ctx, uint32_t address);
+    void executeVU0Microprogram(uint8_t *rdram, PS2_NOESCAPE R5900Context *ctx, uint32_t address);
+    void vu0StartMicroProgram(uint8_t *rdram, PS2_NOESCAPE R5900Context *ctx, uint32_t address);
 
 public:
-    void handleSyscall(uint8_t *rdram, R5900Context *ctx);
-    void handleSyscall(uint8_t *rdram, R5900Context *ctx, uint32_t encodedSyscallId);
-    void handleBreak(uint8_t *rdram, R5900Context *ctx);
+    void handleSyscall(uint8_t *rdram, PS2_NOESCAPE R5900Context *ctx);
+    void handleSyscall(uint8_t *rdram, PS2_NOESCAPE R5900Context *ctx, uint32_t encodedSyscallId);
+    void handleBreak(uint8_t *rdram, PS2_NOESCAPE R5900Context *ctx);
 
-    void handleTrap(uint8_t *rdram, R5900Context *ctx);
+    void handleTrap(uint8_t *rdram, PS2_NOESCAPE R5900Context *ctx);
     void handleTLBR(uint8_t *rdram, R5900Context *ctx);
     void handleTLBWI(uint8_t *rdram, R5900Context *ctx);
     void handleTLBWR(uint8_t *rdram, R5900Context *ctx);
@@ -435,6 +515,9 @@ public:
     // Highest address any heap may reach. Unlike guestHeapLimit() this is
     // valid before the heap is configured, so a caller can split the range.
     uint32_t guestHeapHardLimit() const;
+    // Raise (or lower) that limit for every runtime; call before loadELF().
+    // The default 0x01F00000 leaves the top MiB to stacks.
+    static void setGuestHeapHardLimit(uint32_t limit);
     uint32_t reserveAsyncCallbackStack(uint32_t size, uint32_t alignment = 16u);
     // Where the next invocation stack would be carved down from.
     uint32_t asyncCallbackStackTop() const;
@@ -447,7 +530,12 @@ public:
     EeScheduler &eeScheduler();
     const EeScheduler &eeScheduler() const;
     void postEeEvent(EeEvent event);
-    bool eeCheckpointDue(uint32_t cycles = 32u) noexcept;
+    inline bool eeCheckpointDue(uint32_t cycles = 32u) noexcept;
+    inline uint32_t chargeQuietCheckpoints(uint32_t count) noexcept;
+    inline bool chargeQuietly(uint32_t cycles) noexcept;
+    bool eeCheckpointDueSlow(uint32_t cycles) noexcept;
+    void refreshQuietCycles() noexcept;
+    bool eeCheckpointDueSliceEnd() noexcept;
     [[noreturn]] void eeWaitVSyncTicks(uint32_t ticks, uint32_t resumePc);
 
     struct EeExitHandlerRegistration
@@ -462,19 +550,19 @@ public:
     void setEeSyscallOverride(uint8_t *rdram, uint32_t syscallNumber, uint32_t handler);
     void initializeEeKernelState(uint8_t *rdram);
 
-    uint8_t Load8(uint8_t *rdram, R5900Context *ctx, uint32_t vaddr);
-    uint16_t Load16(uint8_t *rdram, R5900Context *ctx, uint32_t vaddr);
-    uint32_t Load32(uint8_t *rdram, R5900Context *ctx, uint32_t vaddr);
-    uint64_t Load64(uint8_t *rdram, R5900Context *ctx, uint32_t vaddr);
-    __m128i Load128(uint8_t *rdram, R5900Context *ctx, uint32_t vaddr);
+    uint8_t Load8(uint8_t *rdram, PS2_NOESCAPE R5900Context *ctx, uint32_t vaddr);
+    uint16_t Load16(uint8_t *rdram, PS2_NOESCAPE R5900Context *ctx, uint32_t vaddr);
+    uint32_t Load32(uint8_t *rdram, PS2_NOESCAPE R5900Context *ctx, uint32_t vaddr);
+    uint64_t Load64(uint8_t *rdram, PS2_NOESCAPE R5900Context *ctx, uint32_t vaddr);
+    __m128i Load128(uint8_t *rdram, PS2_NOESCAPE R5900Context *ctx, uint32_t vaddr);
 
-    void Store8(uint8_t *rdram, R5900Context *ctx, uint32_t vaddr, uint8_t value);
-    void Store16(uint8_t *rdram, R5900Context *ctx, uint32_t vaddr, uint16_t value);
-    void Store32(uint8_t *rdram, R5900Context *ctx, uint32_t vaddr, uint32_t value);
-    void Store64(uint8_t *rdram, R5900Context *ctx, uint32_t vaddr, uint64_t value);
-    void Store128(uint8_t *rdram, R5900Context *ctx, uint32_t vaddr, __m128i value);
+    void Store8(uint8_t *rdram, PS2_NOESCAPE R5900Context *ctx, uint32_t vaddr, uint8_t value);
+    void Store16(uint8_t *rdram, PS2_NOESCAPE R5900Context *ctx, uint32_t vaddr, uint16_t value);
+    void Store32(uint8_t *rdram, PS2_NOESCAPE R5900Context *ctx, uint32_t vaddr, uint32_t value);
+    void Store64(uint8_t *rdram, PS2_NOESCAPE R5900Context *ctx, uint32_t vaddr, uint64_t value);
+    void Store128(uint8_t *rdram, PS2_NOESCAPE R5900Context *ctx, uint32_t vaddr, __m128i value);
     void kickGifDmaChainFromMMIO(uint8_t *rdram,
-                                 R5900Context *ctx,
+                                 PS2_NOESCAPE R5900Context *ctx,
                                  uint32_t dPcrValue,
                                  uint32_t dStatValue,
                                  uint32_t tadr,
@@ -492,8 +580,12 @@ public:
     inline PS2Memory &memory() { return m_memory; }
     inline const PS2Memory &memory() const { return m_memory; }
 
-    inline GS &gs() { return m_gs; }
-    inline const GS &gs() const { return m_gs; }
+    // With everything the game has sent to it drawn (see PS2GeometryThread).
+    inline GS &gs() { m_memory.syncGeometry(); return m_gs; }
+    inline const GS &gs() const { m_memory.syncGeometry(); return m_gs; }
+    // For the window thread, which only touches the latched frame.
+    inline GS &gsPresentation() { return m_gs; }
+    void latchHostPresentationFrame();
     inline GifArbiter &gifArbiter() { return m_gifArbiter; }
     inline const GifArbiter &gifArbiter() const { return m_gifArbiter; }
     inline VU1Interpreter &vu0() { return m_vu0; }
@@ -534,8 +626,10 @@ private:
 
     friend class PS2IopTransport;
     friend class EeScheduler;
+    friend struct ps2x::save::Access;
 
 private:
+    EeCheckpointClock m_eeClock;
     PS2Memory m_memory;
     GifArbiter m_gifArbiter;
     GS m_gs;
@@ -567,6 +661,7 @@ private:
     std::atomic<bool> m_missingFunctionReported{false};
     std::atomic<bool> m_stopRequested{false};
     FramePumpCallback m_framePump = nullptr;
+    DisplayAspectQuery m_displayAspectQuery = nullptr;
     void *m_framePumpUserData = nullptr;
     DebugUiCallback m_debugUiInitCallback = nullptr;
     DebugUiCallback m_debugUiDrawCallback = nullptr;
@@ -599,5 +694,99 @@ extern const uint32_t g_ps2RecompiledFunctionTableBase;
 extern const uint32_t g_ps2RecompiledFunctionTableEnd;
 extern const uint32_t g_ps2RecompiledFunctionTableSlotCount;
 extern PS2Runtime::RecompiledFunction g_ps2RecompiledFunctionTable[];
+
+// Charges the cycles if that is all there is to do: nothing pending and no
+// event, timer or end of slice reached. Otherwise it leaves everything as it
+// was. Relaxed loads: another thread's request is seen at the next one, and
+// whoever acts on it reads it again with acquire.
+#if defined(__GNUC__) || defined(__clang__)
+__attribute__((always_inline))
+#endif
+inline bool PS2Runtime::chargeQuietly(uint32_t cycles) noexcept
+{
+    EeCheckpointClock &clock = m_eeClock;
+    const uint64_t cycle = clock.cycle + cycles * clock.cycleScale;
+    if (__builtin_expect(cycle < clock.quietUntil.load(std::memory_order_relaxed), 1))
+    {
+        clock.cycle = cycle;
+        return true;
+    }
+    return false;
+}
+
+// EeScheduler::checkpointDue, with the usual answer inline: every loop of
+// every generated function carries this.
+#if defined(__GNUC__) || defined(__clang__)
+__attribute__((always_inline))
+#endif
+inline bool PS2Runtime::eeCheckpointDue(uint32_t cycles) noexcept
+{
+    return !chargeQuietly(cycles > 1u ? cycles : 1u) && eeCheckpointDueSlow(cycles);
+}
+
+// Up to count calls of eeCheckpointDue() charged at once, as long as every one
+// of them would have returned false: nothing pending and no event, timer or end
+// of slice within the cycles they add. Returns how many were charged.
+inline uint32_t PS2Runtime::chargeQuietCheckpoints(uint32_t count) noexcept
+{
+    EeCheckpointClock &clock = m_eeClock;
+    const uint64_t limit = clock.quietUntil.load(std::memory_order_relaxed);
+    const uint64_t each = 32u * clock.cycleScale;
+    if (clock.cycle >= limit || each == 0u)
+    {
+        return 0u;
+    }
+    const uint64_t room = (limit - clock.cycle - 1u) / each;
+    if (room < count)
+    {
+        count = static_cast<uint32_t>(room);
+    }
+    clock.cycle += count * each;
+    return count;
+}
+
+// Inline because a picture has a hundred thousand: a callee that comes back to
+// where it was called from, as nearly all do, needs nothing else.
+#if defined(__GNUC__) || defined(__clang__)
+__attribute__((always_inline))
+#endif
+inline bool PS2Runtime::callGuest(uint8_t *rdram, PS2_NOESCAPE R5900Context *ctx, uint32_t targetPc,
+                                  uint32_t fallthroughPc, RecompiledFunction target)
+{
+    ctx->pc = targetPc;
+    if (eeCheckpointDue(8u /* EeScheduler::kGuestDispatchCycles */))
+        return false;
+    using Callee = void (*)(uint8_t *, PS2_NOESCAPE R5900Context *, PS2Runtime *);
+    reinterpret_cast<Callee>(target)(rdram, ctx, this);
+    return __builtin_expect(ctx->pc == fallthroughPc, 1) || returnedElsewhere(ctx, targetPc, fallthroughPc);
+}
+
+// Same steps as dispatchGuestBranchSlow takes for a direct call whose target
+// is in the table: safe point, call, then the return checks. (The slow path
+// also records the target in the dispatch history shown with missing-function
+// errors; direct calls into existing functions no longer do.)
+inline bool PS2Runtime::dispatchGuestBranch(uint8_t *rdram,
+                                            PS2_NOESCAPE R5900Context *ctx,
+                                            uint32_t targetPc,
+                                            uint32_t sourcePc,
+                                            uint32_t fallthroughPc,
+                                            GuestBranchKind kind,
+                                            const char *debugName)
+{
+    if (kind == GuestBranchKind::DirectCall && (targetPc & 3u) == 0u &&
+        targetPc >= g_ps2RecompiledFunctionTableBase && targetPc < g_ps2RecompiledFunctionTableEnd)
+    {
+        const uint32_t slot = (targetPc - g_ps2RecompiledFunctionTableBase) >> 2;
+        if (slot < g_ps2RecompiledFunctionTableSlotCount)
+        {
+            const RecompiledFunction target = g_ps2RecompiledFunctionTable[slot];
+            if (target != nullptr)
+            {
+                return callGuest(rdram, ctx, targetPc, fallthroughPc, target);
+            }
+        }
+    }
+    return dispatchGuestBranchSlow(rdram, ctx, targetPc, sourcePc, fallthroughPc, kind, debugName);
+}
 
 #endif // PS2_RUNTIME_H

@@ -4,11 +4,13 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <mutex>
 #include <vector>
 
 #include "runtime/gs/gs_backend.h"
+#include "runtime/gs/gif_segment.h"
 
 struct GSDebugSnapshot
 {
@@ -96,6 +98,11 @@ struct GSDebugHistoryEntry
     bool usedPreferred = false;
 };
 
+namespace ps2x::save
+{
+    struct Access; // runtime/ps2_save_state.h
+}
+
 class GS
 {
 public:
@@ -107,6 +114,11 @@ public:
     void setRasterBackend(std::unique_ptr<GSRasterBackend> backend);
 
     void processGIFPacket(const uint8_t *data, uint32_t sizeBytes);
+    // The same packet split over several pieces of memory (a DMA chain):
+    // parsed in place, so image data goes to the backend without first
+    // being gathered into one buffer. Same result as processGIFPacket on
+    // the pieces concatenated.
+    void processGIFPacketSegments(const GifSegment *segments, size_t count);
     bool processNativePackedGIFPacket(const uint8_t *data, uint32_t sizeBytes);
     void uploadImageNative(uint64_t bitbltbuf,
                            uint64_t trxpos,
@@ -130,12 +142,45 @@ public:
     void setDebugHistoryPaused(bool paused);
     bool getPreferredDisplaySource(GSFrameReg &outSource, uint32_t &outDestFbp) const;
     void latchHostPresentationFrame();
+    // The same with a GS fed from another thread: `inOrder` runs what it is
+    // given after everything the game has sent so far, and returns then. The
+    // display registers are the ones in force at the call.
+    using InOrder = std::function<void(const std::function<void()> &)>;
+    void latchHostPresentationFrame(const InOrder &inOrder);
+    // For the guest's thread at each vblank: a picture of what the display
+    // holds once what the game has sent so far is drawn. The window thread
+    // shows them. With a backend that does not queue pictures, nothing.
+    void askForPicture(const InOrder &inOrder);
+
+    // The game has written SIGNAL, FINISH or LABEL at some point.
+    static bool eventsUsed();
+    // Changes whenever the latched host frame's pixels or size change.
+    uint64_t latchedHostPresentationGeneration() const;
     bool copyLatchedHostPresentationFrame(std::vector<uint8_t> &outPixels,
                                           uint32_t &outWidth,
                                           uint32_t &outHeight,
                                           uint32_t *outDisplayFbp = nullptr,
                                           uint32_t *outSourceFbp = nullptr,
                                           bool *outUsedPreferred = nullptr) const;
+    // Calls visit(pixels, width, height, rowPitchBytes, displayFbp,
+    // sourceFbp, usedPreferred) on the latched host frame in place, under
+    // the presentation lock, instead of copying it out. False (visit not
+    // called) when there is no latched host frame.
+    // minBytes: the buffer must hold at least that many bytes.
+    template <typename Visit>
+    bool visitLatchedHostPresentationFrame(Visit &&visit, size_t minBytes = 0u) const
+    {
+        std::lock_guard<std::mutex> lock(m_presentationMutex);
+        if (!m_hasHostPresentationFrame || m_hostPresentationFrame.empty() ||
+            static_cast<size_t>(m_hostPresentationRowPitchBytes) * m_hostPresentationHeight >
+                m_hostPresentationFrame.size() ||
+            m_hostPresentationFrame.size() < minBytes)
+            return false;
+        visit(m_hostPresentationFrame.data(), m_hostPresentationWidth, m_hostPresentationHeight,
+              m_hostPresentationRowPitchBytes, m_hostPresentationDisplayFbp, m_hostPresentationSourceFbp,
+              m_hostPresentationUsedPreferred);
+        return true;
+    }
     bool clearFramebufferContext(uint32_t contextIndex, uint32_t rgba);
     bool clearActiveFramebuffer(uint32_t rgba);
     uint64_t nativeImageUploadCount() const { return m_nativeImageUploadCount; }
@@ -149,6 +194,7 @@ public:
     uint32_t ReadVram(uint32_t psm, uint32_t base, uint32_t bw, uint32_t x, uint32_t y) const;
 
 private:
+    friend struct ps2x::save::Access;
     void snapshotVRAM();
     void writeRegisterUnlocked(uint8_t regAddr, uint64_t value);
     void writeRegisterPacked(uint8_t regDesc, uint64_t lo, uint64_t hi);
@@ -159,6 +205,15 @@ private:
                                    const uint8_t *data,
                                    uint32_t sizeBytes);
     void vertexKick(bool drawing);
+    void processGIFTags(const uint8_t *data, uint32_t sizeBytes);
+    bool processGIFTag(const uint8_t *data, uint32_t &position, uint32_t sizeBytes);
+    void writeRegisterQuick(uint8_t regAddr, uint64_t value);
+    void samePrimAgain();
+    bool takesPackedVertices(const uint8_t *regs, uint32_t nreg) const;
+    void packedVertices(const uint8_t *data, uint32_t count, const uint8_t *regs, uint32_t nreg);
+    void packedVerticesApart(const uint8_t *data, uint32_t count, const uint8_t *regs, uint32_t nreg);
+    void sendPrimitives(const GSVertex *vertices, uint32_t vertexCount, const uint32_t *firsts, uint32_t count,
+                        uint32_t corners, bool goesOn);
 
     void recordDebugEventUnlocked(GSDebugHistoryEntry entry);
     GSDebugHistoryEntry makeDebugEventUnlocked(GSDebugEventKind kind) const;
@@ -169,10 +224,11 @@ private:
     void recordPresentDebugEventUnlocked(uint32_t displayFbp, uint32_t sourceFbp, uint32_t width, uint32_t height, bool usedPreferred);
 
     void processImageData(const uint8_t *data, uint32_t sizeBytes);
+    bool skipDrawForFrameSkip();
     bool tryProcessNativeImageUploadPacket(const uint8_t *data, uint32_t sizeBytes);
     GSPrimitiveBatch buildDrawBatch(int vertexCount) const;
     void updatePreferredDisplaySourceForDraw(const GSPrimitiveBatch &batch);
-    GSPresentationRequest buildPresentationRequestUnlocked() const;
+    void fillDisplaySourceUnlocked(GSPresentationRequest &request) const;
 
 
     GSContext &activeContext();
@@ -226,6 +282,7 @@ private:
     uint32_t m_hostPresentationWidth = 0;
     uint32_t m_hostPresentationHeight = 0;
     uint32_t m_hostPresentationRowPitchBytes = 0;
+    uint64_t m_hostPresentationGeneration = 0;
     uint32_t m_hostPresentationDisplayFbp = 0;
     uint32_t m_hostPresentationSourceFbp = 0;
     bool m_hostPresentationUsedPreferred = false;
@@ -241,6 +298,13 @@ private:
     uint32_t m_debugFrameIndex = 0;
     uint64_t m_debugLastVsyncTick = UINT64_MAX;
     bool m_debugHistoryPaused = true;
+    // Here because it takes no room: the recompiled game knows this layout.
+    enum class Sent : uint8_t
+    {
+        Nothing,  // since a register other than the vertices' was written
+        Primitive, // with the state as it is now
+        LastKick, // and by the last vertex
+    } m_sent = Sent::Nothing;
 
     std::unique_ptr<GSRasterBackend> m_backend;
 };

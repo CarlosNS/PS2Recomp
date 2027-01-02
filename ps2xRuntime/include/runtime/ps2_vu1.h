@@ -7,9 +7,29 @@
 class GS;
 class PS2Memory;
 
+namespace ps2x::save
+{
+    struct Access; // runtime/ps2_save_state.h
+}
+
 namespace ps2_vu_program
 {
     struct Access;
+}
+
+namespace ps2_vu_static
+{
+// Runs of VU1 that would do what they did in the picture before are not run
+// again: their results are copied. For that a game says from which quadword its
+// programs keep the four of the matrix that takes an object to the screen: only
+// where one comes back from the picture before is there anything to look for.
+// Nothing is, while it has not been said.
+// Environment variable PS2_VU_STILL: 0 never does it, and "verify" runs each
+// one all the same and reports any difference.
+void setStillMatrix(uint32_t quadword);
+
+// How many were not run again so far.
+uint64_t stillRuns();
 }
 
 struct VU1State
@@ -74,6 +94,7 @@ public:
 private:
     // Whole-program compiled code reads and publishes interpreter state.
     friend struct ps2_vu_program::Access;
+    friend struct ps2x::save::Access;
 
     enum Pipeline : uint8_t
     {
@@ -239,6 +260,8 @@ private:
     uint32_t m_activeVfWrites = 0;
     uint32_t m_activeViWrites = 0;
     uint32_t m_activeAccWrites = 0;
+    // Something has run on the pipelines and tables here since they were cleared.
+    bool m_schedulerUsed = true;
     XgkickPipeline m_xgkick{};
     std::array<std::array<uint64_t, 4>, 32> m_vfReady{};
     std::array<uint64_t, 16> m_viReady{};
@@ -312,6 +335,7 @@ private:
     void advanceOneCycle();
     void advanceTo(uint64_t targetCycle);
     void flushPipelines();
+    void drainXgkick();
     void progressXgkick();
     void finishXgkick();
     uint64_t calculatePairReadyCycle(const DecodedInstructionPair &decoded) const;

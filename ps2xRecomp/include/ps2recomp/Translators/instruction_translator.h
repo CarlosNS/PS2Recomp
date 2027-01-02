@@ -10,6 +10,14 @@ namespace ps2recomp
     struct Instruction;
     class CodeGenerator;
 
+    // The guest address of a load or store, as one expression and, when it is
+    // a register and an offset, as "register, offset".
+    struct MemoryOperand
+    {
+        std::string address;
+        std::string parts;
+    };
+
     class InstructionTranslator
     {
     public:
@@ -21,11 +29,11 @@ namespace ps2recomp
         std::string translateMemoryRead(const Instruction &inst,
                                         const MemoryAccessHint &memoryHint,
                                         int width,
-                                        const std::string &addr) const;
+                                        const MemoryOperand &operand) const;
         std::string translateMemoryWrite(const Instruction &inst,
                                          const MemoryAccessHint &memoryHint,
                                          int width,
-                                         const std::string &addr,
+                                         const MemoryOperand &operand,
                                          const std::string &value) const;
 
         CodeGenerator &m_codeGenerator;

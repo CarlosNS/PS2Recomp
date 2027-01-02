@@ -1,5 +1,7 @@
 #pragma once
 
+#include "ps2x/archive.h"
+
 #include <cstdint>
 
 namespace ps2x::iop::lle
@@ -42,8 +44,17 @@ namespace ps2x::iop::lle
         uint32_t cop0Status() const noexcept { return m_status; }
         void setCop0Status(uint32_t status) noexcept { m_status = status; }
 
+        // The registers that outlive run(); see save::Archive.
+        void serialize(save::Archive &ar) { ar(m_syscallCode, m_faultPc, m_status); }
+
     private:
+        bool mixLoop(CpuContext &context, uint64_t &cycles, uint64_t budget);
+
         Bus &m_bus;
+        // The mixing loop last seen, and the register its volume is in (0 =
+        // none seen yet). Only speeds up knowing it again: not in states.
+        uint32_t m_mixLoopCode[21]{};
+        uint32_t m_mixLoopRegister = 0;
         uint32_t m_syscallCode = 0;
         uint32_t m_faultPc = 0;
         uint32_t m_status = 0;

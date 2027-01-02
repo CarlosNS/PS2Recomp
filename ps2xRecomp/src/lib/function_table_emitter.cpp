@@ -121,8 +121,20 @@ namespace ps2recomp
             addEntry(address, name);
         }
 
+        // Two overlapping functions can both resume at an address, and the first one
+        // here gets it. The map's own order depends on the standard library, so go
+        // from the last start to the first: the owner nearest to the address wins.
+        std::vector<uint32_t> owners;
+        owners.reserve(cg.m_resumeEntryTargetsByOwner.size());
         for (const auto &[ownerStart, targets] : cg.m_resumeEntryTargetsByOwner)
         {
+            owners.push_back(ownerStart);
+        }
+        std::sort(owners.rbegin(), owners.rend());
+
+        for (const uint32_t ownerStart : owners)
+        {
+            const auto &targets = cg.m_resumeEntryTargetsByOwner.at(ownerStart);
             const std::string ownerName = cg.getFunctionName(ownerStart);
             if (ownerName.empty())
             {
@@ -181,6 +193,15 @@ namespace ps2recomp
             const uint32_t slot = (address - tableBase) >> 2;
             ss << "        g_ps2RecompiledFunctionTable[" << std::dec << slot << "] = " << name
                << "; // 0x" << std::hex << address << std::dec << "\n";
+        }
+        if (cg.m_replaceableFunctions)
+        {
+            ss << "        PS2Runtime::setReplaceableFunctions({" << std::hex;
+            for (uint32_t address : *cg.m_replaceableFunctions)
+            {
+                ss << "0x" << address << "u, ";
+            }
+            ss << std::dec << "});\n";
         }
         ss << "    }\n";
         ss << "};\n";

@@ -421,7 +421,24 @@ namespace GSMem
             {
                 const u32 segment = count < (PageW - xInPage) ? count : (PageW - xInPage);
                 const u32 pageAddress = page * kPixelsPerPage;
-                for (u32 i = 0; i < segment; ++i)
+                u32 i = 0;
+                if constexpr (BytesPerPixel == 4)
+                {
+                    // Pixels come in neighbouring pairs, and the four pairs of a
+                    // block's row lie 16 bytes apart.
+                    if ((xInPage & 7u) == 0u)
+                    {
+                        for (; i + 8u <= segment; i += 8u, dst += 32)
+                        {
+                            const u8* const from = data + (((pageAddress + row[xInPage + i]) * 4u) & kAddressMask);
+                            std::memcpy(dst, from, 8);
+                            std::memcpy(dst + 8, from + 16, 8);
+                            std::memcpy(dst + 16, from + 32, 8);
+                            std::memcpy(dst + 24, from + 48, 8);
+                        }
+                    }
+                }
+                for (; i < segment; ++i)
                 {
                     const u32 byteAddress =
                         ((pageAddress + row[xInPage + i]) * BytesPerPixel) & kAddressMask;
@@ -452,6 +469,23 @@ namespace GSMem
     void ReadRowP8(u8* data, u32 bp, u32 bw, u32 x, u32 y, u32 count, u8* dst)
     {
         ReadRowImpl<P8PageLookupTable, 128, 64, 1>(PageTableP8, data, bp, bw, x, y, count, dst);
+    }
+    SwizzleTable GetSwizzleTable(u32 psm)
+    {
+        switch (psm)
+        {
+        case 0x00: case 0x01: case 0x1B: case 0x24: case 0x2C: // CT32, CT24, T8H, T4HL, T4HH
+            return {&PageTableC32[0][0][0], 64, 32};
+        case 0x30: case 0x31: // Z32, Z24
+            return {&PageTableZ32[0][0][0], 64, 32};
+        case 0x02: return {&PageTableC16[0][0][0], 64, 64};
+        case 0x0A: return {&PageTableC16S[0][0][0], 64, 64};
+        case 0x32: return {&PageTableZ16[0][0][0], 64, 64};
+        case 0x3A: return {&PageTableZ16S[0][0][0], 64, 64};
+        case 0x13: return {&PageTableP8[0][0][0], 128, 64};
+        case 0x14: return {&PageTableP4[0][0][0], 128, 128};
+        default: return {};
+        }
     }
 }
 

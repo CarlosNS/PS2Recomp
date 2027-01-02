@@ -6,6 +6,7 @@
 #include "spu2.h"
 
 #include <array>
+#include <cstdio>
 #include <cstdint>
 #include <deque>
 #include <functional>
@@ -56,6 +57,8 @@ namespace ps2x::iop::lle
             uint32_t receiveAddress = 0; // EE address the reply goes to
             uint32_t receiveSize = 0;
             bool done = false;
+
+            void serialize(save::Archive &ar) { ar(sid, function, send, receiveAddress, receiveSize, done); }
         };
         // Queue a request; the server thread handles it as the IOP runs.
         void submit(std::shared_ptr<Request> request);
@@ -68,6 +71,10 @@ namespace ps2x::iop::lle
 
         // Run until every ready thread has blocked, without advancing time.
         void settle();
+        uint64_t offClockCycles() const noexcept { return m_offClockCycles; }
+        // Everything but the modules' files, which the memory already holds
+        // loaded and linked. Between calls only: no thread is running then.
+        void serialize(save::Archive &ar);
         // Advance time by one output sample and produce it.
         void step(int16_t &left, int16_t &right);
 
@@ -120,6 +127,8 @@ namespace ps2x::iop::lle
         {
             uint32_t attr = 0, option = 0;
             std::deque<uint32_t> messages;
+
+            void serialize(save::Archive &ar) { ar(attr, option, messages); }
         };
 
         struct Alarm
@@ -158,6 +167,8 @@ namespace ps2x::iop::lle
             int32_t id = 0;
             std::string name;
             uint32_t base = 0, size = 0;
+
+            void serialize(save::Archive &ar) { ar(id, name, base, size); }
         };
 
         using Handler = void (Iop::*)(CpuContext &);
@@ -188,15 +199,24 @@ namespace ps2x::iop::lle
 #include "kernel_handlers.inc"
 #undef PS2X_IOP_HANDLER
 
+        // PS2X_SPU_TRACE=file: a text log of sound DMA and output levels.
+        void traceLine(const char *format, ...);
+        std::FILE *m_trace = nullptr;
+        Spu2::Probe m_probe;
+
         EeLink &m_ee;
         Bus m_bus;
         Cpu m_cpu;
         Spu2 m_spu2;
         uint64_t m_cycle = 0;
+        uint64_t m_offClockCycles = 0;
 
         std::vector<Handler> m_handlers;
         std::unordered_map<std::string, std::vector<uint32_t>> m_exports;
         std::map<int32_t, Thread> m_threads;
+        // The same ones in the same order, looked through twice for each sample.
+        std::vector<Thread *> m_threadList;
+        void listThreads();
         std::map<int32_t, Semaphore> m_semaphores;
         std::map<int32_t, EventFlag> m_eventFlags;
         std::map<int32_t, Mailbox> m_mailboxes;

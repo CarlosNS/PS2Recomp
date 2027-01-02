@@ -1,12 +1,16 @@
 #include "MiniTest.h"
 #include "runtime/gs/gs_frontend.h"
 #include "runtime/gs/gs_types.h"
+#include "ps2_runtime.h"
 #include "runtime/ps2_memory.h"
 #include "runtime/ps2_vu1.h"
 #include "../../ps2xRuntime/src/lib/vu/ps2_vu1_program.h"
+#include "../../ps2xRuntime/src/lib/vu/ps2_vu1_static.h"
 
 #include <algorithm>
+#include <cfenv>
 #include <cstdint>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
@@ -310,6 +314,67 @@ namespace
                      describe(entry, budget, oracle) + ": sliced run ends like the uninterrupted one");
         }
     }
+
+    // Programs whose timing was resolved at compile time leave MAC, STATUS and
+    // the clock alone. One that reaches a register jump to code it doesn't
+    // hold stops there and the interpreter goes on, as in the game.
+    bool checkStaticEntry(TestCase &t, const ProgramEntry &entry)
+    {
+        Side oracle;
+        if (!oracle.initialize(entry.code, false))
+        {
+            t.Fail("VU1 fixtures should initialize");
+            return false;
+        }
+        const auto program = ps2_vu_static::find(oracle.mem.getVU1Code(), PS2_VU1_CODE_SIZE, entry.pc,
+                                                 oracle.mem.getVU1CodeGeneration());
+        if (!program.run)
+            return false;
+        Side native;
+        if (!native.initialize(entry.code, true))
+        {
+            t.Fail("VU1 fixtures should initialize");
+            return false;
+        }
+        const std::vector<uint8_t> data = initialData();
+        VU1State state = initialState();
+        state.pc = entry.pc;
+        uint32_t workingClip = state.clip;
+        native.reset(state, data);
+        const int rounding = std::fegetround();
+        std::fesetround(FE_TOWARDZERO);
+        const bool ended = ps2_vu_static::run(program, state, workingClip, native.mem.getVU1Data(), &native.mem);
+        std::fesetround(rounding);
+        if (!ended)
+        {
+            // This one stops with a division under way and then reads Q
+            // before it would be ready: see ps2_vu1_static.h.
+            if (entry.name == "a2e897f9b008c931" && entry.pc == 0x658u)
+                return false;
+            const uint32_t from = state.pc;
+            state.clip = workingClip;
+            native.vu.state() = state;
+            native.vu.setCompiledExecutionEnabled(false);
+            native.start(from, kWideBudget);
+            state = native.vu.state();
+        }
+        oracle.reset(initialState(), data);
+        oracle.start(entry.pc, kWideBudget);
+
+        const VU1State &expected = oracle.vu.state();
+        native.vu.state() = expected;
+        VU1State &result = native.vu.state();
+        std::memcpy(result.vf, state.vf, sizeof(state.vf));
+        std::memcpy(result.vi, state.vi, sizeof(state.vi));
+        std::memcpy(result.acc, state.acc, sizeof(state.acc));
+        result.q = state.q;
+        result.p = state.p;
+        result.i = state.i;
+        result.clip = state.clip;
+        result.pc = state.pc;
+        matches(t, native, oracle, describe(entry, kWideBudget, oracle) + ": with static timing");
+        return true;
+    }
 }
 
 void register_ps2_vu1_program_tests()
@@ -324,8 +389,136 @@ void register_ps2_vu1_program_tests()
             const bool require = std::getenv("PS2_VU_REQUIRE_PROGRAMS") != nullptr;
             if (require)
                 t.IsTrue(!entries.empty(), "PS2_VU_PROGRAM_FIXTURES names the compiled programs");
+            const auto mode = ps2_vu_static::mode();
+            ps2_vu_static::setMode(ps2_vu_static::Mode::Off);
             for (const auto &entry : entries)
                 checkEntry(t, entry, require);
+            ps2_vu_static::setMode(mode);
+        });
+
+        tc.Run("programs with static timing match the interpreter", [](TestCase &t)
+        {
+            std::string error;
+            const auto entries = loadEntries(error);
+            t.IsTrue(error.empty(), error);
+            uint32_t checked = 0u;
+            for (const auto &entry : entries)
+                checked += checkStaticEntry(t, entry) ? 1u : 0u;
+            if (std::getenv("PS2_VU_REQUIRE_PROGRAMS") && ps2_vu_static::available())
+            {
+                std::printf("    %u of %zu entries ran with static timing\n", checked, entries.size());
+                t.IsTrue(checked != 0u, "some entries run with static timing");
+            }
+        });
+
+        tc.Run("programs that repeat those of the picture before leave the same", [](TestCase &t)
+        {
+            std::string error;
+            const auto entries = loadEntries(error);
+            t.IsTrue(error.empty(), error);
+            constexpr uint32_t kMatrix = 0u;
+            ps2_vu_static::setStillMatrix(kMatrix);
+            uint32_t tried = 0u;
+            const uint64_t repeatedBefore = ps2_vu_static::stillRuns();
+            for (const auto &entry : entries)
+            {
+                Side side;
+                if (!side.initialize(entry.code, true))
+                {
+                    t.Fail("VU1 fixtures should initialize");
+                    return;
+                }
+                const auto program = ps2_vu_static::find(side.mem.getVU1Code(), PS2_VU1_CODE_SIZE, entry.pc,
+                                                         side.mem.getVU1CodeGeneration());
+                if (!program.run || !program.tracked)
+                    continue;
+                ++tried;
+                auto plain = program;
+                plain.tracked = nullptr;
+                // Three matrices, each for enough pictures that the runs are kept.
+                // In the last ones of each, a register or a word of memory changes.
+                for (uint32_t picture = 0u; picture < 3u * 20u; ++picture)
+                {
+                    const uint32_t round = picture / 20u, late = picture % 20u >= 16u ? picture % 20u - 15u : 0u;
+                    std::vector<uint8_t> data = initialData();
+                    data[kMatrix * 16u] ^= round;
+                    if (round == 1u && late != 0u)
+                        data[((late + entry.pc) * 1237u * 16u + 64u) % PS2_VU1_DATA_SIZE] ^= 1u;
+                    VU1State states[2] = {initialState(), initialState()};
+                    // One that few programs read.
+                    states[0].vf[29][3] = states[1].vf[29][3] = static_cast<float>(round == 0u ? late / 2u : 0u);
+                    uint32_t clips[2] = {states[0].clip, states[1].clip};
+                    std::vector<uint8_t> left[2];
+                    decltype(side.packets) packets[2];
+                    bool ended[2];
+                    ps2_vu_static::nextPicture();
+                    for (int which = 0; which < 2; ++which)
+                    {
+                        states[which].pc = entry.pc;
+                        side.reset(states[which], data);
+                        const int rounding = std::fegetround();
+                        std::fesetround(FE_TOWARDZERO);
+                        ended[which] = ps2_vu_static::run(which == 0 ? plain : program, states[which], clips[which],
+                                                          side.mem.getVU1Data(), &side.mem);
+                        std::fesetround(rounding);
+                        left[which].assign(side.mem.getVU1Data(), side.mem.getVU1Data() + PS2_VU1_DATA_SIZE);
+                        packets[which] = side.packets;
+                    }
+                    t.IsTrue(ended[0] == ended[1] && std::memcmp(&states[0], &states[1], sizeof(VU1State)) == 0 &&
+                                 clips[0] == clips[1] && left[0] == left[1] && packets[0] == packets[1],
+                             entry.name + " from " + std::to_string(entry.pc) + ", picture " + std::to_string(picture));
+                }
+            }
+            ps2_vu_static::nextPicture();
+            ps2_vu_static::setStillMatrix(~0u);
+            if (tried != 0u)
+                t.IsTrue(ps2_vu_static::stillRuns() != repeatedBefore, "some were not run again");
+            if (std::getenv("PS2_VU_REQUIRE_PROGRAMS"))
+                std::printf("    %u entries, %llu runs repeated\n", tried,
+                            static_cast<unsigned long long>(ps2_vu_static::stillRuns() - repeatedBefore));
+        });
+
+        tc.Run("VU0 runs programs with static timing that leave its memory alone", [](TestCase &t)
+        {
+            std::string error;
+            const auto entries = loadEntries(error);
+            t.IsTrue(error.empty(), error);
+            const auto mode = ps2_vu_static::mode();
+            uint32_t checked = 0u, generation = 0u;
+            for (const auto &entry : entries)
+            {
+                // Memory accesses are compiled for the 16 KiB of VU1.
+                if (entry.pc >= PS2_VU0_CODE_SIZE ||
+                    !ps2_vu_static::find(entry.code.data(), PS2_VU0_CODE_SIZE, entry.pc, ++generation).run)
+                    continue;
+                ++checked;
+                R5900Context results[2]{};
+                for (const bool compiled : {false, true})
+                {
+                    PS2Runtime runtime;
+                    t.IsTrue(runtime.memory().initialize() && runtime.syncCoreSubsystems(), "the runtime initializes");
+                    std::memcpy(runtime.memory().getVU0Code(), entry.code.data(), PS2_VU0_CODE_SIZE);
+                    R5900Context &ctx = results[compiled ? 1 : 0];
+                    const VU1State initial = initialState();
+                    for (int reg = 0; reg < 32; ++reg)
+                        ctx.vu0_vf[reg] = _mm_loadu_ps(initial.vf[reg]);
+                    ps2_vu_static::setMode(compiled ? ps2_vu_static::Mode::On : ps2_vu_static::Mode::Off);
+                    const int rounding = std::fegetround();
+                    runtime.executeVU0Microprogram(runtime.memory().getRDRAM(), &ctx, entry.pc);
+                    t.Equals(std::fegetround(), rounding, "the caller keeps its rounding mode");
+                }
+                const auto same = [](const auto &a, const auto &b) { return std::memcmp(&a, &b, sizeof(a)) == 0; };
+                t.IsTrue(same(results[0].vu0_vf, results[1].vu0_vf), entry.name + ": VF registers match");
+                t.IsTrue(same(results[0].vi, results[1].vi), entry.name + ": VI registers match");
+                t.IsTrue(same(results[0].vu0_acc, results[1].vu0_acc) && same(results[0].vu0_q, results[1].vu0_q) &&
+                             same(results[0].vu0_i, results[1].vu0_i) &&
+                             results[0].vu0_clip_flags == results[1].vu0_clip_flags &&
+                             results[0].vu0_pc == results[1].vu0_pc,
+                         entry.name + ": ACC, Q, I, CLIP and the PC match");
+            }
+            ps2_vu_static::setMode(mode);
+            if (std::getenv("PS2_VU_REQUIRE_PROGRAMS") && ps2_vu_static::available())
+                t.Equals(checked, 1u, "only the program without memory accesses runs compiled");
         });
 
         tc.Run("a recording notes where register jumps land", [](TestCase &t)

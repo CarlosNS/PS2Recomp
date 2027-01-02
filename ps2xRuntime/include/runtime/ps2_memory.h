@@ -9,9 +9,11 @@
 #include <unordered_map>
 #include <atomic>
 #include <iostream>
+#include <memory>
 #include <mutex>
 
 #include "gs/ps2_gif_arbiter.h"
+#include "ps2_geometry_thread.h"
 #if defined(_MSC_VER)
 #include <intrin.h>
 #elif defined(USE_SSE2NEON)
@@ -310,7 +312,41 @@ public:
     // EE timers advance from the scheduler's emulated EE-cycle clock. The
     // returned mask uses bits 0..3 for newly raised TIM0..TIM3 interrupts.
     uint32_t advanceEeTimers(uint64_t eeCycles) noexcept;
-    [[nodiscard]] uint64_t cyclesUntilNextEeTimerInterrupt() const noexcept;
+    // The clock the timers follow by themselves from now on, besides what
+    // advanceEeTimers is given, and what is zeroed when a register of theirs
+    // changes: see EeCheckpointClock::quietUntil.
+    void followEeClock(const uint64_t *cycle, std::atomic<uint64_t> *quietUntil) noexcept
+    {
+        m_eeClockCycle = cycle;
+        m_eeClockQuietUntil = quietUntil;
+        m_eeTimerSeenCycle = *cycle;
+    }
+    // Takes in what the clock has gone on since the last time.
+    void settleEeTimers() noexcept
+    {
+        if (m_eeClockCycle == nullptr)
+        {
+            return;
+        }
+        const uint64_t elapsed = *m_eeClockCycle - m_eeTimerSeenCycle;
+        m_eeTimerSeenCycle += elapsed;
+        if (m_anyEeTimerCued)
+        {
+            m_eeTimerPendingCycles += elapsed;
+        }
+    }
+    // The clock's cycle at which advanceEeTimers has to be called again.
+    [[nodiscard]] uint64_t nextEeTimerFold() const noexcept
+    {
+        if (!m_anyEeTimerCued)
+        {
+            return ~uint64_t{0u};
+        }
+        return m_eeTimerFoldCycles > m_eeTimerPendingCycles
+                   ? m_eeTimerSeenCycle + std::min(m_eeTimerFoldCycles - m_eeTimerPendingCycles, ~m_eeTimerSeenCycle)
+                   : 0u;
+    }
+    [[nodiscard]] uint64_t cyclesUntilNextEeTimerInterrupt() noexcept;
     void resetEeTimers() noexcept;
 
     // A VIFcode carrying the i bit raises INTC VIF0/VIF1. Bit 0 is VIF0,
@@ -320,6 +356,7 @@ public:
     using GifPacketCallback = std::function<void(const uint8_t *, uint32_t)>;
     void setGifPacketCallback(GifPacketCallback cb) { m_gifPacketCallback = std::move(cb); }
     void setGifArbiter(GifArbiter *arbiter) { m_gifArbiter = arbiter; }
+    const GifArbiter *gifArbiter() const { return m_gifArbiter; }
 
     using Vu1MscalCallback = std::function<void(uint32_t startPC, uint32_t top, uint32_t itop)>;
     void setVu1MscalCallback(Vu1MscalCallback cb) { m_vu1MscalCallback = std::move(cb); }
@@ -335,10 +372,28 @@ public:
     uint8_t *getVU0Data() { return m_vu0Data; }
     const uint8_t *getVU0Data() const { return m_vu0Data; }
 
+    // Hands VIF1 and GIF transfers to a thread of their own from now on (see
+    // PS2GeometryThread). `vu1StopBits` tells, on the calling thread, whether
+    // VU1 programs may stop on their D or T bits: those transfers stay on the
+    // EE thread, which reads the outcome.
+    void startGeometryThread(std::function<bool()> vu1StopBits);
+    void stopGeometryThread();
+    PS2GeometryThread *geometryThread() const { return m_geometry.get(); }
+    // Waits for the transfers sent so far, before the caller looks at what
+    // they produce or changes what they depend on.
+    void syncGeometry() const
+    {
+        if (m_geometry && !PS2GeometryThread::isCurrent())
+            m_geometry->drain();
+    }
+
     bool isPath3Masked() const { return m_path3Masked; }
     void flushMaskedPath3Packets(bool drainImmediately = true);
 
     void submitGifPacket(GifPathId pathId, const uint8_t *data, uint32_t sizeBytes, bool drainImmediately = true, bool path2DirectHl = false);
+    // PATH3 packet gathered from a DMA chain: handed to the arbiter without a copy.
+    void submitGifChain(std::vector<uint8_t> &&data);
+    void submitGifChainSegments(std::vector<GifSegment> &&segments);
     void processGIFPacket(uint32_t srcPhysAddr, uint32_t qwCount);
     void processGIFPacket(const uint8_t *data, uint32_t sizeBytes);
     bool tryProcessNativeGifImageUploadChain(GS &gs, uint32_t tadr, uint32_t chcr);
@@ -348,6 +403,16 @@ public:
     void processVIF1Data(uint32_t srcPhysAddr, uint32_t sizeBytes);
     void processVIF1Data(const uint8_t *data, uint32_t sizeBytes);
     void processPendingTransfers();
+
+    // Sends VIF1 a chain without copying it on this thread first, as the
+    // hardware does: the game goes on, and the transfer ends when finishList
+    // is called, the number of cycles returned from now. Until then the game
+    // must leave the chain alone, as on the console. 0: nothing was done, it
+    // has to be sent the usual way.
+    uint64_t startList(uint32_t tadr, uint32_t chcr);
+    // Waits until the chain on its way is copied, then ends it for the game:
+    // registers, D_STAT, the interrupt of its commands. Nothing if there is none.
+    void finishList();
     std::vector<uint32_t> consumeCompletedDmacCauses();
 
     int pollDmaRegisters();
@@ -422,10 +487,23 @@ public:
         uint32_t srcAddr = 0;
         uint32_t qwc = 0;
         std::vector<uint8_t> chainData;
+        std::vector<PS2KeptPiece> kept; // left out of chainData
+        std::shared_ptr<const void> lease;
+        // GIF chain left in guest memory (see GifArbiter::submitSegments).
+        std::vector<GifSegment> chainSegments;
     };
     std::vector<PendingTransfer> m_pendingGifTransfers;
     std::vector<PendingTransfer> m_pendingVif0Transfers;
     std::vector<PendingTransfer> m_pendingVif1Transfers;
+    std::unique_ptr<PS2GeometryThread> m_geometry;
+    std::function<bool()> m_vu1StopBits;
+    void queueGeometry();
+    void runGeometry(std::vector<PS2GeometryThread::Transfer> &transfers);
+    bool gatherTransfer(PendingTransfer &pending, std::vector<uint8_t> &data);
+    // Follows a source chain from regs.tadr and gives `append` its pieces.
+    template <typename Registers, typename Append>
+    void walkChain(uint32_t channelBase, Registers &regs, Append &&append);
+    void endTransfer(uint32_t channelBase, uint32_t cause);
     std::mutex m_completedDmacMutex;
     std::vector<uint32_t> m_completedDmacCauses;
 
@@ -458,6 +536,20 @@ public:
     // safe point; without this it walks all four timers each time even when
     // the game never armed one.
     bool m_anyEeTimerCued = false;
+    // advanceEeTimers defers its charges: cycles not yet folded into the
+    // timers, the charge at which the next fold is due (no cued timer can
+    // reach its compare value or wrap before it), and interrupts a fold for a
+    // register access raised early.
+    uint64_t m_eeTimerPendingCycles = 0;
+    uint64_t m_eeTimerFoldCycles = 0;
+    uint32_t m_eeTimerHeldInterrupts = 0;
+    const uint64_t *m_eeClockCycle = nullptr;
+    std::atomic<uint64_t> *m_eeClockQuietUntil = nullptr;
+    uint64_t m_eeTimerSeenCycle = 0; // of m_eeClockCycle
+    uint32_t foldEeTimers() noexcept;
+    uint32_t stepEeTimers(uint64_t eeCycles) noexcept;
+    uint64_t cyclesUntilEeTimerCrossing() const noexcept;
+    void flushEeTimers() noexcept;
     void refreshEeTimersCued() noexcept;
     void queueCompletedDmacCause(uint32_t cause);
 };

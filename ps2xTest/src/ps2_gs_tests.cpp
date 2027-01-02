@@ -3,7 +3,11 @@
 #include "ps2_runtime.h"
 #include "ps2_stubs.h"
 #include "ps2_syscalls.h"
+#include "runtime/gs/frame_skip.h"
 #include "runtime/gs/gs_frontend.h"
+#include "runtime/gs/gs_run_backend.h"
+#include "runtime/gs/gs_threaded_backend.h"
+#include "runtime/host_options.h"
 #include "runtime/ee_scheduler.h"
 #include "runtime/gs/ps2_gs_memory.h"
 #include "runtime/gs/ps2_gs_psmct32.h"
@@ -12,10 +16,14 @@
 #include "Stubs/Helpers/Support.h"
 #include "Stubs/GS.h"
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <cstdint>
 #include <cstring>
+#include <iterator>
+#include <memory>
+#include <random>
 #include <thread>
 #include <vector>
 
@@ -86,6 +94,146 @@ namespace
     {
         appendU64(dst, value);
         appendU64(dst, reg);
+    }
+
+    // Writes down each primitive it gets, with its state.
+    class PrimitiveLog : public GSRasterBackend
+    {
+    public:
+        explicit PrimitiveLog(std::vector<std::vector<uint64_t>> &out) : m_out(out) {}
+
+        void Submit(const GSPrimitiveBatch &batch) override { log(batch.state, batch.vertices.data(), batch.vertexCount); }
+        void Initialize(uint8_t *, uint32_t) override {}
+        void Reset() override {}
+        void BeginTransfer(const GSTransferCommand &) override {}
+        void UploadImage(const uint8_t *, uint32_t) override {}
+        void Flush() override {}
+        void TextureFlush() override {}
+        void Sync(GSSyncReason) override {}
+        PresentationFrame Present(const GSPresentationRequest &) override { return {}; }
+        bool ClearFramebuffer(const GSContext &, uint32_t) override { return true; }
+        uint32_t ConsumeLocalToHostBytes(uint8_t *, uint32_t) override { return 0u; }
+        uint32_t ReadVram(uint32_t, uint32_t, uint32_t, uint32_t, uint32_t) const override { return 0u; }
+        void WriteVram(uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t) override {}
+        void SnapshotVram(std::vector<uint8_t> &) const override {}
+        GSTransferSnapshot GetTransferSnapshot() const override { return {}; }
+
+    protected:
+        void log(const GSDrawState &state, const GSVertex *vertices, uint32_t count)
+        {
+            const GSContext &c = state.context;
+            // Triangles and lines count the same however they were joined.
+            const uint64_t type = count == 3u ? 3u : state.prim.type == GS_PRIM_SPRITE ? 6u : count;
+            std::vector<uint64_t> now{
+                type, state.prim.iip, state.prim.tme, state.prim.fge, state.prim.abe, state.prim.aa1, state.prim.fst,
+                state.prim.ctxt, state.prim.fix, c.frame.fbp, c.frame.fbw, c.frame.psm, c.frame.fbmsk,
+                c.scissor.x0, c.scissor.x1, c.scissor.y0, c.scissor.y1, c.tex0.tbp0, c.tex0.tbw, c.tex0.psm, c.tex0.tw,
+                c.tex0.th, c.tex0.tcc, c.tex0.tfx, c.tex0.cbp, c.tex0.cpsm, c.tex0.csm, c.tex0.csa, c.tex0.cld,
+                c.xyoffset.ofx, c.xyoffset.ofy, c.zbuf.zbp, c.zbuf.psm, c.zbuf.zmask, c.tex1, c.miptbp1, c.miptbp2, c.clamp,
+                c.alpha, c.test, c.fba, state.texa.ta0, state.texa.aem, state.texa.ta1, state.texclut.cbw, state.texclut.cou,
+                state.texclut.cov, state.pabe, state.scanmsk, state.dimx, state.dthe, state.colclamp, state.fogR, state.fogG,
+                state.fogB, state.textureWidth, state.textureHeight, state.linearFilter};
+            for (uint32_t i = 0u; i < count; ++i)
+            {
+                const GSVertex &v = vertices[i];
+                for (const double value : {double(v.x), double(v.y), v.z, double(v.r), double(v.g), double(v.b), double(v.a),
+                                           double(v.q), double(v.s), double(v.t), double(v.u), double(v.v), double(v.fog)})
+                    std::memcpy(&now.emplace_back(), &value, sizeof(value));
+            }
+            m_out.push_back(std::move(now));
+        }
+
+    private:
+        std::vector<std::vector<uint64_t>> &m_out;
+    };
+
+    class RunLog final : public PrimitiveLog, public GSRunBackend
+    {
+    public:
+        using PrimitiveLog::PrimitiveLog;
+        void SubmitRun(const GSDrawState &state, const GSRunPrimitives &run) override
+        {
+            for (size_t i = 0u; i < run.count; ++i)
+                log(state, run.vertices + run.firsts[i], run.corners);
+        }
+    };
+
+    // Packets as the programs of VU1 send them, and stranger ones: little state
+    // and often the same, and vertices in all the ways they come.
+    std::vector<uint8_t> randomGifPacket(std::mt19937 &random)
+    {
+        const auto below = [&](uint32_t n) { return static_cast<uint32_t>(random() % n); };
+        std::vector<uint8_t> packet;
+        const uint32_t tags = 1u + below(4u);
+        for (uint32_t tag = 0u; tag < tags; ++tag)
+        {
+            const bool last = tag + 1u == tags;
+            const uint32_t kind = below(8u);
+            if (kind < 2u)
+            {
+                constexpr uint8_t kRegisters[] = {
+                    GS_REG_PRIM, GS_REG_TEX0_1, GS_REG_TEX0_2, GS_REG_TEX2_1, GS_REG_TEX2_2, GS_REG_CLAMP_1, GS_REG_TEX1_1,
+                    GS_REG_XYOFFSET_1, GS_REG_PRMODECONT, GS_REG_PRMODE, GS_REG_PRMODE, GS_REG_TEXA, GS_REG_FOGCOL, GS_REG_FOGCOL,
+                    GS_REG_SCISSOR_1, GS_REG_ALPHA_1, GS_REG_ALPHA_2, GS_REG_COLCLAMP, GS_REG_TEST_1, GS_REG_PABE, GS_REG_FRAME_1,
+                    GS_REG_FRAME_2, GS_REG_ZBUF_1, GS_REG_FOG, GS_REG_RGBAQ, GS_REG_ST, GS_REG_UV, GS_REG_XYZF2, GS_REG_XYZ3,
+                    GS_REG_TEXFLUSH};
+                const uint32_t count = below(4u);
+                appendU64(packet, makeGifTag(static_cast<uint16_t>(count), GIF_FMT_PACKED, 1u, last));
+                appendU64(packet, 0xEu);
+                for (uint32_t i = 0u; i < count; ++i)
+                    appendGifAd(packet, below(3u) * 0x0123456789ABCDEFull, kRegisters[below(std::size(kRegisters))]);
+                continue;
+            }
+            const auto prim = [&] { return 1u + below(6u) + 8u * below(3u); };
+            if (kind == 2u)
+            {
+                // PRIM and a register, or a register and a colour.
+                const bool primFirst = below(2u) != 0u;
+                appendU64(packet, makeGifTag(1u, GIF_FMT_PACKED, 2u, last));
+                appendU64(packet, primFirst ? 0xE0u : 0x1Eu);
+                if (primFirst)
+                    appendGifAd(packet, prim(), 0u);
+                appendGifAd(packet, below(3u) * 0x88u, primFirst ? GS_REG_PRMODE : GS_REG_ALPHA_1);
+                if (!primFirst)
+                    appendGifAd(packet, random(), random());
+                continue;
+            }
+            struct Registers
+            {
+                uint8_t count;
+                uint64_t names;
+            };
+            constexpr Registers kVertices[] = {{3u, 0x412u}, {3u, 0x412u}, {3u, 0x512u}, {1u, 0x4u}, {1u, 0x5u},
+                                               {3u, 0x441u}, {4u, 0x4343u}, {3u, 0x513u}, {2u, 0xD4u}, {2u, 0x51u}};
+            const Registers registers = kVertices[below(std::size(kVertices))];
+            const uint32_t loops = below(4u) == 0u ? 0u : below(8u) == 0u ? below(300u) : below(9u);
+            uint64_t head = makeGifTag(static_cast<uint16_t>(loops), GIF_FMT_PACKED, registers.count, last);
+            if (below(2u) == 0u)
+                head |= 1ull << 46u | static_cast<uint64_t>(prim()) << 47u;
+            appendU64(packet, head);
+            appendU64(packet, registers.names);
+            const bool gaps = below(3u) == 0u;
+            for (uint32_t i = 0u; i < loops * registers.count; ++i)
+            {
+                const uint32_t name = static_cast<uint32_t>(registers.names >> (i % registers.count * 4u)) & 0xFu;
+                uint64_t lo = random() | static_cast<uint64_t>(random()) << 32u, hi = random() | static_cast<uint64_t>(random()) << 32u;
+                if (name == 2u)
+                {
+                    const float stq[] = {static_cast<float>(below(1000u)) / 7.0f, static_cast<float>(below(1000u)) / 9.0f,
+                                         static_cast<float>(below(5u)) / 3.0f, 0.0f};
+                    std::memcpy(&lo, stq, sizeof(lo));
+                    std::memcpy(&hi, stq + 2, sizeof(hi));
+                }
+                else if (name >= 4u && !(gaps && below(4u) == 0u))
+                    hi &= ~(1ull << 47u);
+                appendU64(packet, lo);
+                appendU64(packet, hi);
+            }
+        }
+        // One may be cut short.
+        if (below(16u) == 0u)
+            packet.resize(std::max<size_t>(16u, packet.size() / 32u * 16u));
+        return packet;
     }
 
     template <typename Predicate>
@@ -2556,6 +2704,109 @@ void register_ps2_gs_tests()
             }
         });
 
+        tc.Run("GS PSMT4 uploads of whole rows read back the same", [](TestCase &t)
+        {
+            // 70 texels wide from column 3 on: whole columns of 32 and both
+            // odd ends of the row.
+            constexpr uint32_t kX = 3u, kWidth = 70u, kHeight = 37u;
+            std::vector<uint8_t> vram(PS2_GS_VRAM_SIZE, 0xA5u);
+            GS gs;
+            gs.init(vram.data(), static_cast<uint32_t>(vram.size()), nullptr);
+            const uint32_t before = GSMem::ReadP4(vram.data(), 0u, 2u, kX - 1u, 5u);
+            const uint32_t after = GSMem::ReadP4(vram.data(), 0u, 2u, kX + kWidth, 5u);
+            std::vector<uint8_t> texels(kWidth * kHeight / 2u);
+            uint32_t seed = 1u;
+            for (uint8_t &byte : texels)
+                byte = static_cast<uint8_t>((seed = seed * 1103515245u + 12345u) >> 16);
+
+            gs.writeRegister(GS_REG_BITBLTBUF, (2ull << 16) | (20ull << 24) | (2ull << 48) | (20ull << 56));
+            gs.writeRegister(GS_REG_TRXPOS, static_cast<uint64_t>(kX) | (static_cast<uint64_t>(kX) << 32));
+            gs.writeRegister(GS_REG_TRXREG, static_cast<uint64_t>(kWidth) | (static_cast<uint64_t>(kHeight) << 32));
+            gs.writeRegister(GS_REG_TRXDIR, 0ull);
+            std::vector<uint8_t> packet;
+            const uint32_t qwords = (static_cast<uint32_t>(texels.size()) + 15u) / 16u;
+            appendU64(packet, makeGifTag(static_cast<uint16_t>(qwords), GIF_FMT_IMAGE, 0u, true));
+            appendU64(packet, 0ull);
+            packet.insert(packet.end(), texels.begin(), texels.end());
+            packet.resize(16u + qwords * 16u);
+            gs.processGIFPacket(packet.data(), static_cast<uint32_t>(packet.size()));
+
+            for (uint32_t i = 0u; i < kWidth * kHeight; ++i)
+            {
+                const uint32_t expected = (texels[i / 2u] >> ((i & 1u) * 4u)) & 0x0Fu;
+                if (GSMem::ReadP4(vram.data(), 0u, 2u, kX + i % kWidth, i / kWidth) != expected)
+                {
+                    t.Fail("texel " + std::to_string(i % kWidth) + "," + std::to_string(i / kWidth) + " differs");
+                    return;
+                }
+            }
+            // Around the rectangle nothing changes.
+            t.Equals(GSMem::ReadP4(vram.data(), 0u, 2u, kX - 1u, 5u), before, "the texel before the rows is not written");
+            t.Equals(GSMem::ReadP4(vram.data(), 0u, 2u, kX + kWidth, 5u), after, "the texel after the rows is not written");
+        });
+
+        tc.Run("GS letters and tiles are the same drawn by rows or by pixels", [](TestCase &t)
+        {
+            // An alpha test that every pixel passes, but could fail, keeps a
+            // sprite off the row paths.
+            for (const uint32_t psm : {static_cast<uint32_t>(GS_PSM_T4), static_cast<uint32_t>(GS_PSM_T8)})
+            {
+                std::vector<uint8_t> vrams[2];
+                for (uint32_t way = 0u; way < 2u; ++way)
+                {
+                    std::vector<uint8_t> &vram = vrams[way];
+                    vram.resize(PS2_GS_VRAM_SIZE);
+                    uint32_t seed = psm;
+                    const auto random = [&seed](uint32_t below) { return ((seed = seed * 1103515245u + 12345u) >> 16) % below; };
+                    for (uint8_t &byte : vram)
+                        byte = static_cast<uint8_t>(random(256u));
+                    // Many clear colours, as letters have.
+                    for (uint32_t i = 0u; i < 256u; ++i)
+                        GSMem::WriteCT32(vram.data(), 8192u, 1u, i % 16u, i / 16u,
+                                         random(0x8000u) | (random(256u) << 16) | (random(3u) != 0u ? 0u : random(160u) << 24));
+                    GS gs;
+                    gs.init(vram.data(), static_cast<uint32_t>(vram.size()), nullptr);
+                    gs.writeRegister(GS_REG_ZBUF_1, 1ull << 32);
+                    gs.writeRegister(GS_REG_SCISSOR_1, (5ull << 0) | (250ull << 16) | (3ull << 32) | (200ull << 48));
+                    gs.writeRegister(GS_REG_XYOFFSET_1, 0ull);
+                    gs.writeRegister(GS_REG_TEST_1, way == 0u ? 0x30000ull : 0x30000ull | (5ull << 1) | 1ull); // GEQUAL 0
+                    gs.writeRegister(GS_REG_ALPHA_1, 0x44ull);
+                    gs.writeRegister(GS_REG_TEX1_1, 0ull);
+                    gs.writeRegister(GS_REG_CLAMP_1, 5ull);
+                    for (uint32_t i = 0u; i < 400u; ++i)
+                    {
+                        const uint32_t frame = random(4u) == 0u ? GS_PSM_CT24 : GS_PSM_CT32;
+                        gs.writeRegister(GS_REG_FRAME_1, (4ull << 16) | (static_cast<uint64_t>(frame) << 24));
+                        const uint32_t tcc = random(4u) != 0u, tfx = random(4u) == 0u;
+                        gs.writeRegister(GS_REG_TEX0_1, 4096ull | (2ull << 14) | (static_cast<uint64_t>(psm) << 20) | (7ull << 26) |
+                                                            (7ull << 30) | (static_cast<uint64_t>(tcc) << 34) |
+                                                            (static_cast<uint64_t>(tfx) << 35) | (8192ull << 37));
+                        const uint32_t w = 1u + random(48u), h = 1u + random(40u);
+                        const uint32_t tw = std::max(1u, w + random(5u) - 2u), th = std::max(1u, h + random(5u) - 2u);
+                        const uint32_t x = random(240u), y = random(190u), u = random(128u - tw), v = random(128u - th);
+                        const uint32_t colour = random(4u) == 0u ? 0x80808080u : random(0x8000u) | (random(256u) << 16) | (random(200u) << 24);
+                        const uint64_t blend = random(5u) != 0u ? 1ull << 6 : 0ull;
+                        // Letters come several times, a pixel apart.
+                        for (uint32_t copy = 0u; copy < 1u + i % 4u; ++copy)
+                        {
+                            gs.writeRegister(GS_REG_PRIM, static_cast<uint64_t>(GS_PRIM_SPRITE) | (1ull << 4) | (1ull << 8) | blend);
+                            for (uint32_t corner = 0u; corner < 2u; ++corner)
+                            {
+                                const uint32_t cu = u + corner * tw, cv = v + corner * th;
+                                gs.writeRegister(GS_REG_RGBAQ, colour + copy * 3u);
+                                gs.writeRegister(GS_REG_UV, (cu * 16ull) | ((cv * 16ull) << 16));
+                                gs.writeRegister(GS_REG_XYZ2, ((x + copy % 2u + corner * w) * 16ull) | (((y + copy / 2u + corner * h) * 16ull) << 16));
+                            }
+                        }
+                    }
+                }
+                size_t different = 0u;
+                for (size_t i = 0u; i < vrams[0].size(); ++i)
+                    different += vrams[0][i] != vrams[1][i] ? 1u : 0u;
+                t.Equals(different, static_cast<size_t>(0u), "every byte of local memory should be the same");
+            }
+        });
+
         tc.Run("GS PSMT4 local-local copy respects swizzled page layout", [](TestCase &t)
         {
             std::vector<uint8_t> vram(PS2_GS_VRAM_SIZE, 0u);
@@ -4572,6 +4823,111 @@ void register_ps2_gs_tests()
             }
             t.IsTrue(pattern2Ok,
                      "second T4HL transfer to a different DBP should be byte-correct, proving the discarded excess bytes from the first transfer did not leak into subsequent transfer state");
+        });
+
+        tc.Run("frame skipping drops whole frames, and VU1 work only inside them", [](TestCase &t)
+        {
+            static ps2x::FrameSkipper::Clock::time_point clock;
+            clock = ps2x::FrameSkipper::Clock::time_point{} + std::chrono::hours(1);
+            const auto now = [] { return clock; };
+            constexpr uint64_t kVblank = 20000u;
+
+            ps2x::FrameSkipper fixed;
+            uint64_t tick = 100u;
+            std::vector<bool> drawn;
+            bool whole = true;
+            for (int frame = 0; frame < 9; ++frame, tick += 2u)
+            {
+                const bool first = fixed.draw(false, 2, tick, kVblank, now);
+                whole = whole && fixed.dropping(tick) == first;
+                whole = whole && fixed.draw(false, 2, tick + 1u, kVblank, now) == first;
+                whole = whole && fixed.draw(true, 2, tick + 1u, kVblank, now) == first;
+                // What follows the displayed buffer may be the next frame.
+                whole = whole && !fixed.dropping(tick + 1u);
+                drawn.push_back(!first);
+            }
+            t.IsTrue(whole, "a frame is dropped or drawn as a whole");
+            // The first frame starts before any draw reached the displayed buffer.
+            t.IsTrue(drawn == std::vector<bool>{true, false, false, true, false, false, true, false, false},
+                     "a setting of 2 draws one frame in three");
+            // Turned off, the next frame is drawn.
+            t.IsFalse(fixed.draw(false, 0, tick, kVblank, now), "nothing is skipped once turned off");
+            t.IsFalse(fixed.enabled(0), "and it is no longer asked");
+
+            ps2x::FrameSkipper stuck;
+            stuck.draw(true, 1, 100u, kVblank, now);
+            t.IsTrue(stuck.draw(false, 1, 102u, kVblank, now), "the frame is skipped");
+            t.IsFalse(stuck.draw(false, 1, 160u, kVblank, now), "a frame that never reaches the display is drawn");
+            t.IsFalse(stuck.dropping(160u), "and so is its geometry");
+        });
+
+        tc.Run("GIF packets give the same primitives written straight into the queue as register by register", [](TestCase &t)
+        {
+            static GSRegisters privileged{};
+            std::vector<uint8_t> vram(4u * 1024u * 1024u);
+            std::vector<std::vector<uint64_t>> queued, plain;
+            auto fast = std::make_unique<GS>(), slow = std::make_unique<GS>();
+            fast->init(vram.data(), static_cast<uint32_t>(vram.size()), &privileged);
+            slow->init(vram.data(), static_cast<uint32_t>(vram.size()), &privileged);
+            fast->setRasterBackend(std::make_unique<GSThreadedBackend>(std::make_unique<RunLog>(queued)));
+            slow->setRasterBackend(std::make_unique<PrimitiveLog>(plain));
+            // With its history on, a GS takes each register on its own.
+            slow->setDebugHistoryPaused(false);
+            std::mt19937 random(8u);
+            std::vector<std::vector<uint8_t>> packets;
+            for (uint32_t i = 0u; i < 20000u; ++i)
+                packets.push_back(randomGifPacket(random));
+            for (const auto &packet : packets)
+                fast->processGIFPacket(packet.data(), static_cast<uint32_t>(packet.size()));
+            for (const auto &packet : packets)
+                slow->processGIFPacket(packet.data(), static_cast<uint32_t>(packet.size()));
+            // Hands over the rest.
+            fast->setRasterBackend(std::make_unique<PrimitiveLog>(plain));
+            size_t same = 0u;
+            while (same < queued.size() && same < plain.size() && queued[same] == plain[same])
+                ++same;
+            t.IsTrue(plain.size() > 20000u, "the packets draw something");
+            t.Equals(queued.size(), plain.size(), "as many primitives");
+            t.Equals(same, plain.size(), "and each of them the same");
+        });
+
+        tc.Run("automatic frame skipping follows whether the game keeps real time", [](TestCase &t)
+        {
+            static ps2x::FrameSkipper::Clock::time_point clock;
+            clock = ps2x::FrameSkipper::Clock::time_point{} + std::chrono::hours(1);
+            const auto now = [] { return clock; };
+            constexpr uint64_t kVblank = 20000u;
+            ps2x::FrameSkipper skipper;
+            uint64_t tick = 100u;
+            // Frames of two vblanks; `drawn` and `skipped` are what each kind
+            // takes the host, which waits for the vblank when it is early.
+            const auto run = [&](double seconds, int drawnMs, int skippedMs) {
+                int dropped = 0, frames = 0;
+                int debt = 0;
+                const auto end = clock + std::chrono::duration_cast<std::chrono::steady_clock::duration>(
+                                             std::chrono::duration<double>(seconds));
+                while (clock < end)
+                {
+                    const bool drop = skipper.draw(false, ps2x::kFrameSkipAuto, tick, kVblank, now);
+                    skipper.draw(true, ps2x::kFrameSkipAuto, tick, kVblank, now);
+                    // The game waits only as far as it is ahead.
+                    debt += (drop ? skippedMs : drawnMs) - 40;
+                    const int wait = std::max(0, -debt);
+                    debt += wait;
+                    clock += std::chrono::milliseconds((drop ? skippedMs : drawnMs) + wait);
+                    tick += 2u;
+                    dropped += drop ? 1 : 0;
+                    ++frames;
+                }
+                return static_cast<double>(dropped) / frames;
+            };
+            t.Equals(run(5.0, 25, 5), 0.0, "a light scene is drawn whole");
+            const double heavy = run(20.0, 60, 10);
+            t.IsTrue(heavy > 0.42 && heavy <= 0.51, "a heavy one skips every other frame");
+            const double middling = run(20.0, 48, 20);
+            t.IsTrue(middling > 0.25 && middling < 0.4, "one a little too heavy skips about one in three");
+            run(20.0, 25, 5);
+            t.Equals(run(5.0, 25, 5), 0.0, "and it draws them all again once they fit");
         });
     });
 }

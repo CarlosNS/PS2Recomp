@@ -1,24 +1,180 @@
 #include "runtime/gs/gs_frontend.h"
 #include "runtime/gs/gs_cpu_backend.h"
+#include "runtime/gs/gs_frame_stats.h"
+#include "runtime/gs/gs_submission_hold.h"
+#include "runtime/gs/gs_vertex_space.h"
+#include "runtime/gs/frame_skip.h"
+#include "runtime/host_options.h"
 #include "ps2_log.h"
 #include "runtime/ps2_memory.h"
 #include "runtime/ps2_pad_host.h"
 
+#include <deque>
 #include <atomic>
 #include <algorithm>
+#include <array>
 #include <chrono>
 #include <cmath>
+#include <cstddef>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include "runtime/video_mode.h"
+
+#include <chrono>
+#include <cstring>
 #include <fstream>
+#include <initializer_list>
 #include <iostream>
+#include <iterator>
 #include <limits>
 #include <sstream>
 #include <string>
+#include <type_traits>
+
+#if defined(__ARM_NEON) && defined(__aarch64__)
+#include <arm_neon.h>
+#endif
 
 namespace
 {
+    std::atomic<uint64_t> g_displayFrames{0u};
+    // GS producer thread only.
+    uint64_t g_lastDisplayDrawTick = std::numeric_limits<uint64_t>::max();
+    // Where the vblanks pass through that thread too, in order with the draws:
+    // the guest's own count runs ahead of the draws it sent, and a frame that
+    // spans two of its ticks would count twice.
+    bool g_vblanksInOrder = false, g_drawnSinceVBlank = false;
+
+    // Counts the first draw into a displayed buffer in each vsync interval.
+    void noteDisplayedBufferDraw(const GSRegisters &regs, uint32_t fbp)
+    {
+        const uint64_t pmode = regs.pmode;
+        const bool shown = (((pmode & 1u) != 0u) && fbp == static_cast<uint32_t>(regs.dispfb1 & 0x1FFu)) ||
+                           (((pmode & 2u) != 0u) && fbp == static_cast<uint32_t>(regs.dispfb2 & 0x1FFu));
+        if (!shown)
+            return;
+        const uint64_t tick = regs.vsyncTick.load(std::memory_order_relaxed);
+        if (g_vblanksInOrder ? g_drawnSinceVBlank : tick == g_lastDisplayDrawTick)
+            return;
+        g_drawnSinceVBlank = true;
+        g_lastDisplayDrawTick = tick;
+        g_displayFrames.fetch_add(1u, std::memory_order_relaxed);
+    }
+
+    // DQ8_GS_DRAW_FROM_VSYNC=N drops every draw before guest vsync N: a
+    // benchmark that only measures a later scene boots through the menus
+    // several times faster, since rasterising is nearly all of the cost.
+    // Transfers still run, so textures uploaded early are there when drawing
+    // starts.
+    const uint64_t g_drawFromVsync = [] {
+        const char *value = std::getenv("DQ8_GS_DRAW_FROM_VSYNC");
+        return value ? std::strtoull(value, nullptr, 10) : 0ull;
+    }();
+    bool drawsSuppressed(const GSRegisters &regs)
+    {
+        return g_drawFromVsync != 0u && regs.vsyncTick.load(std::memory_order_relaxed) < g_drawFromVsync;
+    }
+
+    // Those that say something of the next vertices only.
+    bool isVertexRegister(uint8_t regAddr)
+    {
+        switch (regAddr)
+        {
+        case GS_REG_RGBAQ:
+        case GS_REG_ST:
+        case GS_REG_UV:
+        case GS_REG_XYZF2:
+        case GS_REG_XYZ2:
+        case GS_REG_FOG:
+        case GS_REG_XYZF3:
+        case GS_REG_XYZ3:
+            return true;
+        default:
+            return false;
+        }
+    }
+
+    // Of each triangle or line; 0 for the others.
+    // Registers that only hold state of the draws, which writeRegisterUnlocked()
+    // compares with what is there: DQ8 writes most of them again with each strip.
+    constexpr std::array<bool, 256> kStateRegisters = [] {
+        std::array<bool, 256> state{};
+        for (const uint8_t regAddr : std::initializer_list<uint8_t>{
+            GS_REG_TEX0_1, GS_REG_TEX0_2, GS_REG_CLAMP_1, GS_REG_CLAMP_2, GS_REG_TEX1_1, GS_REG_TEX1_2,
+            GS_REG_TEX2_1, GS_REG_TEX2_2, GS_REG_XYOFFSET_1, GS_REG_XYOFFSET_2, GS_REG_PRMODECONT,
+            GS_REG_PRMODE, GS_REG_TEXCLUT, GS_REG_SCANMSK, GS_REG_MIPTBP1_1, GS_REG_MIPTBP1_2, GS_REG_MIPTBP2_1,
+            GS_REG_MIPTBP2_2, GS_REG_TEXA, GS_REG_FOGCOL, GS_REG_SCISSOR_1, GS_REG_SCISSOR_2, GS_REG_ALPHA_1,
+            GS_REG_ALPHA_2, GS_REG_DIMX, GS_REG_DTHE, GS_REG_COLCLAMP, GS_REG_TEST_1, GS_REG_TEST_2,
+            GS_REG_PABE, GS_REG_FBA_1, GS_REG_FBA_2, GS_REG_FRAME_1, GS_REG_FRAME_2, GS_REG_ZBUF_1,
+            GS_REG_ZBUF_2})
+            state[regAddr] = true;
+        return state;
+    }();
+
+    bool isStateRegister(uint8_t regAddr)
+    {
+        return kStateRegisters[regAddr];
+    }
+
+    // PS2X_GS_SAME_STATE=0: any write to those counts as a change, to compare.
+    const bool g_compareState = [] {
+        const char *value = std::getenv("PS2X_GS_SAME_STATE");
+        return !value || std::strcmp(value, "0") != 0;
+    }();
+
+    // The value each register was last written with, for the ones above and
+    // PRIM: the usual write brings the one that is there. Not in GS, whose layout
+    // the recompiled game knows; whoever holds its lock may use it.
+    struct LastWrites
+    {
+        const GS *of = nullptr;
+        uint64_t values[0x60];
+        bool known[0x60] = {};
+
+        void forget() { of = nullptr; }
+        // Whether it is there. Those that are not kept here never are.
+        bool has(const GS *gs, uint8_t regAddr, uint64_t value) const
+        {
+            return regAddr < std::size(known) && of == gs && known[regAddr] && values[regAddr] == value;
+        }
+        // Whether it was there; it is now.
+        bool again(const GS *gs, uint8_t regAddr, uint64_t value)
+        {
+            if (of != gs)
+            {
+                of = gs;
+                std::fill(std::begin(known), std::end(known), false);
+            }
+            if (known[regAddr] && values[regAddr] == value)
+                return true;
+            values[regAddr] = value;
+            known[regAddr] = true;
+            // Two that write to one place.
+            constexpr uint8_t kTex0And2 = GS_REG_TEX0_1 ^ GS_REG_TEX2_1;
+            static_assert((GS_REG_TEX0_2 ^ GS_REG_TEX2_2) == kTex0And2);
+            if (regAddr == GS_REG_TEX0_1 || regAddr == GS_REG_TEX0_2 || regAddr == GS_REG_TEX2_1 || regAddr == GS_REG_TEX2_2)
+                known[regAddr ^ kTex0And2] = false;
+            return false;
+        }
+    } g_lastWrites;
+
+    uint32_t cornersOf(GSPrimType type)
+    {
+        switch (type)
+        {
+        case GS_PRIM_LINE:
+        case GS_PRIM_LINESTRIP:
+            return 2u;
+        case GS_PRIM_TRIANGLE:
+        case GS_PRIM_TRISTRIP:
+        case GS_PRIM_TRIFAN:
+            return 3u;
+        default:
+            return 0u;
+        }
+    }
+
     GSPrimReg decodePrimRegister(uint64_t value)
     {
         GSPrimReg prim{};
@@ -132,6 +288,8 @@ void GS::reset()
     std::lock_guard<std::recursive_mutex> lock(m_stateMutex);
     std::lock_guard<std::mutex> backendLock(m_backendLifetimeMutex);
     std::memset(m_ctx, 0, sizeof(m_ctx));
+    m_sent = Sent::Nothing;
+    g_lastWrites.forget();
     m_prim = {};
     m_primRegister = {};
     m_prmodeRegister = {};
@@ -510,59 +668,306 @@ void GS::refreshDisplaySnapshot()
     snapshotVRAM();
 }
 
-GSPresentationRequest GS::buildPresentationRequestUnlocked() const
+namespace
 {
-    GSPresentationRequest request{};
-    if (!m_privRegs)
-        return request;
-    request.pmode = m_privRegs->pmode;
-    request.smode2 = m_privRegs->smode2;
-    request.dispfb1 = m_privRegs->dispfb1;
-    request.display1 = m_privRegs->display1;
-    request.dispfb2 = m_privRegs->dispfb2;
-    request.display2 = m_privRegs->display2;
-    request.bgcolor = m_privRegs->bgcolor;
-    request.vsyncTick = m_privRegs->vsyncTick.load(std::memory_order_acquire);
+    void fillDisplayRegisters(const GSRegisters *registers, GSPresentationRequest &request)
+    {
+        if (!registers)
+            return;
+        request.pmode = registers->pmode;
+        request.smode2 = registers->smode2;
+        request.dispfb1 = registers->dispfb1;
+        request.display1 = registers->display1;
+        request.dispfb2 = registers->dispfb2;
+        request.display2 = registers->display2;
+        request.bgcolor = registers->bgcolor;
+        request.vsyncTick = registers->vsyncTick.load(std::memory_order_acquire);
+    }
+
+    std::atomic<bool> g_gsEventsUsed{false};
+}
+
+void GS::fillDisplaySourceUnlocked(GSPresentationRequest &request) const
+{
     request.contextFrames[0] = m_ctx[0].frame;
     request.contextFrames[1] = m_ctx[1].frame;
     request.preferredSource = m_preferredDisplaySourceFrame;
     request.preferredDestFbp = m_preferredDisplayDestFbp;
     request.hasPreferredSource = m_hasPreferredDisplaySource;
-    return request;
 }
 
 static void maybeWriteScreenshot(GS &gs);
 
+bool GS::eventsUsed()
+{
+    return g_gsEventsUsed.load(std::memory_order_relaxed);
+}
+
+// Pictures on their way to the window. Preparing the next one only once the last
+// one was shown makes each wait for everything the threads and the GPU still
+// have to do before it: a TrimUI Smart Pro showed 3 to 10 pictures a second of
+// the 17 to 22 it drew.
+namespace
+{
+    struct QueuedPresentation
+    {
+        GSPresentationTicket ticket;
+        std::exception_ptr error;
+        std::chrono::steady_clock::time_point asked{}; // its vblank
+
+        ~QueuedPresentation();
+        bool ready() const { return !ticket || ticket->Ready(); }
+    };
+    struct PresentationQueue
+    {
+        std::mutex mutex; // over the pictures, their backend and the last tick
+        uint64_t backend = 0u;
+        std::atomic<bool> queued{false};
+        std::deque<std::shared_ptr<QueuedPresentation>> pictures; // only the window thread takes one out
+        uint64_t tick = std::numeric_limits<uint64_t>::max();
+    };
+    PresentationQueue g_presentations;
+    // Those that hold a snapshot of the backend.
+    std::atomic<size_t> g_heldSnapshots{0u};
+    QueuedPresentation::~QueuedPresentation()
+    {
+        if (ticket)
+            g_heldSnapshots.fetch_sub(1u, std::memory_order_relaxed);
+    }
+    std::atomic<uint64_t> g_merged{0u}, g_refused{0u}, g_shown{0u}, g_delayNanos{0u};
+    // Without a guest that has vblanks (a replay, the tests) the window
+    // thread goes on asking for its pictures.
+    std::atomic<bool> g_vblanksAsk{false};
+    // Counts the backends there have been: a new one may get the address of the
+    // last, and has shown nothing.
+    std::atomic<uint64_t> g_backendSerial{1u};
+    // Fewer than the snapshots a backend keeps, so that preparing one does not
+    // wait for the window.
+    constexpr size_t kMostPresentations = 7u;
+
+    // DQ8_GFX_PICTURES_AHEAD: fewer, to compare.
+    size_t mostPresentations()
+    {
+        static const size_t most = [] {
+            const char *value = std::getenv("DQ8_GFX_PICTURES_AHEAD");
+            const int parsed = value ? std::atoi(value) : 0;
+            return parsed > 0 ? std::min(size_t(parsed), kMostPresentations) : kMostPresentations;
+        }();
+        return most;
+    }
+
+    // For the thread the draws go through: whether the display holds a picture
+    // not prepared yet. One that is not drawn but uploaded (a movie) does not
+    // count as a frame; it is noticed by no frame having come for a while.
+    bool displayChanged(uint64_t tick)
+    {
+        constexpr uint64_t kStillTicks = 8u;
+        static uint64_t s_backend = 0u;
+        const uint64_t backend = g_backendSerial.load(std::memory_order_relaxed);
+        static uint64_t s_frames = std::numeric_limits<uint64_t>::max();
+        static uint64_t s_changedAt = 0u;
+        const uint64_t frames = gsDisplayFrameCount();
+        if (backend == s_backend && frames == s_frames && tick >= s_changedAt && tick - s_changedAt < kStillTicks)
+            return false;
+        if (backend != s_backend || frames != s_frames)
+            s_changedAt = tick;
+        if (backend == s_backend && frames > s_frames + 1u)
+            g_merged.fetch_add(frames - s_frames - 1u, std::memory_order_relaxed);
+        s_backend = backend;
+        s_frames = frames;
+        return true;
+    }
+}
+
+bool gsPresentationsQueued()
+{
+    return g_presentations.queued.load(std::memory_order_relaxed);
+}
+
+bool gsPresentationReady()
+{
+    std::lock_guard lock(g_presentations.mutex);
+    return !g_presentations.pictures.empty() && g_presentations.pictures.front()->ready();
+}
+
+GSPictureStats gsPictureStats()
+{
+    return {g_merged.load(std::memory_order_relaxed), g_refused.load(std::memory_order_relaxed),
+            g_shown.load(std::memory_order_relaxed), g_delayNanos.load(std::memory_order_relaxed)};
+}
+
 void GS::latchHostPresentationFrame()
 {
+    latchHostPresentationFrame([](const std::function<void()> &call) { call(); });
+}
+
+void GS::askForPicture(const InOrder &inOrder)
+{
+    // What the display shows now, not what it shows by the time the draws
+    // before this frame are through.
     GSPresentationRequest request{};
-    GSPresentationTicket ticket;
-    std::unique_lock<std::mutex> backendLock(m_backendLifetimeMutex, std::defer_lock);
+    fillDisplayRegisters(m_privRegs, request);
+    // Without the mutex over the backend: the window thread keeps it for tens
+    // of milliseconds while it shows a picture, and the guest would wait.
+    const uint64_t serial = g_backendSerial.load(std::memory_order_acquire);
     {
-        std::lock_guard<std::recursive_mutex> lock(m_stateMutex);
-        if (!m_backend || !m_privRegs)
-        {
-            std::lock_guard<std::mutex> presentationLock(m_presentationMutex);
-            m_hostPresentationFrame.clear();
-            m_hasHostPresentationFrame = false;
-            m_hostPresentationWidth = m_hostPresentationHeight = 0u;
-            m_hostPresentationRowPitchBytes = 0u;
+        std::lock_guard lock(g_presentations.mutex);
+        if (g_presentations.backend == serial && request.vsyncTick == g_presentations.tick)
             return;
-        }
-        backendLock.lock();
-        request = buildPresentationRequestUnlocked();
-        if (m_backend->QueuesPreparedPresentation())
-            ticket = m_backend->PreparePresentation(request);
+        if (g_presentations.backend != serial)
+            g_presentations.pictures.clear();
+        g_presentations.backend = serial;
+        g_presentations.tick = request.vsyncTick;
     }
+    inOrder([this, serial, request, asked = std::chrono::steady_clock::now()]() mutable {
+        auto picture = std::make_shared<QueuedPresentation>();
+        picture->asked = asked;
+        try
+        {
+            // Like a draw: the window thread keeps the other mutex
+            // while it shows a picture.
+            std::lock_guard<std::recursive_mutex> lock(m_stateMutex);
+            if (m_backend && g_backendSerial.load(std::memory_order_relaxed) == serial)
+            {
+                if (g_heldSnapshots.load(std::memory_order_relaxed) >= mostPresentations())
+                    g_refused.fetch_add(1u, std::memory_order_relaxed);
+                else if (displayChanged(request.vsyncTick))
+                {
+                    fillDisplaySourceUnlocked(request);
+                    picture->ticket = m_backend->PreparePresentation(request);
+                    if (picture->ticket)
+                        g_heldSnapshots.fetch_add(1u, std::memory_order_relaxed);
+                }
+            }
+        }
+        catch (...)
+        {
+            picture->error = std::current_exception();
+        }
+        if (picture->ticket || picture->error)
+        {
+            std::lock_guard lock(g_presentations.mutex);
+            if (g_presentations.backend == serial)
+                g_presentations.pictures.push_back(std::move(picture));
+        }
+        g_vblanksInOrder = g_vblanksAsk.load(std::memory_order_relaxed);
+        g_drawnSinceVBlank = false;
+    });
+}
+
+namespace
+{
+    // PS2X_PICTURES_AT_VBLANK=0: the window thread asks for them, whenever it
+    // looks; to compare.
+    bool askedAtVBlank()
+    {
+        static const bool asked = [] {
+            const char *value = std::getenv("PS2X_PICTURES_AT_VBLANK");
+            return !value || std::strcmp(value, "0") != 0;
+        }();
+        return asked;
+    }
+}
+
+void gsVBlank(GS &gs, const std::function<void(const std::function<void()> &)> &inOrder)
+{
+    if (!askedAtVBlank() || !gsPresentationsQueued())
+        return;
+    g_vblanksAsk.store(true, std::memory_order_relaxed);
+    gs.askForPicture(inOrder);
+}
+
+void GS::latchHostPresentationFrame(const InOrder &inOrder)
+{
+    GSPresentationRequest request{};
+    fillDisplayRegisters(m_privRegs, request);
+    GSPresentationTicket ticket;
+    std::chrono::steady_clock::time_point asked{};
+    GSRasterBackend *backend = nullptr;
+    {
+        std::lock_guard<std::mutex> backendLock(m_backendLifetimeMutex);
+        backend = m_privRegs ? m_backend.get() : nullptr;
+        g_presentations.queued.store(backend && backend->QueuesPreparedPresentation(), std::memory_order_relaxed);
+    }
+    if (gsPresentationsQueued())
+    {
+        if (!g_vblanksAsk.load(std::memory_order_relaxed))
+            askForPicture(inOrder);
+        std::lock_guard lock(g_presentations.mutex);
+        auto &pictures = g_presentations.pictures;
+        if (g_presentations.backend != g_backendSerial.load(std::memory_order_relaxed))
+            pictures.clear(); // of a backend that is gone
+        // Three that wait only add delay, which the player feels.
+        while (pictures.size() > 2u && !pictures.front()->error && pictures[2]->ready())
+        {
+            pictures.pop_front();
+            g_refused.fetch_add(1u, std::memory_order_relaxed);
+        }
+        while (!pictures.empty() && pictures.front()->ready() && !ticket)
+        {
+            if (pictures.front()->error)
+                std::rethrow_exception(pictures.front()->error);
+            if (pictures.front()->ticket)
+            {
+                ticket = std::move(pictures.front()->ticket);
+                pictures.front()->ticket = nullptr;
+                asked = pictures.front()->asked;
+                g_heldSnapshots.fetch_sub(1u, std::memory_order_relaxed);
+            }
+            pictures.pop_front();
+        }
+        if (!ticket)
+            return;
+    }
+    else if (backend)
+    {
+        inOrder([&] {
+            std::lock_guard<std::recursive_mutex> lock(m_stateMutex);
+            fillDisplaySourceUnlocked(request);
+        });
+    }
+    if (!backend)
+    {
+        std::lock_guard<std::mutex> presentationLock(m_presentationMutex);
+        m_hostPresentationFrame.clear();
+        m_hasHostPresentationFrame = false;
+        m_hostPresentationWidth = m_hostPresentationHeight = 0u;
+        m_hostPresentationRowPitchBytes = 0u;
+        return;
+    }
+    std::unique_lock<std::mutex> backendLock(m_backendLifetimeMutex);
+    // Replaced meanwhile: the next frame is the new one's.
+    if (m_backend.get() != backend)
+        return;
 
     PresentationFrame frame{};
     if (ticket)
+    {
         frame = m_backend->DisplayPreparedPresentation(ticket);
+        const auto delay = std::chrono::steady_clock::now() - asked;
+        g_delayNanos.fetch_add(static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(delay).count()),
+                               std::memory_order_relaxed);
+        g_shown.fetch_add(1u, std::memory_order_relaxed);
+    }
     else
     {
         m_backend->Flush();
         m_backend->Sync(GSSyncReason::Presentation);
-        frame = m_backend->Present(request);
+        bool haveFrame = false;
+        {
+            std::lock_guard<std::mutex> presentationLock(m_presentationMutex);
+            haveFrame = m_hasHostPresentationFrame;
+        }
+        frame = haveFrame ? m_backend->PresentIfChanged(request) : m_backend->Present(request);
+    }
+
+    if (frame.unchanged)
+    {
+        // Same picture as the frame already latched: keep it.
+        ticket.reset();
+        backendLock.unlock();
+        maybeWriteScreenshot(*this);
+        return;
     }
 
     const bool presented = static_cast<bool>(frame);
@@ -577,10 +982,12 @@ void GS::latchHostPresentationFrame()
     const bool usedPreferred = frame.usedPreferred;
     {
         std::lock_guard<std::mutex> presentationLock(m_presentationMutex);
+        std::vector<uint8_t> shown = std::move(m_hostPresentationFrame);
         if (hasHostFrame)
             m_hostPresentationFrame = std::move(frame.pixels);
         else
             m_hostPresentationFrame.clear();
+        GSCpuBackend::RecycleHostFrame(std::move(shown));
         m_hostPresentationWidth = hasHostFrame ? width : 0u;
         m_hostPresentationHeight = hasHostFrame ? height : 0u;
         m_hostPresentationRowPitchBytes = hasHostFrame ? rowPitchBytes : 0u;
@@ -588,6 +995,7 @@ void GS::latchHostPresentationFrame()
         m_hostPresentationSourceFbp = sourceFbp;
         m_hostPresentationUsedPreferred = usedPreferred;
         m_hasHostPresentationFrame = hasHostFrame;
+        ++m_hostPresentationGeneration;
     }
     ticket.reset();
     backendLock.unlock();
@@ -674,6 +1082,12 @@ static void maybeWriteScreenshot(GS &gs)
         rgb[i * 3u + 2u] = pixels[i * 4u + 2u];
     }
     out.write(reinterpret_cast<const char *>(rgb.data()), static_cast<std::streamsize>(rgb.size()));
+}
+
+uint64_t GS::latchedHostPresentationGeneration() const
+{
+    std::lock_guard<std::mutex> lock(m_presentationMutex);
+    return m_hostPresentationGeneration;
 }
 
 bool GS::copyLatchedHostPresentationFrame(std::vector<uint8_t> &outPixels,
@@ -767,60 +1181,388 @@ std::atomic<bool> g_gsFrontendTiming{false};
 std::atomic<uint64_t> g_gsUploadNativeNanos{0};
 std::atomic<uint64_t> g_gsUploadNativeCount{0};
 
+namespace
+{
+    // The tag that tryProcessNativeImageUploadPacket() wants first.
+    bool startsImageUpload(const uint8_t *data)
+    {
+        return (loadLE64(data) & (0x7FFFu | 3ull << 58u | 15ull << 60u)) == (4u | 1ull << 60u);
+    }
+}
+
+// VU1 sends thousands of small packets for each picture, hence the care: what
+// they are made of is here, the rest in processGIFTag().
 void GS::processGIFPacket(const uint8_t *data, uint32_t sizeBytes)
 {
-    struct PacketTimer
+    if (g_gsFrontendTiming.load(std::memory_order_relaxed)) [[unlikely]]
     {
-        bool timed = g_gsFrontendTiming.load(std::memory_order_relaxed);
-        std::chrono::steady_clock::time_point start =
-            timed ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
-        ~PacketTimer()
-        {
-            if (!timed)
-                return;
-            g_gsFrontendPacketNanos.fetch_add(
-                static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(
-                                          std::chrono::steady_clock::now() - start)
-                                          .count()),
-                std::memory_order_relaxed);
-            g_gsFrontendPacketCount.fetch_add(1, std::memory_order_relaxed);
-        }
-    } packetTimer;
+        const auto start = std::chrono::steady_clock::now();
+        processGIFTags(data, sizeBytes);
+        g_gsFrontendPacketNanos.fetch_add(
+            static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(
+                                      std::chrono::steady_clock::now() - start)
+                                      .count()),
+            std::memory_order_relaxed);
+        g_gsFrontendPacketCount.fetch_add(1, std::memory_order_relaxed);
+        return;
+    }
+    processGIFTags(data, sizeBytes);
+}
 
-    std::lock_guard<std::recursive_mutex> lock(m_stateMutex);
+inline void GS::processGIFTags(const uint8_t *data, uint32_t sizeBytes)
+{
+    const GSStateHold stateHold;
+    const GSStateHold::Lock lock(m_stateMutex);
     if (!data || sizeBytes < 16 || !m_backend)
         return;
-
-    if (tryProcessNativeImageUploadPacket(data, sizeBytes))
+    const bool plain = m_debugHistoryPaused;
+    // One in four of a town: a strip that VU1 clipped whole, a tag without data.
+    if (sizeBytes == 16u && plain && (loadLE64(data) & (0x7FFFu | 1ull << 46u)) == 0u)
+    {
+        m_curQ = 1.0f;
         return;
+    }
+    const GSSubmissionHold hold;
 
-    PS2_IF_AGRESSIVE_LOGS({
-        const uint32_t packetIndex = s_debugGifPacketCount.fetch_add(1, std::memory_order_relaxed);
-        if (packetIndex < 48u)
-        {
-            const uint64_t tagLo = loadLE64(data);
-            const uint32_t nloop = static_cast<uint32_t>(tagLo & 0x7FFFu);
-            const uint8_t flg = static_cast<uint8_t>((tagLo >> 58) & 0x3u);
-            uint32_t nreg = static_cast<uint32_t>((tagLo >> 60) & 0xFu);
-            if (nreg == 0u)
-                nreg = 16u;
-            RUNTIME_LOG("[gs:gif] idx=" << packetIndex
-                                        << " size=" << sizeBytes
-                                        << " nloop=" << nloop
-                                        << " flg=" << static_cast<uint32_t>(flg)
-                                        << " nreg=" << nreg
-                                        << " ctx0fbp=" << m_ctx[0].frame.fbp
-                                        << " ctx1fbp=" << m_ctx[1].frame.fbp
-                                        << std::endl);
-        }
-    });
+    if (sizeBytes >= 96u && startsImageUpload(data) && tryProcessNativeImageUploadPacket(data, sizeBytes)) [[unlikely]]
+        return;
 
     uint32_t offset = 0;
     while (offset + 16 <= sizeBytes)
     {
-        uint64_t tagLo = loadLE64(data + offset);
-        uint64_t tagHi = loadLE64(data + offset + 8);
-        offset += 16;
+        const uint64_t tagLo = loadLE64(data + offset);
+        const uint64_t tagHi = loadLE64(data + offset + 8);
+        const uint32_t nloop = static_cast<uint32_t>(tagLo & 0x7FFFu);
+        // PACKED, without PRE.
+        if (plain && (tagLo & (3ull << 58u | 1ull << 46u)) == 0u) [[likely]]
+        {
+            const uint32_t nreg = static_cast<uint32_t>(tagLo >> 60u);
+            if (nloop == 0u)
+            {
+                m_curQ = 1.0f;
+                offset += 16u;
+                continue;
+            }
+            // Texture, colour and position, whole.
+            const uint32_t registers = static_cast<uint32_t>(tagHi) & 0xFFFu;
+            if (nreg == 3u && (registers == 0x412u || registers == 0x512u) && nloop * 48u <= sizeBytes - offset - 16u)
+            {
+                const uint8_t regs[3] = {2u, 1u, static_cast<uint8_t>(registers >> 8u)};
+                if (takesPackedVertices(regs, 3u))
+                {
+                    m_curQ = 1.0f;
+                    packedVertices(data + offset + 16u, nloop * 3u, regs, 3u);
+                    offset += 16u + nloop * 48u;
+                    continue;
+                }
+            }
+            // A register or two before most strips, nearly always as they were.
+            if ((nreg == 1u && (tagHi & 0xFu) == 0xEu) || (nreg == 2u && (tagHi & 0xFFu) == 0xE0u))
+            {
+                m_curQ = 1.0f;
+                offset += 16u;
+                for (uint32_t loop = 0u; loop < nloop; ++loop)
+                {
+                    if (nreg == 2u)
+                    {
+                        if (offset + 16u > sizeBytes)
+                            return;
+                        writeRegisterQuick(GS_REG_PRIM, loadLE64(data + offset) & 0x7FFu);
+                        offset += 16u;
+                    }
+                    if (offset + 16u > sizeBytes)
+                        return;
+                    writeRegisterQuick(data[offset + 8u], loadLE64(data + offset));
+                    offset += 16u;
+                }
+                continue;
+            }
+        }
+        if (!processGIFTag(data, offset, sizeBytes))
+            return;
+    }
+}
+
+// writeRegisterUnlocked(), with what brings nothing new here.
+inline void GS::writeRegisterQuick(uint8_t regAddr, uint64_t value)
+{
+    if (m_debugHistoryPaused && g_lastWrites.has(this, regAddr, value))
+    {
+        if (regAddr == GS_REG_PRIM)
+            samePrimAgain();
+        return;
+    }
+    writeRegisterUnlocked(regAddr, value);
+}
+
+inline void GS::samePrimAgain()
+{
+    m_vtxCount = 0;
+    m_vtxIndex = 0;
+    if (m_sent != Sent::Nothing)
+        m_sent = cornersOf(m_prim.type) != 0u ? Sent::Primitive : Sent::Nothing;
+}
+
+// The tag at `offset` and its data, whatever they are; false when they end
+// before they should.
+[[gnu::noinline]] bool GS::processGIFTag(const uint8_t *data, uint32_t &offset, uint32_t sizeBytes)
+{
+    uint64_t tagLo = loadLE64(data + offset);
+    uint64_t tagHi = loadLE64(data + offset + 8);
+    offset += 16;
+
+    m_curQ = 1.0f;
+
+    uint32_t nloop = static_cast<uint32_t>(tagLo & 0x7FFF);
+    uint8_t flg = static_cast<uint8_t>((tagLo >> 58) & 0x3);
+    uint32_t nreg = static_cast<uint32_t>((tagLo >> 60) & 0xF);
+    if (nreg == 0)
+        nreg = 16;
+
+    if (!m_debugHistoryPaused)
+        recordGifTagDebugEventUnlocked(sizeBytes, nloop, flg, nreg);
+
+    bool pre = ((tagLo >> 46) & 1) != 0;
+    if (pre)
+    {
+        writeRegisterUnlocked(GS_REG_PRIM, (tagLo >> 47) & 0x7FF);
+    }
+
+    // The clipped strips of VU1 leave a tag without data; a register or two
+    // come before most strips.
+    if (nloop == 0u)
+        return true;
+    if (flg == GIF_FMT_PACKED && nreg <= 2u && ((tagHi & 0xFu) == 0xEu || (nreg == 2u && (tagHi & 0xFFu) == 0xE0u)))
+    {
+        for (uint32_t loop = 0u; loop < nloop; ++loop)
+            for (uint32_t r = 0u; r < nreg; ++r, offset += 16u)
+            {
+                if (offset + 16u > sizeBytes)
+                    return false;
+                const uint32_t reg = static_cast<uint32_t>(tagHi >> (r * 4u)) & 0xFu;
+                if (reg == 0xEu) // A+D
+                    writeRegisterUnlocked(data[offset + 8u], loadLE64(data + offset));
+                else if (reg == 0u)
+                    writeRegisterUnlocked(GS_REG_PRIM, loadLE64(data + offset) & 0x7FFu);
+                else
+                    writeRegisterPacked(static_cast<uint8_t>(reg), loadLE64(data + offset), loadLE64(data + offset + 8u));
+            }
+        return true;
+    }
+
+    uint8_t regs[16];
+#if defined(__clang__)
+#pragma clang loop vectorize(disable) unroll(disable)
+#endif
+    for (uint32_t i = 0; i < nreg; ++i)
+        regs[i] = static_cast<uint8_t>((tagHi >> (i * 4)) & 0xF);
+
+    if (flg == GIF_FMT_PACKED)
+    {
+        const uint32_t whole = std::min(nloop * nreg, (sizeBytes - offset) / 16u);
+        if (whole > 1u && takesPackedVertices(regs, nreg))
+        {
+            packedVertices(data + offset, whole, regs, nreg);
+            offset += whole * 16u;
+            if (whole != nloop * nreg)
+                return false;
+            return true;
+        }
+        for (uint32_t loop = 0; loop < nloop; ++loop)
+        {
+            for (uint32_t r = 0; r < nreg; ++r)
+            {
+                if (offset + 16 > sizeBytes)
+                    return false;
+                uint64_t lo = loadLE64(data + offset);
+                uint64_t hi = loadLE64(data + offset + 8);
+                offset += 16;
+                writeRegisterPacked(regs[r], lo, hi);
+            }
+        }
+    }
+    else if (flg == GIF_FMT_REGLIST)
+    {
+        for (uint32_t loop = 0; loop < nloop; ++loop)
+        {
+            for (uint32_t r = 0; r < nreg; ++r)
+            {
+                if (offset + 8 > sizeBytes)
+                    return false;
+                writeRegisterUnlocked(regs[r], loadLE64(data + offset));
+                offset += 8;
+            }
+        }
+        if ((nloop * nreg) & 1)
+            offset += 8;
+    }
+    else if (flg == GIF_FMT_IMAGE)
+    {
+        uint32_t imageBytes = nloop * 16;
+        if (offset + imageBytes > sizeBytes)
+            imageBytes = sizeBytes - offset;
+        processImageData(data + offset, imageBytes);
+        offset += imageBytes;
+    }
+    return true;
+}
+
+namespace
+{
+    // Reads a segmented GIF packet front to back. Segments hold whole
+    // quadwords, so neither a tag nor a register ever straddles two.
+    class GifSegmentCursor
+    {
+    public:
+        GifSegmentCursor(const GifSegment *segments, size_t count)
+            : m_segments(segments), m_count(count)
+        {
+            skipEmpty();
+        }
+
+        uint64_t remaining() const { return m_remaining; }
+
+        void setRemaining(uint64_t total) { m_remaining = total; }
+
+        bool read64(uint64_t &value)
+        {
+            if (m_remaining < 8u || m_index >= m_count)
+                return false;
+            value = loadLE64(m_segments[m_index].data + m_offset);
+            advance(8u);
+            return true;
+        }
+
+        void skip(uint64_t bytes)
+        {
+            while (bytes != 0u && m_index < m_count)
+            {
+                const uint32_t step = static_cast<uint32_t>(
+                    std::min<uint64_t>(bytes, m_segments[m_index].size - m_offset));
+                advance(step);
+                bytes -= step;
+            }
+        }
+
+        // Hands the next bytes to fn piece by piece, without copying.
+        template <typename Fn>
+        void forEachPiece(uint64_t bytes, Fn &&fn)
+        {
+            while (bytes != 0u && m_index < m_count)
+            {
+                const uint32_t step = static_cast<uint32_t>(
+                    std::min<uint64_t>(bytes, m_segments[m_index].size - m_offset));
+                fn(m_segments[m_index].data + m_offset, step);
+                advance(step);
+                bytes -= step;
+            }
+        }
+
+    private:
+        void advance(uint32_t bytes)
+        {
+            m_offset += bytes;
+            m_remaining -= std::min<uint64_t>(m_remaining, bytes);
+            skipEmpty();
+        }
+
+        void skipEmpty()
+        {
+            while (m_index < m_count && m_offset >= m_segments[m_index].size)
+            {
+                ++m_index;
+                m_offset = 0u;
+            }
+        }
+
+        const GifSegment *m_segments;
+        size_t m_count;
+        size_t m_index = 0u;
+        uint32_t m_offset = 0u;
+        uint64_t m_remaining = 0u;
+    };
+}
+
+void GS::processGIFPacketSegments(const GifSegment *segments, size_t count)
+{
+    if (count == 1u)
+    {
+        processGIFPacket(segments[0].data, segments[0].size);
+        return;
+    }
+
+    uint64_t total = 0u;
+    for (size_t i = 0; i < count; ++i)
+        total += segments[i].size;
+    if (total > 0xFFFFFFFFull)
+        total = 0xFFFFFFFFull;
+    const uint32_t sizeBytes = static_cast<uint32_t>(total);
+
+    const GSStateHold stateHold;
+    const GSStateHold::Lock lock(m_stateMutex);
+    if (!segments || sizeBytes < 16 || !m_backend)
+        return;
+    const GSSubmissionHold hold;
+
+    // The packet that tryProcessNativeImageUploadPacket takes as one native
+    // upload: an A+D setup tag with the four transfer registers, then one
+    // IMAGE tag whose data fills the rest of the packet.
+    {
+        constexpr uint32_t kHeadBytes = 16u + 4u * 16u + 16u;
+        if (sizeBytes >= kHeadBytes + 16u)
+        {
+            uint64_t head[kHeadBytes / 8u];
+            GifSegmentCursor peek(segments, count);
+            peek.setRemaining(total);
+            for (uint64_t &word : head)
+                peek.read64(word);
+            uint8_t headBytes[kHeadBytes];
+            std::memcpy(headBytes, head, kHeadBytes);
+            const uint64_t imageNloop = loadLE64(headBytes + 80u) & 0x7FFFull;
+            if (static_cast<uint64_t>(kHeadBytes) + imageNloop * 16ull == total)
+            {
+                // The same checks as the contiguous path.
+                const uint64_t setupTagLo = loadLE64(headBytes);
+                const uint64_t setupTagHi = loadLE64(headBytes + 8u);
+                uint32_t setupNreg = static_cast<uint32_t>((setupTagLo >> 60u) & 0xFu);
+                if (setupNreg == 0u)
+                    setupNreg = 16u;
+                bool native = (setupTagLo & 0x7FFFu) == 4u &&
+                              ((setupTagLo >> 58u) & 0x3u) == GIF_FMT_PACKED &&
+                              setupNreg == 1u && (setupTagHi & 0xFull) == 0x0Eull;
+                constexpr uint8_t expectedRegs[4] = {GS_REG_BITBLTBUF, GS_REG_TRXPOS, GS_REG_TRXREG, GS_REG_TRXDIR};
+                uint64_t regs[4] = {};
+                for (uint32_t i = 0; native && i < 4u; ++i)
+                {
+                    regs[i] = loadLE64(headBytes + 16u + i * 16u);
+                    native = (loadLE64(headBytes + 24u + i * 16u) & 0xFFu) == expectedRegs[i];
+                }
+                const uint32_t rrw = static_cast<uint32_t>(regs[2] & 0xFFFull);
+                const uint32_t rrh = static_cast<uint32_t>((regs[2] >> 32u) & 0xFFFull);
+                native = native && (regs[3] & 0x3ull) == 0u && rrw != 0u && rrh != 0u &&
+                         ((loadLE64(headBytes + 80u) >> 58u) & 0x3u) == GIF_FMT_IMAGE && imageNloop != 0u;
+                if (native)
+                {
+                    writeRegisterUnlocked(GS_REG_BITBLTBUF, regs[0]);
+                    writeRegisterUnlocked(GS_REG_TRXPOS, regs[1]);
+                    writeRegisterUnlocked(GS_REG_TRXREG, regs[2]);
+                    writeRegisterUnlocked(GS_REG_TRXDIR, regs[3]);
+                    peek.forEachPiece(imageNloop * 16ull, [&](const uint8_t *data, uint32_t bytes)
+                                      { processImageData(data, bytes); });
+                    ++m_nativeImageUploadCount;
+                    return;
+                }
+            }
+        }
+    }
+
+    GifSegmentCursor cursor(segments, count);
+    cursor.setRemaining(total);
+    while (cursor.remaining() >= 16u)
+    {
+        uint64_t tagLo = 0, tagHi = 0;
+        cursor.read64(tagLo);
+        cursor.read64(tagHi);
 
         m_curQ = 1.0f;
 
@@ -834,9 +1576,7 @@ void GS::processGIFPacket(const uint8_t *data, uint32_t sizeBytes)
 
         bool pre = ((tagLo >> 46) & 1) != 0;
         if (pre)
-        {
             writeRegisterUnlocked(GS_REG_PRIM, (tagLo >> 47) & 0x7FF);
-        }
 
         uint8_t regs[16];
         for (uint32_t i = 0; i < nreg; ++i)
@@ -848,11 +1588,11 @@ void GS::processGIFPacket(const uint8_t *data, uint32_t sizeBytes)
             {
                 for (uint32_t r = 0; r < nreg; ++r)
                 {
-                    if (offset + 16 > sizeBytes)
+                    if (cursor.remaining() < 16u)
                         return;
-                    uint64_t lo = loadLE64(data + offset);
-                    uint64_t hi = loadLE64(data + offset + 8);
-                    offset += 16;
+                    uint64_t lo = 0, hi = 0;
+                    cursor.read64(lo);
+                    cursor.read64(hi);
                     writeRegisterPacked(regs[r], lo, hi);
                 }
             }
@@ -863,22 +1603,20 @@ void GS::processGIFPacket(const uint8_t *data, uint32_t sizeBytes)
             {
                 for (uint32_t r = 0; r < nreg; ++r)
                 {
-                    if (offset + 8 > sizeBytes)
+                    uint64_t value = 0;
+                    if (!cursor.read64(value))
                         return;
-                    writeRegisterUnlocked(regs[r], loadLE64(data + offset));
-                    offset += 8;
+                    writeRegisterUnlocked(regs[r], value);
                 }
             }
             if ((nloop * nreg) & 1)
-                offset += 8;
+                cursor.skip(8u);
         }
         else if (flg == GIF_FMT_IMAGE)
         {
-            uint32_t imageBytes = nloop * 16;
-            if (offset + imageBytes > sizeBytes)
-                imageBytes = sizeBytes - offset;
-            processImageData(data + offset, imageBytes);
-            offset += imageBytes;
+            const uint64_t imageBytes = std::min<uint64_t>(static_cast<uint64_t>(nloop) * 16u, cursor.remaining());
+            cursor.forEachPiece(imageBytes, [&](const uint8_t *data, uint32_t bytes)
+                                { processImageData(data, bytes); });
         }
     }
 }
@@ -1223,6 +1961,15 @@ void GS::writeRegister(uint8_t regAddr, uint64_t value)
 
 void GS::writeRegisterUnlocked(uint8_t regAddr, uint64_t value)
 {
+    const bool stateRegister = isStateRegister(regAddr);
+    if (g_compareState && m_debugHistoryPaused && (stateRegister || regAddr == GS_REG_PRIM) &&
+        g_lastWrites.again(this, regAddr, value))
+    {
+        if (regAddr == GS_REG_PRIM)
+            samePrimAgain();
+        return;
+    }
+
     const bool interestingReg =
         regAddr == GS_REG_PRIM ||
         regAddr == GS_REG_RGBAQ ||
@@ -1293,10 +2040,29 @@ void GS::writeRegisterUnlocked(uint8_t regAddr, uint64_t value)
         }
     });
 
+    const Sent sentBefore = m_sent;
+    if (!isVertexRegister(regAddr) && !(g_compareState && stateRegister))
+        m_sent = Sent::Nothing;
+    // Writes a part of the state. What was sent has it still if it was there.
+    const auto change = [this](auto &field, auto &&write) {
+        std::remove_reference_t<decltype(field)> before;
+        std::memcpy(&before, &field, sizeof(before));
+        write(field);
+        if (std::memcmp(&before, &field, sizeof(before)) != 0)
+            m_sent = Sent::Nothing;
+    };
+    const auto set = [this](auto &field, auto now) {
+        if (field == now)
+            return;
+        field = now;
+        m_sent = Sent::Nothing;
+    };
+
     switch (regAddr)
     {
     case GS_REG_PRIM:
     {
+        GSPrimReg before = m_prim;
         m_primRegister = decodePrimRegister(value);
         if (m_prmodecont)
         {
@@ -1307,6 +2073,14 @@ void GS::writeRegisterUnlocked(uint8_t regAddr, uint64_t value)
             // PRIM always selects the primitive topology. With AC=0, all
             // rendering attributes remain sourced from PRMODE.
             m_prim.type = m_primRegister.type;
+        }
+        // The programs of VU1 write it before each strip, and a fan for each
+        // triangle they clip. A strip's triangles and a fan's are drawn alike.
+        if (sentBefore != Sent::Nothing && cornersOf(before.type) == cornersOf(m_prim.type))
+        {
+            before.type = m_prim.type;
+            if (cornersOf(before.type) != 0u && std::memcmp(&before, &m_prim, sizeof(before)) == 0)
+                m_sent = Sent::Primitive;
         }
         m_vtxCount = 0;
         m_vtxIndex = 0;
@@ -1382,26 +2156,27 @@ void GS::writeRegisterUnlocked(uint8_t regAddr, uint64_t value)
     case GS_REG_TEX0_2:
     {
         int ci = (regAddr == GS_REG_TEX0_2) ? 1 : 0;
-        auto &t = m_ctx[ci].tex0;
-        t.tbp0 = static_cast<uint32_t>(value & 0x3FFF);
-        t.tbw = static_cast<uint8_t>((value >> 14) & 0x3F);
-        t.psm = static_cast<uint8_t>((value >> 20) & 0x3F);
-        t.tw = static_cast<uint8_t>((value >> 26) & 0xF);
-        t.th = static_cast<uint8_t>((value >> 30) & 0xF);
-        t.tcc = static_cast<uint8_t>((value >> 34) & 0x1);
-        t.tfx = static_cast<uint8_t>((value >> 35) & 0x3);
-        t.cbp = static_cast<uint32_t>((value >> 37) & 0x3FFF);
-        t.cpsm = static_cast<uint8_t>((value >> 51) & 0xF);
-        t.csm = static_cast<uint8_t>((value >> 55) & 0x1);
-        t.csa = static_cast<uint8_t>((value >> 56) & 0x1F);
-        t.cld = static_cast<uint8_t>((value >> 61) & 0x7);
+        change(m_ctx[ci].tex0, [&](GSTex0Reg &t) {
+            t.tbp0 = static_cast<uint32_t>(value & 0x3FFF);
+            t.tbw = static_cast<uint8_t>((value >> 14) & 0x3F);
+            t.psm = static_cast<uint8_t>((value >> 20) & 0x3F);
+            t.tw = static_cast<uint8_t>((value >> 26) & 0xF);
+            t.th = static_cast<uint8_t>((value >> 30) & 0xF);
+            t.tcc = static_cast<uint8_t>((value >> 34) & 0x1);
+            t.tfx = static_cast<uint8_t>((value >> 35) & 0x3);
+            t.cbp = static_cast<uint32_t>((value >> 37) & 0x3FFF);
+            t.cpsm = static_cast<uint8_t>((value >> 51) & 0xF);
+            t.csm = static_cast<uint8_t>((value >> 55) & 0x1);
+            t.csa = static_cast<uint8_t>((value >> 56) & 0x1F);
+            t.cld = static_cast<uint8_t>((value >> 61) & 0x7);
+        });
         break;
     }
     case GS_REG_CLAMP_1:
     case GS_REG_CLAMP_2:
     {
         int ci = (regAddr == GS_REG_CLAMP_2) ? 1 : 0;
-        m_ctx[ci].clamp = value;
+        set(m_ctx[ci].clamp, value);
         break;
     }
     case GS_REG_FOG:
@@ -1411,36 +2186,41 @@ void GS::writeRegisterUnlocked(uint8_t regAddr, uint64_t value)
     case GS_REG_TEX1_2:
     {
         int ci = (regAddr == GS_REG_TEX1_2) ? 1 : 0;
-        m_ctx[ci].tex1 = value;
+        set(m_ctx[ci].tex1, value);
         break;
     }
     case GS_REG_TEX2_1:
     case GS_REG_TEX2_2:
     {
         int ci = (regAddr == GS_REG_TEX2_2) ? 1 : 0;
-        auto &t = m_ctx[ci].tex0;
-        t.psm = static_cast<uint8_t>((value >> 20) & 0x3F);
-        t.cbp = static_cast<uint32_t>((value >> 37) & 0x3FFF);
-        t.cpsm = static_cast<uint8_t>((value >> 51) & 0xF);
-        t.csm = static_cast<uint8_t>((value >> 55) & 0x1);
-        t.csa = static_cast<uint8_t>((value >> 56) & 0x1F);
-        t.cld = static_cast<uint8_t>((value >> 61) & 0x7);
+        change(m_ctx[ci].tex0, [&](GSTex0Reg &t) {
+            t.psm = static_cast<uint8_t>((value >> 20) & 0x3F);
+            t.cbp = static_cast<uint32_t>((value >> 37) & 0x3FFF);
+            t.cpsm = static_cast<uint8_t>((value >> 51) & 0xF);
+            t.csm = static_cast<uint8_t>((value >> 55) & 0x1);
+            t.csa = static_cast<uint8_t>((value >> 56) & 0x1F);
+            t.cld = static_cast<uint8_t>((value >> 61) & 0x7);
+        });
         break;
     }
     case GS_REG_XYOFFSET_1:
     case GS_REG_XYOFFSET_2:
     {
         int ci = (regAddr == GS_REG_XYOFFSET_2) ? 1 : 0;
-        m_ctx[ci].xyoffset.ofx = static_cast<uint16_t>(value & 0xFFFF);
-        m_ctx[ci].xyoffset.ofy = static_cast<uint16_t>((value >> 32) & 0xFFFF);
+        change(m_ctx[ci].xyoffset, [&](GSXYOffsetReg &offset) {
+            offset.ofx = static_cast<uint16_t>(value & 0xFFFF);
+            offset.ofy = static_cast<uint16_t>((value >> 32) & 0xFFFF);
+        });
         break;
     }
     case GS_REG_PRMODECONT:
     {
         m_prmodecont = (value & 1) != 0;
         const GSPrimType type = m_primRegister.type;
-        m_prim = m_prmodecont ? m_primRegister : m_prmodeRegister;
-        m_prim.type = type;
+        change(m_prim, [&](GSPrimReg &prim) {
+            prim = m_prmodecont ? m_primRegister : m_prmodeRegister;
+            prim.type = type;
+        });
         break;
     }
     case GS_REG_PRMODE:
@@ -1449,64 +2229,74 @@ void GS::writeRegisterUnlocked(uint8_t regAddr, uint64_t value)
         if (!m_prmodecont)
         {
             const GSPrimType type = m_primRegister.type;
-            m_prim = m_prmodeRegister;
-            m_prim.type = type;
+            change(m_prim, [&](GSPrimReg &prim) {
+                prim = m_prmodeRegister;
+                prim.type = type;
+            });
         }
         break;
     }
     case GS_REG_TEXCLUT:
-        m_texclut.cbw = static_cast<uint8_t>(value & 0x3Fu);
-        m_texclut.cou = static_cast<uint8_t>((value >> 6) & 0x3Fu);
-        m_texclut.cov = static_cast<uint16_t>((value >> 12) & 0x3FFu);
+        change(m_texclut, [&](GSTexClutReg &texclut) {
+            texclut.cbw = static_cast<uint8_t>(value & 0x3Fu);
+            texclut.cou = static_cast<uint8_t>((value >> 6) & 0x3Fu);
+            texclut.cov = static_cast<uint16_t>((value >> 12) & 0x3FFu);
+        });
         break;
     case GS_REG_SCISSOR_1:
     case GS_REG_SCISSOR_2:
     {
         int ci = (regAddr == GS_REG_SCISSOR_2) ? 1 : 0;
-        m_ctx[ci].scissor.x0 = static_cast<uint16_t>(value & 0x7FF);
-        m_ctx[ci].scissor.x1 = static_cast<uint16_t>((value >> 16) & 0x7FF);
-        m_ctx[ci].scissor.y0 = static_cast<uint16_t>((value >> 32) & 0x7FF);
-        m_ctx[ci].scissor.y1 = static_cast<uint16_t>((value >> 48) & 0x7FF);
+        change(m_ctx[ci].scissor, [&](GSScissorReg &scissor) {
+            scissor.x0 = static_cast<uint16_t>(value & 0x7FF);
+            scissor.x1 = static_cast<uint16_t>((value >> 16) & 0x7FF);
+            scissor.y0 = static_cast<uint16_t>((value >> 32) & 0x7FF);
+            scissor.y1 = static_cast<uint16_t>((value >> 48) & 0x7FF);
+        });
         break;
     }
     case GS_REG_ALPHA_1:
     case GS_REG_ALPHA_2:
     {
         int ci = (regAddr == GS_REG_ALPHA_2) ? 1 : 0;
-        m_ctx[ci].alpha = value;
+        set(m_ctx[ci].alpha, value);
         break;
     }
     case GS_REG_TEST_1:
     case GS_REG_TEST_2:
     {
         int ci = (regAddr == GS_REG_TEST_2) ? 1 : 0;
-        m_ctx[ci].test = value;
+        set(m_ctx[ci].test, value);
         break;
     }
     case GS_REG_FRAME_1:
     case GS_REG_FRAME_2:
     {
         int ci = (regAddr == GS_REG_FRAME_2) ? 1 : 0;
-        m_ctx[ci].frame.fbp = static_cast<uint32_t>(value & 0x1FF);
-        m_ctx[ci].frame.fbw = static_cast<uint32_t>((value >> 16) & 0x3F);
-        m_ctx[ci].frame.psm = static_cast<uint8_t>((value >> 24) & 0x3F);
-        m_ctx[ci].frame.fbmsk = static_cast<uint32_t>((value >> 32) & 0xFFFFFFFF);
+        change(m_ctx[ci].frame, [&](GSFrameReg &frame) {
+            frame.fbp = static_cast<uint32_t>(value & 0x1FF);
+            frame.fbw = static_cast<uint32_t>((value >> 16) & 0x3F);
+            frame.psm = static_cast<uint8_t>((value >> 24) & 0x3F);
+            frame.fbmsk = static_cast<uint32_t>((value >> 32) & 0xFFFFFFFF);
+        });
         break;
     }
     case GS_REG_ZBUF_1:
     case GS_REG_ZBUF_2:
     {
         int ci = (regAddr == GS_REG_ZBUF_2) ? 1 : 0;
-        m_ctx[ci].zbuf.zbp = value & 0x1FF;
-        m_ctx[ci].zbuf.psm = ((value >> 24) & 0xF) | 0x30;
-        m_ctx[ci].zbuf.zmask = (value >> 32) & 1;
+        change(m_ctx[ci].zbuf, [&](GSZbufReg &zbuf) {
+            zbuf.zbp = value & 0x1FF;
+            zbuf.psm = ((value >> 24) & 0xF) | 0x30;
+            zbuf.zmask = (value >> 32) & 1;
+        });
         break;
     }
     case GS_REG_FBA_1:
     case GS_REG_FBA_2:
     {
         int ci = (regAddr == GS_REG_FBA_2) ? 1 : 0;
-        m_ctx[ci].fba = value;
+        set(m_ctx[ci].fba, value);
         break;
     }
     case GS_REG_BITBLTBUF:
@@ -1558,48 +2348,50 @@ void GS::writeRegisterUnlocked(uint8_t regAddr, uint64_t value)
         break;
     }
     case GS_REG_PABE:
-        m_pabe = (value & 1u) != 0u;
+        set(m_pabe, (value & 1u) != 0u);
         break;
     case GS_REG_FOGCOL:
-        m_fogR = static_cast<uint8_t>(value & 0xFFu);
-        m_fogG = static_cast<uint8_t>((value >> 8) & 0xFFu);
-        m_fogB = static_cast<uint8_t>((value >> 16) & 0xFFu);
+        set(m_fogR, static_cast<uint8_t>(value & 0xFFu));
+        set(m_fogG, static_cast<uint8_t>((value >> 8) & 0xFFu));
+        set(m_fogB, static_cast<uint8_t>((value >> 16) & 0xFFu));
         break;
     case GS_REG_TEXFLUSH:
         if (m_backend)
             m_backend->TextureFlush();
         break;
     case GS_REG_SCANMSK:
-        m_scanmsk = value;
+        set(m_scanmsk, value);
         break;
     case GS_REG_DIMX:
-        m_dimx = value;
+        set(m_dimx, value);
         break;
     case GS_REG_DTHE:
-        m_dthe = value;
+        set(m_dthe, value);
         break;
     case GS_REG_COLCLAMP:
-        m_colclamp = value;
+        set(m_colclamp, value);
         break;
     case GS_REG_MIPTBP1_1:
     case GS_REG_MIPTBP1_2:
     {
         const int ci = (regAddr == GS_REG_MIPTBP1_2) ? 1 : 0;
-        m_ctx[ci].miptbp1 = value;
+        set(m_ctx[ci].miptbp1, value);
         break;
     }
     case GS_REG_MIPTBP2_1:
     case GS_REG_MIPTBP2_2:
     {
         const int ci = (regAddr == GS_REG_MIPTBP2_2) ? 1 : 0;
-        m_ctx[ci].miptbp2 = value;
+        set(m_ctx[ci].miptbp2, value);
         break;
     }
     case GS_REG_TEXA:
     {
-        m_texa.ta0 = static_cast<uint8_t>(value & 0xFFu);
-        m_texa.aem = ((value >> 15) & 0x1u) != 0u;
-        m_texa.ta1 = static_cast<uint8_t>((value >> 32) & 0xFFu);
+        change(m_texa, [&](GSTexaReg &texa) {
+            texa.ta0 = static_cast<uint8_t>(value & 0xFFu);
+            texa.aem = ((value >> 15) & 0x1u) != 0u;
+            texa.ta1 = static_cast<uint8_t>((value >> 32) & 0xFFu);
+        });
         PS2_IF_AGRESSIVE_LOGS({
             const uint32_t texaIndex = s_debugTexaWriteCount.fetch_add(1u, std::memory_order_relaxed);
             if (texaIndex < 24u)
@@ -1617,6 +2409,7 @@ void GS::writeRegisterUnlocked(uint8_t regAddr, uint64_t value)
     }
     case GS_REG_SIGNAL:
     {
+        g_gsEventsUsed.store(true, std::memory_order_relaxed);
         if (m_privRegs)
         {
             uint32_t id = static_cast<uint32_t>(value & 0xFFFFFFFF);
@@ -1630,6 +2423,7 @@ void GS::writeRegisterUnlocked(uint8_t regAddr, uint64_t value)
     }
     case GS_REG_FINISH:
     {
+        g_gsEventsUsed.store(true, std::memory_order_relaxed);
         if (m_backend)
         {
             m_backend->Flush();
@@ -1641,6 +2435,7 @@ void GS::writeRegisterUnlocked(uint8_t regAddr, uint64_t value)
     }
     case GS_REG_LABEL:
     {
+        g_gsEventsUsed.store(true, std::memory_order_relaxed);
         if (m_privRegs)
         {
             uint32_t id = static_cast<uint32_t>(value & 0xFFFFFFFF);
@@ -1675,7 +2470,30 @@ void GS::writeRegisterUnlocked(uint8_t regAddr, uint64_t value)
         break;
     }
 
-    recordRegisterDebugEventUnlocked(regAddr, value);
+    if (!m_debugHistoryPaused)
+        recordRegisterDebugEventUnlocked(regAddr, value);
+}
+
+namespace
+{
+    // The drawing area is 2048 pixels wide and high. A sprite that starts
+    // past its end and finishes inside it is taken to start on the other
+    // side: DQ8 divides zero by zero for a texture that scrolls only up and
+    // down, and the top bit of that X lands in Y. Without this the water's
+    // textures are not drawn, and it shows what was in their memory before.
+    void wrapSpriteCorner(GSPrimitiveBatch &batch)
+    {
+        constexpr float kWindow = 2048.0f;
+        const GSXYOffsetReg &offset = batch.state.context.xyoffset;
+        const float left = static_cast<float>(offset.ofx) / 16.0f;
+        const float top = static_cast<float>(offset.ofy) / 16.0f;
+        GSVertex &first = batch.vertices[0];
+        const GSVertex &last = batch.vertices[1];
+        if (first.x - left >= kWindow && last.x - left < kWindow)
+            first.x -= kWindow;
+        if (first.y - top >= kWindow && last.y - top < kWindow)
+            first.y -= kWindow;
+    }
 }
 
 void GS::vertexKick(bool drawing)
@@ -1726,11 +2544,30 @@ void GS::vertexKick(bool drawing)
     if (m_vtxCount < needed)
         return;
 
-    if (drawing && m_backend)
+    // Most triangles and lines: the state is that of the one before.
+    const bool goesOn = m_sent == Sent::LastKick && m_prim.type == GS_PRIM_TRISTRIP;
+    const bool sameState = m_sent != Sent::Nothing &&
+                           (needed == 3 || m_prim.type == GS_PRIM_LINE || m_prim.type == GS_PRIM_LINESTRIP);
+    if (m_sent == Sent::LastKick)
+        m_sent = Sent::Primitive;
+    if (drawing && m_backend && !(m_privRegs && drawsSuppressed(*m_privRegs)) && !skipDrawForFrameSkip())
     {
-        GSPrimitiveBatch batch = buildDrawBatch(needed);
-        updatePreferredDisplaySourceForDraw(batch);
-        m_backend->Submit(batch);
+        if (sameState && m_backend->SubmitMore(m_vtxQueue, static_cast<uint32_t>(needed), goesOn))
+        {
+            if (m_privRegs)
+                noteDisplayedBufferDraw(*m_privRegs, activeContext().frame.fbp);
+        }
+        else
+        {
+            GSPrimitiveBatch batch = buildDrawBatch(needed);
+            if (m_prim.type == GS_PRIM_SPRITE)
+                wrapSpriteCorner(batch);
+            updatePreferredDisplaySourceForDraw(batch);
+            if (m_privRegs)
+                noteDisplayedBufferDraw(*m_privRegs, batch.state.context.frame.fbp);
+            m_backend->Submit(batch);
+        }
+        m_sent = Sent::LastKick;
         recordDrawDebugEventUnlocked(needed);
     }
 
@@ -1759,6 +2596,524 @@ void GS::vertexKick(bool drawing)
         m_vtxCount = 0;
         break;
     }
+}
+
+namespace
+{
+    // The backend's vertex space, if it has any. Not a member: the recompiled
+    // game knows the layout of GS.
+    GSVertexSpaceBackend *vertexSpace(GSRasterBackend *backend)
+    {
+        // PS2X_VERTEX_SPACE=0: gathered here first, to compare.
+        static const bool off = [] {
+            const char *value = std::getenv("PS2X_VERTEX_SPACE");
+            return value && std::strcmp(value, "0") == 0;
+        }();
+        static thread_local uint64_t serial = 0u;
+        static thread_local GSRasterBackend *of = nullptr;
+        static thread_local GSVertexSpaceBackend *space = nullptr;
+        const uint64_t now = g_backendSerial.load(std::memory_order_acquire);
+        if (serial != now || of != backend)
+        {
+            space = off ? nullptr : dynamic_cast<GSVertexSpaceBackend *>(backend);
+            of = backend;
+            serial = now;
+        }
+        return space;
+    }
+
+    // PS2X_PACKED_VERTICES=0: one register at a time, to compare.
+    const bool g_verticesOneByOne = [] {
+        const char *value = std::getenv("PS2X_PACKED_VERTICES");
+        return value && std::strcmp(value, "0") == 0;
+    }();
+
+    inline float texturedQ(float q)
+    {
+        return q == 0.0f ? 1.0f : q;
+    }
+
+    // A vertex that came as texture, colour and position (with fog or not).
+    template <bool Fogged>
+    inline void writeVertex(GSVertex &vertex, const uint8_t *data, uint32_t uv, uint8_t fog)
+    {
+#if defined(__ARM_NEON) && defined(__aarch64__)
+        static_assert(offsetof(GSVertex, y) == offsetof(GSVertex, x) + 4u && offsetof(GSVertex, a) == offsetof(GSVertex, r) + 3u &&
+                      offsetof(GSVertex, t) == offsetof(GSVertex, s) + 4u && offsetof(GSVertex, v) == offsetof(GSVertex, u) + 2u);
+        const float32x4_t texture = vld1q_f32(reinterpret_cast<const float *>(data));
+        const uint32x4_t colour = vreinterpretq_u32_u8(vld1q_u8(data + 16u));
+        const uint32x2_t position = vreinterpret_u32_u8(vld1_u8(data + 32u));
+        const uint64_t hi = loadLE64(data + 40u);
+        const uint8x8_t rgba = vmovn_u16(vcombine_u16(vmovn_u32(colour), vdup_n_u16(0u)));
+        vst1_f32(&vertex.x, vcvt_n_f32_u32(vand_u32(position, vdup_n_u32(0xFFFFu)), 4));
+        vst1_f32(&vertex.s, vget_low_f32(texture));
+        vst1_lane_u32(reinterpret_cast<uint32_t *>(&vertex.r), vreinterpret_u32_u8(rgba), 0);
+        vertex.q = texturedQ(vgetq_lane_f32(texture, 2));
+#else
+        const uint64_t lo = loadLE64(data + 32u), hi = loadLE64(data + 40u);
+        float stq[3];
+        std::memcpy(stq, data, sizeof(stq));
+        vertex.x = static_cast<float>(static_cast<uint32_t>(lo & 0xFFFFu)) * (1.0f / 16.0f);
+        vertex.y = static_cast<float>(static_cast<uint32_t>((lo >> 32u) & 0xFFFFu)) * (1.0f / 16.0f);
+        vertex.r = data[16];
+        vertex.g = data[20];
+        vertex.b = data[24];
+        vertex.a = data[28];
+        vertex.s = stq[0];
+        vertex.t = stq[1];
+        vertex.q = texturedQ(stq[2]);
+#endif
+        vertex.z = static_cast<float>(static_cast<uint32_t>(Fogged ? (hi >> 4u) & 0xFFFFFFu : hi & 0xFFFFFFFFu));
+        std::memcpy(&vertex.u, &uv, sizeof(uv));
+        vertex.fog = Fogged ? static_cast<uint8_t>(hi >> 36u) : fog;
+    }
+
+    // Vertices one after the other, and which of them make primitives.
+    enum class Shape
+    {
+        Strip, // of triangles or lines
+        List,
+        Fan,
+    };
+    template <Shape shape>
+    struct VertexWriter
+    {
+        GSVertex *vertices;
+        uint32_t *firsts;
+        uint32_t base, corners;
+        uint32_t held;       // written
+        uint32_t start = 0u; // of the primitive under way
+        uint32_t primitives = 0u;
+        bool lastDrawn;
+
+        // Where the next one goes. A triangle of a fan has the fan's first
+        // vertex and the last one again.
+        GSVertex &next()
+        {
+            if constexpr (shape == Shape::Fan)
+            {
+                if (held - start == 3u)
+                {
+                    vertices[held] = vertices[start];
+                    vertices[held + 1u] = vertices[held - 1u];
+                    start = held;
+                    held += 2u;
+                }
+            }
+            return vertices[held];
+        }
+        void done(bool drawn)
+        {
+            ++held;
+            if (held - start < corners)
+                return;
+            lastDrawn = drawn;
+            firsts[primitives] = base + start;
+            primitives += drawn ? 1u : 0u;
+            if constexpr (shape == Shape::Strip)
+                ++start;
+            else if constexpr (shape == Shape::List)
+                start = held;
+            else if (!drawn)
+            {
+                vertices[start + 1u] = vertices[start + 2u];
+                --held;
+            }
+        }
+        // Those the next vertex goes on from.
+        uint32_t left(GSVertex *to) const
+        {
+            if (shape == Shape::Fan && held - start == 3u)
+            {
+                to[0] = vertices[start];
+                to[1] = vertices[held - 1u];
+                return 2u;
+            }
+            for (uint32_t i = start; i < held; ++i)
+                to[i - start] = vertices[i];
+            return held - start;
+        }
+        // `count` vertices of three quadwords. On a copy that no one else sees,
+        // which stays in registers.
+        template <bool Fogged>
+        void write(const uint8_t *from, uint32_t count, uint32_t uv, uint8_t fog)
+        {
+            VertexWriter mine = *this;
+            const uint8_t *const end = from + count * 48u;
+            // Each vertex of a strip ends a primitive, but for the first ones.
+            for (; from != end && (shape != Shape::Strip || mine.held - mine.start + 1u < mine.corners); from += 48u)
+            {
+#if defined(__GNUC__)
+                __builtin_prefetch(from + 192u);
+#endif
+                writeVertex<Fogged>(mine.next(), from, uv, fog);
+                mine.done((from[45] & 0x80u) == 0u);
+            }
+            if (shape == Shape::Strip && from != end)
+            {
+                GSVertex *to = mine.vertices + mine.held;
+                uint32_t *first = mine.firsts + mine.primitives;
+                uint32_t index = mine.base + mine.start;
+                const uint32_t more = static_cast<uint32_t>(end - from) / 48u;
+                uint32_t drawn;
+                do
+                {
+#if defined(__GNUC__)
+                    __builtin_prefetch(from + 192u);
+                    __builtin_prefetch(to + 4, 1);
+#endif
+                    writeVertex<Fogged>(*to++, from, uv, fog);
+                    drawn = (from[45] >> 7u) ^ 1u;
+                    *first = index++;
+                    first += drawn;
+                    from += 48u;
+                } while (from != end);
+                mine.held += more;
+                mine.start += more;
+                mine.primitives = static_cast<uint32_t>(first - mine.firsts);
+                mine.lastDrawn = drawn != 0u;
+            }
+            *this = mine;
+        }
+        // One after the last vertex of a primitive.
+        uint32_t used() const { return primitives == 0u ? 0u : firsts[primitives - 1u] - base + corners; }
+    };
+
+}
+
+// Whether packedVertices() can take a tag with these registers: vertices of
+// triangles or lines, and nothing that has a say beyond them.
+bool GS::takesPackedVertices(const uint8_t *regs, uint32_t nreg) const
+{
+    if (g_verticesOneByOne || !m_debugHistoryPaused || cornersOf(m_prim.type) == 0u)
+        return false;
+    for (uint32_t r = 0u; r < nreg; ++r)
+        if (regs[r] == 0u || regs[r] > 5u)
+            return false;
+    return true;
+}
+
+// `count` quadwords of a PACKED tag, the first for regs[0]: the same as
+// writeRegisterPacked() for each, but the primitives go to the backend together.
+void GS::packedVertices(const uint8_t *data, uint32_t count, const uint8_t *regs, uint32_t nreg)
+{
+    if (GSVertexSpaceBackend *const space = vertexSpace(m_backend.get());
+        space && !(m_privRegs && drawsSuppressed(*m_privRegs)) && !skipDrawForFrameSkip())
+    {
+        const uint32_t corners = cornersOf(m_prim.type);
+        const uint32_t before = static_cast<uint32_t>(m_vtxCount);
+        const bool fan = m_prim.type == GS_PRIM_TRIFAN;
+        const bool usual = nreg == 3u && regs[0] == 2u && regs[1] == 1u && regs[2] >= 4u && count % 3u == 0u;
+        const uint32_t most = usual ? count / 3u : count;
+        const uint32_t room = before + most * (fan ? 3u : 1u);
+        // Since the last primitive sent, a strip only goes on with new vertices.
+        bool goesOn = m_sent == Sent::LastKick && m_prim.type == GS_PRIM_TRISTRIP && before == 2u;
+        GSVertexSpace place;
+        bool sameState = m_sent != Sent::Nothing && space->AskForSpace(nullptr, corners, room, most, place);
+        bool found = sameState;
+        if (!found)
+        {
+            goesOn = false;
+            const GSPrimitiveBatch batch = buildDrawBatch(0);
+            found = space->AskForSpace(&batch.state, corners, room, most, place);
+        }
+        if (found)
+        {
+            const auto write = [&]<Shape shape>() {
+                VertexWriter<shape> out{place.vertices - (goesOn ? 2 : 0), place.firsts, place.base - (goesOn ? 2u : 0u),
+                                        corners, before, 0u, 0u, m_sent == Sent::LastKick};
+                if (!goesOn)
+                    for (uint32_t i = 0u; i < before; ++i)
+                        out.vertices[i] = m_vtxQueue[i];
+                if (usual)
+                {
+                    const uint32_t uv = static_cast<uint32_t>(m_curU) | static_cast<uint32_t>(m_curV) << 16u;
+                    const uint8_t fog = m_curFog;
+                    if (regs[2] == 4u)
+                        out.template write<true>(data, most, uv, fog);
+                    else
+                        out.template write<false>(data, most, uv, fog);
+                    data += most * 48u;
+                    // The last one leaves its texture and colour behind.
+                    data -= 48u;
+                    float stq[3];
+                    std::memcpy(stq, data, sizeof(stq));
+                    m_curS = stq[0];
+                    m_curT = stq[1];
+                    m_curQ = texturedQ(stq[2]);
+                    m_curR = data[16];
+                    m_curG = data[20];
+                    m_curB = data[24];
+                    m_curA = data[28];
+                    m_vtxIndex += most;
+                }
+                else
+                {
+                    for (uint32_t i = 0u, r = 0u; i < count; ++i, data += 16u, r = r + 1u == nreg ? 0u : r + 1u)
+                    {
+                        const uint64_t lo = loadLE64(data), hi = loadLE64(data + 8u);
+                        if (regs[r] < 4u)
+                        {
+                            writeRegisterPacked(regs[r], lo, hi);
+                            continue;
+                        }
+                        const bool fogged = regs[r] == 4u;
+                        GSVertex &vertex = out.next();
+                        vertex.x = static_cast<float>(static_cast<uint32_t>(lo & 0xFFFFu)) * (1.0f / 16.0f);
+                        vertex.y = static_cast<float>(static_cast<uint32_t>((lo >> 32u) & 0xFFFFu)) * (1.0f / 16.0f);
+                        vertex.z = static_cast<float>(
+                            static_cast<uint32_t>(fogged ? (hi >> 4u) & 0xFFFFFFu : hi & 0xFFFFFFFFu));
+                        vertex.r = m_curR;
+                        vertex.g = m_curG;
+                        vertex.b = m_curB;
+                        vertex.a = m_curA;
+                        vertex.q = m_curQ;
+                        vertex.s = m_curS;
+                        vertex.t = m_curT;
+                        vertex.u = m_curU;
+                        vertex.v = m_curV;
+                        vertex.fog = fogged ? static_cast<uint8_t>(hi >> 36u) : m_curFog;
+                        ++m_vtxIndex;
+                        out.done(((hi >> 47u) & 1u) == 0u);
+                    }
+                }
+                m_vtxCount = static_cast<int>(out.left(m_vtxQueue));
+                if (out.primitives != 0u)
+                {
+                    const uint32_t fbp = activeContext().frame.fbp;
+                    if (!sameState && m_hasPreferredDisplaySource && fbp == m_preferredDisplayDestFbp)
+                        m_hasPreferredDisplaySource = false;
+                    if (m_privRegs)
+                        noteDisplayedBufferDraw(*m_privRegs, fbp);
+                    space->TakeSpace(out.used() - (goesOn ? 2u : 0u), out.primitives);
+                    m_sent = out.lastDrawn ? Sent::LastKick : Sent::Primitive;
+                }
+                else if (m_sent == Sent::LastKick && !out.lastDrawn)
+                    m_sent = Sent::Primitive;
+            };
+            if (fan)
+                write.template operator()<Shape::Fan>();
+            else if (m_prim.type == GS_PRIM_TRISTRIP || m_prim.type == GS_PRIM_LINESTRIP)
+                write.template operator()<Shape::Strip>();
+            else
+                write.template operator()<Shape::List>();
+            return;
+        }
+    }
+
+    packedVerticesApart(data, count, regs, nreg);
+}
+
+// Gathered here before they go to the backend.
+[[gnu::noinline]] void GS::packedVerticesApart(const uint8_t *data, uint32_t count, const uint8_t *regs, uint32_t nreg)
+{
+    constexpr uint32_t kMost = 96u;
+    // Not set to anything first: that took longer than most packets, which
+    // hold five vertices.
+    static_assert(std::is_trivially_copyable_v<GSVertex>);
+    alignas(GSVertex) std::byte storage[(kMost + 2u) * sizeof(GSVertex)];
+    GSVertex *const vertices = reinterpret_cast<GSVertex *>(storage);
+    uint32_t firsts[kMost];
+    const uint32_t corners = cornersOf(m_prim.type);
+    const bool strip = m_prim.type == GS_PRIM_TRISTRIP || m_prim.type == GS_PRIM_LINESTRIP;
+    const bool fan = m_prim.type == GS_PRIM_TRIFAN;
+
+    // Those of the primitive under way.
+    uint32_t held = static_cast<uint32_t>(m_vtxCount);
+    for (uint32_t i = 0u; i < held; ++i)
+        vertices[i] = m_vtxQueue[i];
+    uint32_t start = 0u; // of the primitive under way
+    uint32_t primitives = 0u;
+    bool lastDrawn = m_sent == Sent::LastKick;
+    bool goesOn = lastDrawn && m_prim.type == GS_PRIM_TRISTRIP && held == 2u;
+
+    const auto send = [&] {
+        if (primitives != 0u)
+            sendPrimitives(vertices, firsts[primitives - 1u] + corners, firsts, primitives, corners,
+                           goesOn && firsts[0] == 0u);
+        const uint32_t left = held - start;
+        for (uint32_t i = 0u; i < left; ++i)
+            vertices[i] = vertices[start + i];
+        // What was sent last is where the next one goes on.
+        goesOn = lastDrawn && m_sent == Sent::LastKick && m_prim.type == GS_PRIM_TRISTRIP;
+        held = left;
+        start = primitives = 0u;
+    };
+
+    const auto place = [](GSVertex &vertex, uint64_t lo, uint64_t hi, bool fogged) {
+        vertex.x = static_cast<float>(static_cast<uint32_t>(lo & 0xFFFFu)) * (1.0f / 16.0f);
+        vertex.y = static_cast<float>(static_cast<uint32_t>((lo >> 32u) & 0xFFFFu)) * (1.0f / 16.0f);
+        vertex.z = static_cast<float>(static_cast<uint32_t>(fogged ? (hi >> 4u) & 0xFFFFFFu : hi & 0xFFFFFFFFu));
+    };
+    // The vertex vertices[held] is whole.
+    const auto finish = [&](uint64_t hi) {
+        ++held;
+        if (held - start < corners)
+            return;
+        lastDrawn = ((hi >> 47u) & 1u) == 0u;
+        if (lastDrawn)
+            firsts[primitives++] = start;
+        if (fan)
+        {
+            // The next one has the first vertex and the last one again.
+            if (lastDrawn)
+            {
+                vertices[held] = vertices[start];
+                vertices[held + 1u] = vertices[held - 1u];
+                start = held;
+                held += 2u;
+            }
+            else
+            {
+                vertices[start + 1u] = vertices[start + 2u];
+                --held;
+            }
+        }
+        else
+        {
+            start += strip ? 1u : corners;
+        }
+        if (held >= kMost)
+            send();
+    };
+    const auto kick = [&](uint64_t lo, uint64_t hi, bool fogged) {
+        GSVertex &vertex = vertices[held];
+        place(vertex, lo, hi, fogged);
+        vertex.r = m_curR;
+        vertex.g = m_curG;
+        vertex.b = m_curB;
+        vertex.a = m_curA;
+        vertex.q = m_curQ;
+        vertex.s = m_curS;
+        vertex.t = m_curT;
+        vertex.u = m_curU;
+        vertex.v = m_curV;
+        vertex.fog = fogged ? static_cast<uint8_t>(hi >> 36u) : m_curFog;
+        ++m_vtxIndex;
+        finish(hi);
+    };
+
+    const auto colour = [&](uint64_t lo, uint64_t hi) {
+        m_curR = static_cast<uint8_t>(lo);
+        m_curG = static_cast<uint8_t>(lo >> 32u);
+        m_curB = static_cast<uint8_t>(hi);
+        m_curA = static_cast<uint8_t>(hi >> 32u);
+    };
+    const auto texture = [&](const uint8_t *from) {
+        float stq[3];
+        std::memcpy(stq, from, sizeof(stq));
+        m_curS = stq[0];
+        m_curT = stq[1];
+        m_curQ = stq[2] == 0.0f ? 1.0f : stq[2];
+    };
+
+    // Nearly all of the 3D comes as texture, colour and position.
+    if (nreg == 3u && regs[0] == 2u && regs[1] == 1u && (regs[2] == 4u || regs[2] == 5u))
+    {
+        const bool fogged = regs[2] == 4u;
+        const uint16_t u = m_curU, v = m_curV;
+        const uint8_t fog = m_curFog;
+        m_vtxIndex += count / 3u;
+        // The last one leaves its texture and colour behind for what comes next.
+        for (; count >= 6u; count -= 3u, data += 48u)
+        {
+            GSVertex &vertex = vertices[held];
+            float stq[3];
+            std::memcpy(stq, data, sizeof(stq));
+            const uint64_t redGreen = loadLE64(data + 16u), blueAlpha = loadLE64(data + 24u);
+            const uint64_t lo = loadLE64(data + 32u), hi = loadLE64(data + 40u);
+            place(vertex, lo, hi, fogged);
+            vertex.r = static_cast<uint8_t>(redGreen);
+            vertex.g = static_cast<uint8_t>(redGreen >> 32u);
+            vertex.b = static_cast<uint8_t>(blueAlpha);
+            vertex.a = static_cast<uint8_t>(blueAlpha >> 32u);
+            vertex.q = stq[2] == 0.0f ? 1.0f : stq[2];
+            vertex.s = stq[0];
+            vertex.t = stq[1];
+            vertex.u = u;
+            vertex.v = v;
+            vertex.fog = fogged ? static_cast<uint8_t>(hi >> 36u) : fog;
+            finish(hi);
+        }
+        for (; count >= 3u; count -= 3u, data += 48u)
+        {
+            texture(data);
+            colour(loadLE64(data + 16u), loadLE64(data + 24u));
+            --m_vtxIndex; // counted above
+            kick(loadLE64(data + 32u), loadLE64(data + 40u), fogged);
+        }
+    }
+    for (uint32_t i = 0u, r = 0u; i < count; ++i, data += 16u, r = r + 1u == nreg ? 0u : r + 1u)
+    {
+        const uint64_t lo = loadLE64(data), hi = loadLE64(data + 8u);
+        switch (regs[r])
+        {
+        case 1u:
+            colour(lo, hi);
+            break;
+        case 2u:
+            texture(data);
+            break;
+        case 3u:
+            m_curU = static_cast<uint16_t>(lo & 0x3FFFu);
+            m_curV = static_cast<uint16_t>((lo >> 32u) & 0x3FFFu);
+            break;
+        default:
+            kick(lo, hi, regs[r] == 4u);
+            break;
+        }
+    }
+
+    send();
+    for (uint32_t i = 0u; i < held; ++i)
+        m_vtxQueue[i] = vertices[i];
+    m_vtxCount = static_cast<int>(held);
+    if (m_sent == Sent::LastKick && !lastDrawn)
+        m_sent = Sent::Primitive;
+}
+
+// Primitives of the current state, in order: the ones vertexKick() would send.
+void GS::sendPrimitives(const GSVertex *vertices, uint32_t vertexCount, const uint32_t *firsts, uint32_t count,
+                        uint32_t corners, bool goesOn)
+{
+    if ((m_privRegs && drawsSuppressed(*m_privRegs)) || skipDrawForFrameSkip())
+    {
+        if (m_sent == Sent::LastKick)
+            m_sent = Sent::Primitive;
+        return;
+    }
+    if (m_privRegs)
+        noteDisplayedBufferDraw(*m_privRegs, activeContext().frame.fbp);
+    if (m_sent != Sent::Nothing &&
+        m_backend->SubmitMore(GSVertexGroup{vertices, vertexCount, firsts, count, corners, goesOn}))
+    {
+        m_sent = Sent::LastKick;
+        return;
+    }
+    // The first with its state, and the rest go after it.
+    uint32_t next = 0u, refused = 0u;
+    while (next < count)
+    {
+        for (uint32_t i = 0u; i < corners; ++i)
+            m_vtxQueue[i] = vertices[firsts[next] + i];
+        const GSPrimitiveBatch batch = buildDrawBatch(static_cast<int>(corners));
+        updatePreferredDisplaySourceForDraw(batch);
+        m_backend->Submit(batch);
+        ++next;
+        // Once can be that the queue handed that one over; twice, that the
+        // backend takes them one by one.
+        if (next == count || refused == 2u)
+            continue;
+        const uint32_t from = firsts[next];
+        const bool follows = m_prim.type == GS_PRIM_TRISTRIP && from == firsts[next - 1u] + 1u;
+        uint32_t rest[96];
+        for (uint32_t i = next; i < count; ++i)
+            rest[i - next] = firsts[i] - from;
+        if (m_backend->SubmitMore(GSVertexGroup{vertices + from, vertexCount - from, rest, count - next, corners, follows}))
+            break;
+        ++refused;
+    }
+    m_sent = Sent::LastKick;
 }
 
 void GS::processImageData(const uint8_t *data, uint32_t sizeBytes)
@@ -1793,6 +3148,7 @@ void GS::setRasterBackend(std::unique_ptr<GSRasterBackend> backend)
 
     std::lock_guard<std::recursive_mutex> lock(m_stateMutex);
     std::lock_guard<std::mutex> backendLock(m_backendLifetimeMutex);
+    m_sent = Sent::Nothing;
     if (m_backend)
     {
         m_backend->Flush();
@@ -1812,6 +3168,7 @@ void GS::setRasterBackend(std::unique_ptr<GSRasterBackend> backend)
     }
 
     m_backend = std::move(backend);
+    g_backendSerial.fetch_add(1u, std::memory_order_relaxed);
     m_backend->Initialize(m_localMemoryStorage, m_localMemorySize);
 }
 
@@ -1886,4 +3243,24 @@ void GS::updatePreferredDisplaySourceForDraw(const GSPrimitiveBatch &batch)
         m_preferredDisplayDestFbp = ctx.frame.fbp;
         m_hasPreferredDisplaySource = true;
     }
+}
+
+bool GS::skipDrawForFrameSkip()
+{
+    ps2x::FrameSkipper &skipper = ps2x::frameSkipper();
+    const int wanted = ps2x::hostOptions().frameSkip.load(std::memory_order_relaxed);
+    if (!skipper.enabled(wanted) || !m_privRegs)
+        return false;
+    const GSRegisters &regs = *m_privRegs;
+    const uint32_t fbp = activeContext().frame.fbp;
+    const uint64_t pmode = regs.pmode;
+    const bool toDisplay = (((pmode & 1u) != 0u) && fbp == static_cast<uint32_t>(regs.dispfb1 & 0x1FFu)) ||
+                           (((pmode & 2u) != 0u) && fbp == static_cast<uint32_t>(regs.dispfb2 & 0x1FFu));
+    return skipper.draw(toDisplay, wanted, regs.vsyncTick.load(std::memory_order_relaxed),
+                        ps2x::videoFieldRate().periodMicroseconds, &std::chrono::steady_clock::now);
+}
+
+uint64_t gsDisplayFrameCount()
+{
+    return g_displayFrames.load(std::memory_order_relaxed);
 }

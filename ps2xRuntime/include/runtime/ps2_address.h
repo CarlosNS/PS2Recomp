@@ -50,12 +50,24 @@ static inline constexpr bool Ps2IsPhysicalSpecialAddress(uint32_t physAddr)
            (physAddr >= PS2_VU0_DATA_BASE && physAddr < (PS2_VU1_CODE_BASE + PS2_VU1_CODE_SIZE));
 }
 
+// Every special range starts at or above 0x10000000, so main RAM and its
+// mirrors below that answer at once. Without the early out, compilers turn
+// the range list into a vector compare on every guest load and store.
+static inline constexpr uint32_t PS2_FIRST_SPECIAL_PHYSICAL = 0x10000000u;
+static_assert(PS2_BIOS_BASE >= PS2_FIRST_SPECIAL_PHYSICAL && PS2_SCRATCHPAD_BASE >= PS2_FIRST_SPECIAL_PHYSICAL &&
+                  PS2_IO_BASE >= PS2_FIRST_SPECIAL_PHYSICAL && PS2_GS_PRIV_REG_BASE >= PS2_FIRST_SPECIAL_PHYSICAL &&
+                  PS2_VU0_DATA_BASE >= PS2_FIRST_SPECIAL_PHYSICAL,
+              "Ps2IsSpecialAddress early out assumes no special range below 0x10000000");
+
 static inline constexpr bool Ps2IsSpecialAddress(uint32_t addr)
 {
     if (Ps2IsKseg23Address(addr))
         return true;
 
-    return Ps2IsPhysicalSpecialAddress(Ps2PhysicalAddress(addr));
+    const uint32_t physical = Ps2PhysicalAddress(addr);
+    if (__builtin_expect(physical < PS2_FIRST_SPECIAL_PHYSICAL, 1))
+        return false;
+    return Ps2IsPhysicalSpecialAddress(physical);
 }
 
 #endif // PS2_ADDRESS_H
